@@ -41,3 +41,5 @@ bin
 !.vscode/extensions.json
 
 build
+build-*/
+__pycache__/

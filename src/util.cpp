@@ -1,0 +1,363 @@
+#include "cxx_execute.hpp"
+#include "picosha2.h"
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace cxx {
+Fd::~Fd() {
+    if (value >= 0) {
+        ::close(value);
+    }
+}
+Fd::Fd(Fd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+Fd &Fd::operator=(Fd &&other) noexcept {
+    if (this != &other) {
+        if (value >= 0) {
+            ::close(value);
+        }
+        value = std::exchange(other.value, -1);
+    }
+    return *this;
+}
+std::string env(std::string_view name) {
+    const char *p = std::getenv(std::string(name).c_str());
+    return (p != nullptr) ? p : "";
+}
+std::string read_file(const fs::path &path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw Error("cannot read " + path.string() + ": " +
+                    std::strerror(errno));
+    }
+    std::ostringstream out;
+    out << input.rdbuf();
+    if (input.bad()) {
+        throw Error("read failed: " + path.string());
+    }
+    return out.str();
+}
+void write_file(const fs::path &path, std::string_view contents,
+                unsigned mode) {
+    Fd fd(::open(path.c_str(),
+                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode));
+    if (fd.value < 0) {
+        throw Error("cannot create " + path.string() + ": " +
+                    std::strerror(errno));
+    }
+    while (!contents.empty()) {
+        auto n = ::write(fd.value, contents.data(), contents.size());
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            throw Error("write failed: " + path.string());
+        }
+        contents.remove_prefix(static_cast<std::size_t>(n));
+    }
+    if (::fsync(fd.value) < 0) {
+        throw Error("fsync failed: " + path.string());
+    }
+}
+void atomic_write(const fs::path &path, std::string_view contents) {
+    std::string pattern = path.string() + ".tmp-XXXXXX";
+    Fd fd(::mkostemp(pattern.data(), O_CLOEXEC));
+    if (fd.value < 0) {
+        throw Error("cannot create metadata temporary file");
+    }
+    try {
+        while (!contents.empty()) {
+            auto n = ::write(fd.value, contents.data(), contents.size());
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                throw Error("metadata write failed");
+            }
+            contents.remove_prefix(static_cast<std::size_t>(n));
+        }
+        if ((::fsync(fd.value) != 0) ||
+            (::rename(pattern.c_str(), path.c_str()) != 0)) {
+            throw Error("metadata publication failed");
+        }
+        Fd dir(::open(path.parent_path().c_str(),
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (dir.value >= 0) {
+            ::fsync(dir.value);
+        }
+    } catch (...) {
+        ::unlink(pattern.c_str());
+        throw;
+    }
+}
+std::string hash(std::string_view data) {
+    return picosha2::hash256_hex_string(data.begin(), data.end());
+}
+std::string file_hash(const fs::path &path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw Error("cannot hash " + path.string());
+    }
+    picosha2::hash256_one_by_one hasher;
+    std::array<char, 65536> buffer{};
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        hasher.process(buffer.begin(), buffer.begin() + input.gcount());
+    }
+    if (input.bad()) {
+        throw Error("cannot hash " + path.string());
+    }
+    hasher.finish();
+    return picosha2::get_hash_hex_string(hasher);
+}
+std::string pack(const Strings &fields) {
+    std::string out;
+    for (const auto &f : fields) {
+        auto n = static_cast<std::uint64_t>(f.size());
+        for (unsigned i = 0; i < 8; ++i) {
+            out.push_back(static_cast<char>((n >> (i * 8)) & 255));
+        }
+        out += f;
+    }
+    return out;
+}
+Strings unpack(std::string_view data) {
+    if (data.size() > 64ULL * 1024 * 1024) {
+        throw Error("metadata too large");
+    }
+    Strings out;
+    while (!data.empty()) {
+        if (data.size() < 8 || out.size() >= 1000000) {
+            throw Error("invalid metadata");
+        }
+        std::uint64_t n = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            n |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[i]))
+                 << (i * 8);
+        }
+        data.remove_prefix(8);
+        if (n > data.size()) {
+            throw Error("truncated metadata");
+        }
+        out.emplace_back(data.substr(0, n));
+        data.remove_prefix(n);
+    }
+    return out;
+}
+std::string fingerprint(const fs::path &path) {
+    struct stat s{};
+    if (::stat(path.c_str(), &s) != 0) {
+        return "missing";
+    }
+    return pack(
+        {std::to_string(s.st_dev), std::to_string(s.st_ino),
+         std::to_string(s.st_size), std::to_string(s.st_mode),
+         std::to_string(s.st_mtim.tv_sec), std::to_string(s.st_mtim.tv_nsec),
+         std::to_string(s.st_ctim.tv_sec), std::to_string(s.st_ctim.tv_nsec)});
+}
+std::string link_fingerprint(const fs::path &path) {
+    std::error_code ec;
+    auto resolved = fs::canonical(path, ec);
+    return ec ? "missing" : resolved.string();
+}
+std::string quote_cpp(std::string_view text) {
+    std::string out = "\"";
+    for (unsigned char c : text) {
+        if (c == '\\' || c == '"') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 32 || c == 127) {
+            out += '\\';
+            out += static_cast<char>('0' + ((c >> 6) & 7));
+            out += static_cast<char>('0' + ((c >> 3) & 7));
+            out += static_cast<char>('0' + (c & 7));
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out + '"';
+}
+std::string trim(std::string_view text) {
+    auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return std::string(
+        text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
+}
+Strings split_args(std::string_view text) {
+    Strings out;
+    std::string word;
+    char quote = 0;
+    bool started = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '\0') {
+            throw Error("NUL in argument string");
+        }
+        if (c == '\\' && quote != '\'') {
+            if (++i == text.size()) {
+                throw Error("trailing escape in argument string");
+            }
+            word += text[i];
+            started = true;
+        } else if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            } else {
+                word += c;
+            }
+            started = true;
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+            started = true;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (started) {
+                out.push_back(word);
+                word.clear();
+                started = false;
+            }
+        } else {
+            word += c;
+            started = true;
+        }
+    }
+    if (quote != 0) {
+        throw Error("unterminated quote in argument string");
+    }
+    if (started) {
+        out.push_back(word);
+    }
+    return out;
+}
+void append(Strings &target, const Strings &source) {
+    target.insert(target.end(), source.begin(), source.end());
+}
+fs::path absolute(const fs::path &path) {
+    auto result = fs::absolute(path);
+    // '..' must follow directory symlinks before being simplified. Preserve
+    // the final filename: the clang++ invocation name has driver semantics.
+    for (const auto &component : result) {
+        if (component == "..") {
+            return (fs::weakly_canonical(result.parent_path()) /
+                    result.filename())
+                .lexically_normal();
+        }
+    }
+    return result.lexically_normal();
+}
+bool within(const fs::path &child, const fs::path &parent) {
+    auto c = cxx::absolute(child);
+    auto p = cxx::absolute(parent);
+    auto a = c.begin();
+    for (auto b = p.begin(); b != p.end(); ++a, ++b) {
+        if (a == c.end() || *a != *b) {
+            return false;
+        }
+    }
+    return true;
+}
+fs::path xdg(std::string_view variable, std::string_view fallback) {
+    auto value = env(variable);
+    if (!value.empty() && fs::path(value).is_absolute()) {
+        return value;
+    }
+    auto home = env("HOME");
+    if (home.empty() || !fs::path(home).is_absolute()) {
+        throw Error("HOME or an absolute " + std::string(variable) +
+                    " is required");
+    }
+    return fs::path(home) / fallback;
+}
+void private_dir(const fs::path &path) {
+    if ((::mkdir(path.c_str(), 0700) != 0) && errno != EEXIST) {
+        throw Error("cannot create directory " + path.string());
+    }
+    struct stat s{};
+    if ((::lstat(path.c_str(), &s) != 0) || !S_ISDIR(s.st_mode) ||
+        s.st_uid != ::geteuid() || ((s.st_mode & 0077) != 0u)) {
+        throw Error("unsafe cache directory (must be owned by this user, mode "
+                    "0700, not a symlink): " +
+                    path.string());
+    }
+}
+bool safe_file(const fs::path &path) {
+    struct stat s{};
+    return (::lstat(path.c_str(), &s) == 0) && S_ISREG(s.st_mode) &&
+           s.st_uid == ::geteuid() && ((s.st_mode & 0022) == 0u);
+}
+TempDir::TempDir(const fs::path &parent) {
+    std::string name = (parent / "job-XXXXXX").string();
+    if (::mkdtemp(name.data()) == nullptr) {
+        throw Error("cannot create temporary directory: " +
+                    std::string(std::strerror(errno)));
+    }
+    path = name;
+    lease = Fd(::open((path / ".lease").c_str(),
+                      O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (lease.value < 0 || ::flock(lease.value, LOCK_EX) != 0) {
+        throw Error("cannot acquire temporary directory lease");
+    }
+}
+TempDir::~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+}
+Lock::Lock(const fs::path &path, bool exclusive, bool wait) {
+    fd = Fd(
+        ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (fd.value < 0 || !safe_file(path)) {
+        throw Error("unsafe or inaccessible lock: " + path.string());
+    }
+    int result = 0;
+    do {
+        check_interrupted();
+        result = ::flock(fd.value, (exclusive ? LOCK_EX : LOCK_SH) |
+                                       (wait ? 0 : LOCK_NB));
+    } while ((result != 0) && errno == EINTR);
+    if (result == 0) {
+        acquired = true;
+    } else if (wait || (errno != EWOULDBLOCK && errno != EAGAIN)) {
+        throw Error("cannot acquire cache lock");
+    }
+}
+void Log::message(std::string_view text) const {
+    if (verbose) {
+        std::cerr << text << '\n';
+    }
+}
+void Log::timing(std::string label, Clock::time_point begin) {
+    stages.emplace_back(
+        std::move(label),
+        std::chrono::duration<double, std::milli>(Clock::now() - begin)
+            .count());
+}
+void Log::report() const {
+    if (!timings) {
+        return;
+    }
+    for (const auto &[name, ms] : stages) {
+        std::cerr << name << ": " << std::fixed << std::setprecision(3) << ms
+                  << " ms\n";
+    }
+    std::cerr << "Launcher until exec: "
+              << std::chrono::duration<double, std::milli>(Clock::now() - start)
+                     .count()
+              << " ms\n";
+}
+} // namespace cxx

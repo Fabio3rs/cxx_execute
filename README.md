@@ -1,0 +1,277 @@
+# cxx_execute
+
+Executor de scripts C++ para Linux, com GCC/Clang, PCH nativa e cache persistente.
+O launcher usa o compilador instalado e substitui seu processo pelo programa
+compilado. Não há daemon, interpretador, shell de compilação ou runtime próprio.
+
+## Compilar, testar e instalar
+
+Requisitos: Linux, compilador C++23, CMake 3.20+ e um gerador de build. Python 3
+é necessário somente para os testes de integração e benchmarks. O SHA-256
+PicoSHA2 está incorporado, com revisão e licença em `third_party/picosha2`;
+o build não baixa dependências.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$HOME/.local"
+```
+
+Inclua `~/.local/bin` no `PATH`. Para escolher o compilador do **launcher**, use
+`-DCMAKE_CXX_COMPILER=g++` ou `clang++` em um diretório de build separado. O
+compilador dos **scripts** é escolhido em tempo de execução. Use
+`-DENABLE_TESTS=OFF` para dispensar Python e
+`-DENABLE_SANITIZERS=ON` para instrumentar o launcher durante desenvolvimento.
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+#include <iostream>
+
+int main(int argc, char** argv) {
+    std::cout << "Hello from C++!\n";
+    for (int i = 1; i < argc; ++i)
+        std::cout << "arg: " << argv[i] << '\n';
+}
+```
+
+```bash
+chmod +x hello.cpp
+./hello.cpp foo bar
+cxx_execute hello.cpp foo bar
+CXX=clang++ cxx_execute examples/print.cpp
+```
+
+O modo C++23 não garante que a biblioteca padrão tenha todas as funcionalidades.
+Por exemplo, o GCC 13 instalado no ambiente de desenvolvimento não fornece
+`<print>`; o Clang 21 com libstdc++ 14 fornece. O agregador padrão só inclui
+`<print>` e `<format>` quando disponíveis. Não há implementação substituta.
+
+## CLI e argumentos
+
+```bash
+cxx_execute --compiler clang++ --verbose --timings hello.cpp
+cxx_execute --no-pch hello.cpp
+cxx_execute --pch prefix.hpp hello.cpp
+cxx_execute --rebuild hello.cpp
+cxx_execute --rebuild-pch hello.cpp
+cxx_execute --cxxflag=-O2 --cxxflag=-Wall --ldflag=-fuse-ld=lld --lib=-lm -- hello.cpp arg1
+cxx_execute cache stats
+cxx_execute cache clean
+```
+
+`--cppflag`, `--cxxflag`, `--ldflag` e `--lib` recebem **um argumento** cada e
+podem ser repetidos. Opções de dois argumentos podem usar duas ocorrências,
+por exemplo `--cppflag=-include --cppflag='header com espaços.hpp'`.
+
+Tudo após o caminho do script pertence ao programa, inclusive `--help` e
+`--version`. `--` encerra as opções do launcher; use-o para arquivos começando
+com hífen ou chamados `cache`. `argv[0]` mantém a grafia fornecida para o script.
+O código de saída e os sinais do programa são os do próprio executável.
+Erros do launcher usam 2; erros de compilação preservam o status do compilador;
+compilador ausente usa 127 e falha ao executar o binário usa 126.
+
+O shebang requer `/usr/bin/env` com suporte a `-S` e está sujeito ao limite de
+comprimento do kernel. Prefira um shebang curto e a configuração adjacente.
+Arquivos sem shebang também funcionam.
+
+## Configuração e flags
+
+Arquivo global: `$XDG_CONFIG_HOME/cxx_execute/config.conf`, com fallback em
+`~/.config/cxx_execute/config.conf`. Configuração de `hello.cpp`:
+`hello.cpp.cxx.conf`, carregada automaticamente. Não há busca por arquivos em
+diretórios ancestrais.
+
+```text
+compiler = "g++"
+standard = "c++23"
+optimization = "0"
+pch = true
+cache_size_mb = 2048
+cppflags = []
+cxxflags = ["-pipe"]
+ldflags = []
+ldlibs = []
+# pch_header = "prefix.hpp"
+```
+
+O formato é próprio, pequeno e estrito; **não é um parser TOML**. Aceita strings
+entre aspas, arrays de strings em uma linha, booleanos e inteiros. Comentários
+começam com `#` fora de strings. Aspas duplas permitem `\n`, `\r`, `\t`, `\\`
+e `\"`; aspas simples são literais. Chaves desconhecidas, repetidas e valores
+inválidos são erros com arquivo e linha. `cache_size_mb` é global, em MiB.
+
+Precedência do compilador: `--compiler` → `CXX` → configuração adjacente →
+global → primeiro disponível entre `c++`, `g++` e `clang++`.
+
+Flags são concatenadas: padrões (`-std=c++23 -O0`) → global → adjacente →
+ambiente → CLI. Em cada configuração, `cppflags` precede `cxxflags`. A ordem das
+ocorrências de CLI é preservada entre flags de pré-processamento e compilação.
+As regras de conflitos continuam sendo as do compilador; não há deduplicação.
+`standard` e `optimization` selecionam os padrões iniciais; opções `-std` e `-O`
+nas listas de flags, no ambiente ou na CLI são posteriores a esses padrões.
+
+| Variável | Uso |
+| --- | --- |
+| `CXX` | Executável e argumentos adicionais; `--compiler` substitui ambos |
+| `CPPFLAGS` | Pré-processamento, aplicado ao fonte e à PCH |
+| `CXXFLAGS` | Compilação, aplicado ao fonte e à PCH |
+| `LDFLAGS` | Opções de link, após o fonte |
+| `LDLIBS` | Bibliotecas, após as opções de link |
+
+Valores de ambiente aceitam palavras separadas por espaços, aspas simples ou
+duplas e escapes com barra invertida fora de aspas simples. Não há expansão de
+`$VAR`, `~`, glob, redirecionamento, substituição de comandos ou shell. Aspas
+incompletas são rejeitadas. Por exemplo:
+
+```bash
+CPPFLAGS='-I"include com espaços" -DNAME="valor com espaços"' \
+CXXFLAGS='-O2 -Wall -Wextra' LDLIBS='-pthread' cxx_execute hello.cpp
+```
+
+`--compiler` e `compiler` recebem um caminho/nome de executável, sem argumentos
+embutidos. `CXX='ccache g++'` é uma cadeia de invocação opaca e executa sem cache
+persistente da ferramenta. Caminhos relativos nas flags são relativos ao cwd
+original. `pch_header` em configuração é relativo ao arquivo de configuração;
+`--pch` é relativo ao cwd.
+
+Se o compilador não reconhecer `c++23`, o padrão automático tenta `c++2b` e
+depois C++20, com diagnóstico de downgrade. Um padrão explicitamente escolhido
+nunca é substituído. Opções que controlam a saída, a linguagem de entrada,
+dependências e PCH são reservadas pelo launcher.
+
+## PCH e semântica do fonte
+
+A PCH é um **prefixo incluído antes do script**. Isso significa que uma macro
+como `_GLIBCXX_DEBUG`, que configura um header pré-incluído, precisa ser uma
+flag `-D` ou exigir `--no-pch`; defini-la depois no fonte não reconfigura a PCH.
+Os headers do agregador também ficam implicitamente disponíveis. Para validar
+que o programa declara todos os seus includes, compile com `--no-pch`.
+
+GCC usa `.gch` com header sentinela para impedir fallback silencioso. Clang usa
+`-include-pch`. As flags de compilação fazem parte da chave da PCH; flags de
+exclusivamente de link não são aplicadas à sua construção. Opções de efeito
+duplo, como `-pthread` em `LDLIBS`, também configuram a PCH. Flags de compilação
+em categorias de link fora desse conjunto desativam o cache conservadoramente. Uma compilação com PCH que falha é
+verificada com uma unidade mínima independente; só uma PCH rejeitada provoca
+reconstrução e uma nova tentativa. Erros comuns do script não regeneram a PCH.
+
+O fonte é copiado para um diretório privado contendo somente a unidade de
+tradução; o shebang vira uma linha vazia. `#line` preserva nomes e números de
+linha, e `-iquote` dá prioridade ao diretório do script sobre os diretórios de
+busca explícitos. O cwd não muda. Usar stdin diretamente não preservava essa
+prioridade nos compiladores testados. O stdin do programa nunca é consumido.
+
+`__FILE__`, `__LINE__` e `std::source_location` são testados. Extensões que
+observam o arquivo físico, como `__BASE_FILE__`, podem mostrar o temporário.
+Nomes com espaços, aspas, Unicode e quebras de linha funcionam para o script;
+headers com nomes que o próprio compilador/depfile não representa podem causar
+diagnóstico ou desativação do cache. Nenhum desses nomes é executado pelo shell.
+
+## Contrato do cache e concorrência
+
+Local: `$XDG_CACHE_HOME/cxx_execute`, ou `~/.cache/cxx_execute`. Valores XDG
+relativos são ignorados. Subdiretórios: `pch`, `binaries`, `metadata`,
+`temporary` e `locks`. O diretório da ferramenta deve pertencer ao usuário,
+ter modo 0700 e não ser um symlink. O cache não deve ser compartilhado entre
+usuários ou máquinas. Ancestrais acessíveis por outros usuários também não
+podem permitir escrita por grupo/outros, exceto diretórios com sticky bit
+(como `/tmp`). Permissões inseguras produzem um erro, sem alteração silenciosa
+das permissões existentes.
+
+As chaves usam SHA-256 e serialização binária com comprimentos explícitos.
+Metadados incluem dispositivo, inode, tamanho, permissões, mtime e ctime em
+nanossegundos, caminho resolvido e hash. Arquivos inalterados não são relidos.
+Um timestamp alterado com conteúdo igual permite atualizar os metadados sem
+recompilar. O contrato pressupõe filesystem local com metadados confiáveis;
+não cobre adulteração pelo mesmo usuário, restaurações que falsifiquem também
+ctime/inode, ou modificações concorrentes após a última validação.
+
+Dependências de compilação usam `-MD`, incluindo headers de sistema. As da PCH
+são armazenadas separadamente e incorporadas à validade do binário. GNU ld e
+lld fornecem depfiles com bibliotecas estáticas, objetos e scripts de link.
+Symlinks e mudanças nos diretórios de busca também são validados para detectar
+arquivos novos que alterem a resolução. A varredura conservadora de diretórios
+é limitada a 20000 entradas; ultrapassar o limite desativa a reutilização.
+
+Wrappers, opções não classificadas, opções opacas de linker, plugins, response
+files, headers fora dos diretórios de busca observados, consultas opacas
+de existência de headers no código do usuário, macros temporais e depfiles
+ambíguos executam sem reutilização persistente. O modo verbose informa a razão.
+O filtro é conservador: pode desativar o cache por um token em um comentário.
+Não há parser C++ próprio. Compiladores e bibliotecas padrão instalados são
+considerados ferramentas confiáveis; arquivos ocultos lidos por extensões
+arbitrárias não fazem parte do contrato suportado. Os diretórios de configuração
+informados pelo Clang são observados: a presença de arquivos `.cfg` potencialmente
+implícitos desativa a reutilização, assim como uma busca de configuração que
+não possa ser inspecionada. `--config`, LTO e plugins também usam BYPASS.
+
+Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
+binários completos por rename atômico, seguidos de manifests atômicos. Entradas
+incompletas ou alteradas são misses. Cache hits não carregam PCH nem iniciam
+compiladores. Registros idênticos são deduplicados, e a resolução de ancestrais
+é compartilhada dentro de cada validação, mantendo a verificação de symlinks. A execução é feita por descritor aberto, fechando os descritores
+internos durante `exec`; argumentos, ambiente, cwd, umask, stdin/stdout/stderr
+e sinais permanecem os do programa Linux.
+
+A limpeza automática ocorre após compilações, por idade de publicação, sem
+escritas de recência a cada hit. O limite é flexível enquanto artefatos estão
+em uso. Locks não bloqueantes e `ETXTBSY` evitam remover executáveis ativos.
+`cache clean` também respeita processos em andamento, remove metadados e limpa
+temporários abandonados que possuem uma lease liberada. O limite contabiliza
+artefatos, manifests e temporários; arquivos de lock são pequenos e estáveis.
+Um SIGKILL entre criar o diretório temporário e criar sua lease pode deixar um
+diretório órfão que exige remoção manual com os launchers parados. Locks não são
+apagados, para não criar duas instâncias de lock para a mesma chave.
+
+## Métricas, testes e benchmarks
+
+`--verbose` explica HIT/MISS/BYPASS. `--timings` mede configuração, identificação
+do compilador, lookup, PCH, compilação + link, publicação e tempo do launcher
+até `exec`. Tudo vai para stderr. Como o processo é substituído, não há medição
+da duração do programa nem divisão fictícia entre compilação e link. O total
+também inclui a captura prévia dos diretórios de busca e outros custos de
+coordenação; as etapas exibidas não são uma decomposição exaustiva do total.
+
+```bash
+python3 benchmarks/benchmark.py build/cxx_execute --profiles base
+python3 benchmarks/benchmark.py build/cxx_execute \
+  --profiles O2,pipe,lld --scenarios no_pch,prepared_pch \
+  --output benchmarks/flags-results.json
+```
+
+O harness usa três aquecimentos e vinte amostras por padrão. Mede até o primeiro
+marcador de `main` por pipe privado, incluindo escalonamento do sistema, e salva
+amostras, mediana, p95, versões, comandos e tamanhos em JSON. O cenário `cold`
+limpa somente o cache da ferramenta; não limpa o page cache do Linux. Executar benchmarks
+sem builds/testes concorrentes. Não se presume que PCH, `-pipe` ou lld sejam
+sempre mais rápidos. Veja os [resultados locais medidos](benchmarks/RESULTS.md),
+com dados brutos de vinte amostras por cenário. Neste exemplo pequeno, o cache
+hit ficou perto de 30 ms; a PCH ampla foi mais lenta que compilar sem PCH.
+
+A suíte usa GCC/Clang reais, cache e configuração isolados. Inclui invalidação,
+PCH, concorrência, stdin, argumentos, sinais, caminhos especiais, bibliotecas,
+configuração inválida e artefatos corrompidos. Quando disponível, strace verifica
+que cache hit não inicia compilador. Testes não disponíveis são explicitamente
+marcados, sem simular resultados.
+
+A validação local final passou nos testes unitários e em 25 testes de integração
+sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
+ASan/UBSan e instalação também foram verificados. O `clang-format` passou com a
+configuração do repositório. O `clang-tidy` foi executado; ainda há avisos de
+estilo e interoperabilidade com APIs POSIX a tratar. O registro está em
+[tests/validation.json](tests/validation.json).
+
+## Organização e limites
+
+`src/config.cpp` trata CLI/configuração; `compiler.cpp` identifica toolchains e
+classifica flags; `pch.cpp` implementa os dois backends; `dependency.cpp` lê
+depfiles e manifests; `cache.cpp` cuida de armazenamento/limpeza; `process.cpp`
+isola subprocessos e execução; `runner.cpp` coordena o fluxo. `util.cpp` reúne
+hash, serialização, arquivos e locks.
+
+O MVP suporta uma unidade de tradução principal. Não implementa REPL, módulos,
+daemon, pacotes, cache remoto ou outros sistemas operacionais. Uma PCH grande
+pode custar mais que uma compilação simples; a prioridade é cache hit correto.
+Perfis de headers menores e redução dos custos de validação são próximos passos
+a avaliar com os benchmarks, preservando o contrato de validade.

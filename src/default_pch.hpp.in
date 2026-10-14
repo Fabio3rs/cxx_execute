@@ -1,0 +1,3 @@
+#pragma once
+#include <string_view>
+namespace cxx { inline constexpr std::string_view default_pch = R"CXX_HEADER(@DEFAULT_PCH@)CXX_HEADER"; }
