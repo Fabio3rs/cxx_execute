@@ -243,9 +243,11 @@ informados pelo Clang são observados: a presença de arquivos `.cfg` potencialm
 implícitos desativa a reutilização, assim como uma busca de configuração que
 não possa ser inspecionada. `--config`, LTO e plugins também usam BYPASS.
 
-Na compilação, os filtros conservadores acima continuam aplicáveis aos dois
-modos. Uma PCH reutilizada durante uma compilação também continua sendo validada;
-desativar a validação externa evita esse trabalho apenas no hit do executável.
+Na compilação, os filtros conservadores de flags e conteúdo continuam aplicáveis
+aos dois modos. A varredura recursiva dos diretórios de includes e a validação
+dos diretórios de busca só ocorrem com `validate_external_dependencies = true`,
+inclusive na construção da PCH. Uma PCH reutilizada durante uma compilação
+continua validando os arquivos de que depende para evitar usar headers obsoletos.
 
 Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
 binários completos por rename atômico, seguidos de manifests atômicos. Entradas

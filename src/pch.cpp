@@ -38,9 +38,11 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                         : "#include " +
                               quote_cpp(cxx::absolute(o.pch_header).string()) +
                               "\n";
-    pch.identity = hash(pack({std::string(format_version), compiler.identity,
-                              pack(compiler.compile_flags), contents,
-                              fs::current_path().string()}));
+    pch.identity =
+        hash(pack({std::string(format_version), compiler.identity,
+                   pack(compiler.compile_flags), contents,
+                   o.validate_external_dependencies ? "external" : "direct",
+                   fs::current_path().string()}));
 
     auto directory = cache.root / "pch" / pch.identity;
     pch.lease = std::make_unique<Lock>(cache.lock_path("pch-" + pch.identity));
@@ -98,6 +100,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         log.timing("PCH preparation", begin);
         return pch;
     }
+
     if (compiler.family == "gcc") {
         atomic_write(prefix, "#error CXX_EXECUTE_PCH_REQUIRED\n");
     }
@@ -108,7 +111,10 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         if (!o.pch_header.empty()) {
             roots.push_back(cxx::absolute(o.pch_header).parent_path().string());
         }
-        pch.manifest.add_directories(roots, cache.root);
+
+        if (o.validate_external_dependencies) {
+            pch.manifest.add_directories(roots, cache.root);
+        }
     } catch (const std::exception &e) {
         compiler.cacheable = false;
         compiler.bypass_reason = e.what();
@@ -145,11 +151,13 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
             pch.manifest.add_file(path);
             if (!within(path, cache.root)) {
                 const auto parent = cxx::absolute(path).parent_path().string();
-                if (!observed.contains(link_fingerprint(parent))) {
+                if (o.validate_external_dependencies &&
+                    !observed.contains(link_fingerprint(parent))) {
                     throw Error(
                         "PCH header outside observed search directories: " +
                         path);
                 }
+
                 struct stat input_stat{};
                 if (::stat(path.c_str(), &input_stat) != 0) {
                     throw Error("PCH input disappeared during construction");
@@ -162,6 +170,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                                     "using textual prefix");
                     }
                 }
+
                 bool system = system_header(compiler, path);
                 if (volatile_source(read_file(path), system)) {
                     compiler.cacheable = false;
@@ -170,6 +179,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                 }
             }
         }
+
         if (!o.pch_header.empty()) {
             pch.manifest.add_file(o.pch_header);
         }

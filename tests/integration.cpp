@@ -170,6 +170,32 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              contains(f.invoke(c, p, 2).err, "must be true or false");
          }},
 
+        {"direct_cache_without_recursive_include_scan",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             for (int i = 0; i < 20001; ++i) {
+                 fs::create_directory(f.scripts /
+                                      ("unused-" + std::to_string(i)));
+             }
+
+             for (const auto &c : compilers) {
+                 for (const Args &flags :
+                      std::vector<Args>{{"--no-pch", "--verbose"},
+                                        {"--pch-default", "--verbose"}}) {
+                     auto first = f.invoke(c, p, 0, flags);
+                     excludes(first.err, "BYPASS");
+
+                     auto second = f.invoke(c, p, 0, flags);
+                     contains(second.err, "external validation disabled");
+                     excludes(second.err, "Compiling...");
+                 }
+             }
+
+             f.external();
+             contains(f.invoke(compilers[0], p).err,
+                      "include search exceeds 20000 directories");
+         }},
+
         {"direct_hit_without_installed_compiler",
          [](Fixture &f) {
              auto c = f.root / "compiler";
@@ -345,7 +371,8 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
          [](Fixture &f) {
              // Assemble the probe name so fixture text does not disable
              // caching of the harness itself under the conservative scanner.
-             auto p = f.source("#if __has_" "include(\"optional.hpp\")\n#include "
+             auto p = f.source("#if __has_"
+                               "include(\"optional.hpp\")\n#include "
                                "\"optional.hpp\"\n#else\n#define VALUE "
                                "1\n#endif\nint main(){return VALUE;}\n");
              for (auto &c : compilers) {

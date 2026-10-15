@@ -194,8 +194,11 @@ int run(int argc, char **argv) {
                 std::ranges::any_of(manifest.files, [&](const auto &f) {
                     return f.path == binary.string();
                 });
-            if (manifest.extra == Strings{key} && has_binary &&
-                manifest.valid(reason, refreshed)) {
+
+            if (manifest.extra == Strings{key, o.validate_external_dependencies
+                                                   ? "external"
+                                                   : "direct"} &&
+                has_binary && manifest.valid(reason, refreshed)) {
                 if (refreshed) {
                     atomic_write(metadata, manifest.serialize());
                 }
@@ -240,18 +243,20 @@ int run(int argc, char **argv) {
         }
 
         Manifest manifest;
-        manifest.extra = {key};
+        manifest.extra = {key, o.validate_external_dependencies ? "external"
+                                                                : "direct"};
         manifest.add_file(script);
 
         // Capture search namespaces BEFORE compilation, otherwise a newly
         // created header could be mistaken for the namespace used by the
         // compiler.
         try {
-            if (compiler.cacheable) {
+            if (compiler.cacheable && o.validate_external_dependencies) {
                 manifest.add_directories(compiler.include_roots, cache.root);
                 for (const auto &dir : compiler.library_roots) {
                     add_flat_directory(manifest, dir);
                 }
+
                 Strings link_flags = compiler.compile_flags;
                 append(link_flags, o.flags.ld);
                 append(link_flags, o.flags.libs);
@@ -336,15 +341,18 @@ int run(int argc, char **argv) {
                     if (within(path, cache.root)) {
                         continue;
                     }
+
                     manifest.add_file(path);
                     const auto parent =
                         cxx::absolute(path).parent_path().string();
-                    if (!observed.contains(link_fingerprint(parent))) {
+                    if (o.validate_external_dependencies &&
+                        !observed.contains(link_fingerprint(parent))) {
                         compiler.cacheable = false;
                         compiler.bypass_reason =
                             "header outside observed search directories: " +
                             path;
                     }
+
                     if (volatile_source(read_file(path),
                                         system_header(compiler, path))) {
                         compiler.cacheable = false;
@@ -357,6 +365,7 @@ int run(int argc, char **argv) {
                     if (within(path, temp.path)) {
                         continue;
                     }
+
                     manifest.add_file(path);
                 }
 
@@ -381,8 +390,9 @@ int run(int argc, char **argv) {
 
                 std::string reason;
                 bool refreshed = false;
-                if (!manifest.valid(reason, refreshed) ||
-                    changed_since(manifest, compile_start, cache.root)) {
+                if (o.validate_external_dependencies &&
+                    (!manifest.valid(reason, refreshed) ||
+                     changed_since(manifest, compile_start, cache.root))) {
                     if (attempt != 0U) {
                         throw Error(
                             "inputs changed repeatedly during compilation", 1);
