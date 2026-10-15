@@ -53,3 +53,128 @@ Valores do cenário de primeira execução. Compilação e link são medidos jun
 O cache do executável evita iniciar o compilador e reduz substancialmente o tempo até `main`. A validação conservadora de arquivos e diretórios ainda domina o custo do cache hit. A PCH padrão ampla foi mais lenta que compilar este programa pequeno sem PCH, em ambos os compiladores. Para esse tipo de programa, `--no-pch` é uma opção útil; uma PCH personalizada deve ser avaliada com os headers reais da aplicação. Nenhuma flag deve ser considerada universalmente mais rápida a partir desta amostra.
 
 Os comandos de reprodução estão no [README](../README.md#métricas-testes-e-benchmarks). Dados brutos, etapas, comandos, versões e tamanhos: [baseline](results.json) e [flags](flags-results.json). Cada JSON identifica o executável medido pelo mesmo SHA-256.
+
+## Profilamento do hit do executável — 14/10/2026, 21h BRT
+
+Medições via NativeLab MCP, launcher Release existente, mesmo programa do
+benchmark, caches isolados, três aquecimentos e trinta amostras por cenário.
+Os tempos abaixo foram medidos sem tracing, com page cache aquecido, sem
+isolamento de CPU. “Com PCH” significa que o executável foi originalmente
+compilado com PCH: em todos estes hits não há compilação nem carregamento da PCH.
+
+| Executável | Até main mediana / p95 (ms) | Launcher até exec (ms) | Lookup (ms) | Identidade do compilador (ms) |
+|---|---:|---:|---:|---:|
+| GCC, com PCH | 30,06 / 32,53 | 27,39 | 26,71 | 0,46 |
+| GCC, sem PCH | 28,17 / 30,66 | 25,90 | 25,26 | 0,46 |
+| Clang, com PCH | 29,50 / 32,97 | 27,07 | 26,45 | 0,41 |
+| Clang, sem PCH | 28,00 / 31,48 | 25,64 | 25,00 | 0,42 |
+
+O lookup representa cerca de 97,5% do tempo interno do launcher no caso GCC
+com PCH. Seu manifest tem 1.058.855 bytes, 3.750 diretórios e 343 arquivos.
+Sem PCH, continuam os mesmos 3.750 diretórios, com 194 arquivos.
+
+O strace desse hit GCC com PCH contabilizou 8.342 chamadas newfstatat,
+366 readlink, 144 read, 16 openat e dois flock. newfstatat correspondeu a
+90,91% do tempo de syscalls reportado por strace, não do tempo real sem tracing.
+Os dois locks levaram aproximadamente 9 microssegundos cada no trace detalhado,
+sem evidência de contenção nesta execução sequencial. Não há fsync, rename,
+getdents64, criação de subprocesso ou execução de compilador no hit observado.
+Os arquivos abertos são bibliotecas do runtime, fonte, dois manifests, locks e
+binário. Não há releitura de conteúdo dos headers nem da PCH.
+
+O microbenchmark ligado à biblioteca de produção isolou as operações sobre o
+manifest GCC com PCH (30 amostras sem tracing, após três aquecimentos por etapa):
+
+| Operação | Mediana (ms) |
+|---|---:|
+| Ler e fazer parse do manifest | 0,95 |
+| Parse de bytes já em memória | 0,68 |
+| Validar manifest completo | 21,54 |
+| Validar apenas os diretórios | 19,51 |
+| Validar apenas os arquivos | 1,79 |
+
+As etapas isoladas usam cópias e caches aquecidos no mesmo processo: não são uma
+decomposição aditiva exata do tempo de uma invocação do launcher. Remover entradas
+é apenas uma técnica de diagnóstico, não uma política correta de cache com as
+garantias atuais. Callgrind nesse microbenchmark também aponta resolução de
+caminhos, fingerprint, alocação de strings e serialização como trabalho relevante
+de CPU; suas contagens de instruções não medem tempo de kernel.
+
+O gargalo é a validação dos diretórios de busca em Manifest::valid
+(src/dependency.cpp), que faz stat via fingerprint e lstat na resolução de cada
+caminho. Isso verifica se apareceram headers que mudariam a resolução dos
+includes, mesmo sem alteração dos headers anteriormente utilizados. O tamanho
+da árvore de includes instalada influencia o custo até para scripts pequenos.
+Não há evidência aqui de que transferir os artefatos do cache para RAM resolveria
+o problema: predominam consultas de metadados de dependências externas ao cache.
+
+Existem duas decisões distintas: preservar a invalidação automática e reduzir
+consultas duplicadas/serialização, ou mudar o contrato para reutilizar o binário
+com base no script/configuração e exigir --rebuild após mudanças externas.
+A segunda elimina grande parte deste trabalho, mas deixa de detectar alterações
+em headers, bibliotecas e toolchain automaticamente. Nenhuma mudança de política
+ou otimização de produção foi aplicada neste profilamento.
+
+Reprodução via NativeLab, a partir da raiz do repositório:
+
+```bash
+python3 benchmarks/profile_cache.py build/cxx_execute --validate-external --output benchmarks/cache-profile-full
+g++ -O3 -std=c++23 -Iinclude benchmarks/profile_manifest.cpp build/libcxx_execute_lib.a -o build/profile_manifest
+# Use o caminho do manifest bin-* no cache isolado informado por results.json:
+build/profile_manifest /caminho/do/cache/cxx_execute/metadata/bin-CHAVE
+valgrind --tool=callgrind --callgrind-out-file=/tmp/manifest.callgrind build/profile_manifest /caminho/do/cache/cxx_execute/metadata/bin-CHAVE
+```
+
+Dados: [amostras e manifests](cache-profile/results.json),
+[etapas isoladas](cache-profile/manifest-phases.csv),
+[resumo strace GCC](cache-profile/g++-pch-strace-summary.txt).
+Traces completos comprimidos e perfil Callgrind ficam em cache-profile.
+O perf instalado não tem o backend correspondente ao kernel. Callgrind direto
+no launcher provoca BYPASS por LD_PRELOAD e não serve para medir esse hit;
+por isso o perfil de CPU foi obtido com o microbenchmark das rotinas de produção.
+
+## Padrões novos: hit direto e PCH opcional — 14/10/2026, 21h BRT
+
+Após o diagnóstico, o padrão passou a `validate_external_dependencies = false`
+e `pch = false`. A validação externa continua disponível na configuração global
+ou adjacente. PCH pode ser ativada com `pch = true`, `--pch-default` ou
+`--pch HEADER`. Alterações externas exigem `--rebuild` quando a validação está
+desabilitada; recompilações continuam validando a PCH que forem reutilizar.
+
+O caminho direto usa um registro de aproximadamente 600 bytes, contendo apenas
+o executável publicado, antes de identificar o compilador. O conteúdo do script,
+opções efetivas, cwd e ambiente de compilação entram na chave. Permissões,
+symlinks e integridade do próprio binário continuam verificadas. O lookup completo
+é usado em misses, com `--rebuild` ou quando a validação externa está habilitada.
+
+Comparação sequencial via NativeLab, mesmo launcher Release, três aquecimentos
+e trinta amostras por caso, sem testes/builds concorrentes. Tempos até main incluem
+criação de processo e escalonamento. Host sem isolamento de CPU; page cache aquecido.
+
+| Executável | Direto: mediana / p95 (ms) | Validação externa: mediana / p95 (ms) | Launcher direto até exec (ms) |
+|---|---:|---:|---:|
+| g++-pch | 2.01 / 2.31 | 29.19 / 31.23 | 0.228 |
+| g++-no-pch | 2.06 / 2.39 | 28.93 / 32.03 | 0.239 |
+| clang++-pch | 2.05 / 2.38 | 31.21 / 32.71 | 0.248 |
+| clang++-no-pch | 1.98 / 2.25 | 29.18 / 31.03 | 0.224 |
+
+No GCC sem PCH, o lookup direto levou 0,053 ms (mediana). O strace registrou
+26 newfstatat e 213 syscalls no total, contra 8.044 newfstatat no perfil original
+sem PCH. O teste de tracing verifica que o hit direto não consulta /usr/include,
+metadata/compiler-* ou metadata/bin-*. O perfil “com PCH” usa --pch-default
+explicitamente; hits não carregam PCH em nenhum modo.
+
+Validação: build Release, testes unitários e 29 testes de integração reais com
+GCC/Clang via NativeLab, sem skips; clang-format e git diff --check passaram.
+Os testes cobrem invalidação externa opcional, precedência global/local, hit com
+compilador removido, --rebuild, PCH desligada por padrão e overrides via CLI/config,
+além de corrupção de artefatos, concorrência e coleta de cache.
+
+Dados brutos: [direto](cache-profile-direct/results.json) e
+[validação externa](cache-profile-full/results.json). Ambos registram o mesmo
+SHA-256 do launcher e preservam summaries e traces comprimidos.
+
+```bash
+python3 benchmarks/profile_cache.py build/cxx_execute --output benchmarks/cache-profile-direct
+python3 benchmarks/profile_cache.py build/cxx_execute --validate-external --output benchmarks/cache-profile-full
+```

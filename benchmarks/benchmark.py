@@ -115,7 +115,7 @@ def main():
                     results['skips'].append('lld unavailable'); continue
                 cache = root / ('cache-' + compiler_name.replace('/', '_') + '-' + profile)
                 environment['XDG_CACHE_HOME'] = str(cache)
-                base = [executable, '--compiler', compiler, '--timings', *profiles[profile]]
+                base = [executable, '--compiler', compiler, '--timings', '--pch-default', *profiles[profile]]
                 for scenario in args.scenarios.split(','):
                     # Cold discovery is measured for the baseline; flag comparisons
                     # use the same established installation and explicit rebuilds.

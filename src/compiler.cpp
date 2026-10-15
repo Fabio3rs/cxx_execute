@@ -39,6 +39,7 @@ std::string resolve(const std::string &name) {
     }
     throw Error("compiler or helper not found: " + name, 127);
 }
+} // namespace
 std::string environment_identity() {
     Strings values;
     for (const auto *name : {"PATH",
@@ -66,6 +67,7 @@ std::string environment_identity() {
     }
     return pack(values);
 }
+namespace {
 void bypass(Compiler &c, const std::string &reason) {
     c.cacheable = false;
     if (c.bypass_reason.empty()) {

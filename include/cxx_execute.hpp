@@ -77,9 +77,10 @@ struct Options {
                 optimization = "0", pch_header;
     Strings program_args, compiler_args;
     Flags flags;
-    bool pch = true, rebuild = false, rebuild_pch = false, verbose = false,
+    bool pch = false, rebuild = false, rebuild_pch = false, verbose = false,
          timings = false;
     bool standard_explicit = false;
+    bool validate_external_dependencies = false;
     std::uint64_t cache_limit = 2048ULL * 1024 * 1024;
 };
 Options options(int argc, char **argv);
@@ -124,6 +125,7 @@ struct Compiler {
     std::string bypass_reason;
 };
 Compiler discover(const Options &options, Cache &cache, Log &log);
+std::string environment_identity();
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
 struct Pch {

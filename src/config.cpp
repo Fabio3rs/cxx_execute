@@ -152,12 +152,17 @@ void config(const fs::path &path, Options &out, bool local) {
                 flags.ld = array(value);
             } else if (key == "ldlibs") {
                 flags.libs = array(value);
-            } else if (key == "pch") {
+            } else if (key == "pch" ||
+                       key == "validate_external_dependencies") {
                 value = trim(value.substr(0, value.find('#')));
                 if (value != "true" && value != "false") {
-                    throw Error("pch must be true or false");
+                    throw Error(key + " must be true or false");
                 }
-                out.pch = value == "true";
+                if (key == "pch") {
+                    out.pch = value == "true";
+                } else {
+                    out.validate_external_dependencies = value == "true";
+                }
             } else if (key == "cache_size_mb") {
                 if (local) {
                     throw Error("cache_size_mb is only allowed in global "
@@ -187,6 +192,7 @@ Options options(int argc, char **argv) {
     Options cli;
     Flags flags;
     std::optional<bool> pch;
+    bool default_pch = false;
     bool ended = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -210,6 +216,7 @@ Options options(int argc, char **argv) {
                 cli.compiler = value();
             } else if (name == "--pch") {
                 cli.pch_header = cxx::absolute(value()).string();
+                default_pch = false;
                 pch = true;
             } else if (name == "--cppflag") {
                 auto v = value();
@@ -229,10 +236,17 @@ Options options(int argc, char **argv) {
                 }
                 if (name == "--no-pch") {
                     pch = false;
+                } else if (name == "--pch-default") {
+                    pch = true;
+                    default_pch = true;
+                    cli.pch_header.clear();
                 } else if (name == "--rebuild") {
                     cli.rebuild = true;
                 } else if (name == "--rebuild-pch") {
                     cli.rebuild_pch = cli.rebuild = true;
+                    if (!pch.has_value()) {
+                        pch = true;
+                    }
                 } else if (name == "--verbose") {
                     cli.verbose = true;
                 } else if (name == "--timings") {
@@ -304,6 +318,8 @@ Options options(int argc, char **argv) {
     merge(out.flags, flags);
     if (!cli.pch_header.empty()) {
         out.pch_header = cli.pch_header;
+    } else if (default_pch) {
+        out.pch_header.clear();
     }
     if (pch) {
         out.pch = *pch;
@@ -334,9 +350,10 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
   --ldflag ARG          Append a link argument (repeatable)
   --lib ARG             Append a library argument (repeatable)
   --pch HEADER          Use a custom prefix header
-  --no-pch              Disable the prefix header
+  --pch-default         Enable the built-in prefix header
+  --no-pch              Disable the prefix header (default)
   --rebuild             Force script compilation
-  --rebuild-pch         Force PCH and script compilation
+  --rebuild-pch         Enable and rebuild PCH, then compile the script
   --verbose             Explain decisions on stderr
   --timings             Report measured launcher stages on stderr
   --help, --version
@@ -345,6 +362,8 @@ Use --cxxflag=-O2 for arguments beginning with '-'. All arguments following
 the script belong to the program. No shell expansion is performed.
 Config: $XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...)
 Script config: script.cpp.cxx.conf. Cache: $XDG_CACHE_HOME/cxx_execute.
+Config validate_external_dependencies = true enables dependency checks on hits
+(default: false). Use --rebuild after external changes when checks are disabled.
 Shebang: #!/usr/bin/env -S cxx_execute
 )";
 }

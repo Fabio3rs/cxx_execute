@@ -52,6 +52,7 @@ Por exemplo, o GCC 13 instalado no ambiente de desenvolvimento não fornece
 ```bash
 cxx_execute --compiler clang++ --verbose --timings hello.cpp
 cxx_execute --no-pch hello.cpp
+cxx_execute --pch-default hello.cpp
 cxx_execute --pch prefix.hpp hello.cpp
 cxx_execute --rebuild hello.cpp
 cxx_execute --rebuild-pch hello.cpp
@@ -86,7 +87,8 @@ diretórios ancestrais.
 compiler = "g++"
 standard = "c++23"
 optimization = "0"
-pch = true
+pch = false
+validate_external_dependencies = false
 cache_size_mb = 2048
 cppflags = []
 cxxflags = ["-pipe"]
@@ -110,6 +112,23 @@ ocorrências de CLI é preservada entre flags de pré-processamento e compilaç�
 As regras de conflitos continuam sendo as do compilador; não há deduplicação.
 `standard` e `optimization` selecionam os padrões iniciais; opções `-std` e `-O`
 nas listas de flags, no ambiente ou na CLI são posteriores a esses padrões.
+
+Por padrão, um script com o mesmo conteúdo e as mesmas opções reutiliza o
+executável diretamente, sem consultar headers, bibliotecas ou o compilador.
+Após alterar essas dependências externas, use `--rebuild` (ou `--rebuild-pch`
+para forçar também a regeneração da PCH).
+
+Para detectar alterações externas automaticamente, configure:
+
+```text
+validate_external_dependencies = true
+```
+
+Essa opção pode estar na configuração global ou em `hello.cpp.cxx.conf`; a
+configuração do script prevalece, inclusive com `false`. O modo completo valida
+as dependências a cada execução e tem custo maior. Mudanças no conteúdo do script,
+flags, seleção de compilador/PCH, cwd e ambiente relevante à compilação continuam
+alterando a chave nos dois modos. Argumentos do programa não alteram essa chave.
 
 | Variável | Uso |
 | --- | --- |
@@ -141,6 +160,13 @@ nunca é substituído. Opções que controlam a saída, a linguagem de entrada,
 dependências e PCH são reservadas pelo launcher.
 
 ## PCH e semântica do fonte
+
+PCH fica desativada por padrão. Use `--pch-default` para ativar o agregador
+embutido, `--pch prefix.hpp` para um header personalizado, ou `pch = true` na
+configuração (com `pch_header` opcional). `--no-pch` desativa mesmo quando a
+configuração a habilita. `--pch-default` também substitui um header personalizado
+da configuração pelo agregador embutido. `--rebuild-pch` habilita e reconstrói a
+PCH e o executável; combinar com `--no-pch` é um erro.
 
 A PCH é um **prefixo incluído antes do script**. Isso significa que uma macro
 como `_GLIBCXX_DEBUG`, que configura um header pré-incluído, precisa ser uma
@@ -180,6 +206,13 @@ podem permitir escrita por grupo/outros, exceto diretórios com sticky bit
 das permissões existentes.
 
 As chaves usam SHA-256 e serialização binária com comprimentos explícitos.
+No modo padrão, um registro compacto associa o conteúdo do script e suas opções
+ao executável publicado. O hit verifica apenas esse artefato local, preservando
+as verificações de permissões, symlinks e integridade do binário; não carrega o
+manifest de dependências externas nem exige que o compilador continue instalado.
+Um cache antigo sem esse registro passa uma vez pelo lookup completo para criá-lo.
+
+Com `validate_external_dependencies = true`, aplica-se a validação completa:
 Metadados incluem dispositivo, inode, tamanho, permissões, mtime e ctime em
 nanossegundos, caminho resolvido e hash. Arquivos inalterados não são relidos.
 Um timestamp alterado com conteúdo igual permite atualizar os metadados sem
@@ -187,10 +220,12 @@ recompilar. O contrato pressupõe filesystem local com metadados confiáveis;
 não cobre adulteração pelo mesmo usuário, restaurações que falsifiquem também
 ctime/inode, ou modificações concorrentes após a última validação.
 
-Dependências de compilação usam `-MD`, incluindo headers de sistema. As da PCH
+Em misses e recompilações, dependências de compilação usam `-MD`, incluindo
+headers de sistema. As da PCH
 são armazenadas separadamente e incorporadas à validade do binário. GNU ld e
 lld fornecem depfiles com bibliotecas estáticas, objetos e scripts de link.
-Symlinks e mudanças nos diretórios de busca também são validados para detectar
+No modo de validação completa, symlinks e mudanças nos diretórios de busca
+também são validados para detectar
 arquivos novos que alterem a resolução. A varredura conservadora de diretórios
 é limitada a 20000 entradas; ultrapassar o limite desativa a reutilização.
 
@@ -205,6 +240,10 @@ arbitrárias não fazem parte do contrato suportado. Os diretórios de configura
 informados pelo Clang são observados: a presença de arquivos `.cfg` potencialmente
 implícitos desativa a reutilização, assim como uma busca de configuração que
 não possa ser inspecionada. `--config`, LTO e plugins também usam BYPASS.
+
+Na compilação, os filtros conservadores acima continuam aplicáveis aos dois
+modos. Uma PCH reutilizada durante uma compilação também continua sendo validada;
+desativar a validação externa evita esse trabalho apenas no hit do executável.
 
 Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
 binários completos por rename atômico, seguidos de manifests atômicos. Entradas
@@ -246,8 +285,12 @@ amostras, mediana, p95, versões, comandos e tamanhos em JSON. O cenário `cold`
 limpa somente o cache da ferramenta; não limpa o page cache do Linux. Executar benchmarks
 sem builds/testes concorrentes. Não se presume que PCH, `-pipe` ou lld sejam
 sempre mais rápidos. Veja os [resultados locais medidos](benchmarks/RESULTS.md),
-com dados brutos de vinte amostras por cenário. Neste exemplo pequeno, o cache
+com dados brutos por cenário. Na medição original com validação externa, o cache
 hit ficou perto de 30 ms; a PCH ampla foi mais lenta que compilar sem PCH.
+O hit direto e a PCH desativada são agora os padrões. Os benchmarks que comparam
+PCH habilitam `--pch-default` explicitamente. Na comparação atual com o mesmo
+launcher, o hit direto ficou perto de 2 ms até `main`, contra 29–31 ms com
+validação externa. Veja os dados e as condições em benchmarks/RESULTS.md.
 
 A suíte usa GCC/Clang reais, cache e configuração isolados. Inclui invalidação,
 PCH, concorrência, stdin, argumentos, sinais, caminhos especiais, bibliotecas,
@@ -255,7 +298,7 @@ configuração inválida e artefatos corrompidos. Quando disponível, strace ver
 que cache hit não inicia compilador. Testes não disponíveis são explicitamente
 marcados, sem simular resultados.
 
-A validação local final passou nos testes unitários e em 25 testes de integração
+A validação local anterior passou nos testes unitários e em 25 testes de integração
 sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
 ASan/UBSan e instalação também foram verificados. O `clang-format` passou com a
 configuração do repositório. O `clang-tidy` foi executado; ainda há avisos de

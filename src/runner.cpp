@@ -94,6 +94,67 @@ int run(int argc, char **argv) {
     if (fingerprint(script) != script_stamp) {
         throw Error("script changed while being read; retry the invocation", 1);
     }
+    auto selection =
+        o.pch ? (o.pch_header.empty() ? std::string(default_pch)
+                                      : cxx::absolute(o.pch_header).string())
+              : "no-pch";
+    Strings program{o.script};
+    append(program, o.program_args);
+    // A small receipt lets the default policy execute before toolchain
+    // discovery or external dependency validation. Only the published binary
+    // itself is checked; source and effective options are part of the key.
+    fs::path direct_metadata;
+    std::string direct_key;
+    std::unique_ptr<Lock> direct_lock;
+    if (!o.validate_external_dependencies) {
+        direct_key = hash(pack(
+            {std::string(format_version), "direct-1", source, o.script,
+             script.string(), o.compiler, pack(o.compiler_args), o.standard,
+             o.standard_explicit ? "explicit" : "automatic", o.optimization,
+             pack(o.flags.ordered), pack(o.flags.ld), pack(o.flags.libs),
+             selection, fs::current_path().string(), environment_identity()}));
+        direct_metadata = cache.root / "metadata" / ("direct-" + direct_key);
+        direct_lock =
+            std::make_unique<Lock>(cache.lock_path("direct-" + direct_key));
+        auto lookup_start = Clock::now();
+        if (!o.rebuild && safe_file(direct_metadata)) {
+            try {
+                auto receipt = Manifest::parse(read_file(direct_metadata));
+                std::string reason;
+                bool refreshed = false;
+                if (receipt.extra == Strings{direct_key} &&
+                    receipt.files.size() == 1 && receipt.dirs.empty() &&
+                    fs::path(receipt.files[0].path).parent_path() ==
+                        cache.root / "binaries" &&
+                    receipt.valid(reason, refreshed)) {
+                    auto fd = executable_fd(receipt.files[0].path);
+                    if (refreshed) {
+                        atomic_write(direct_metadata, receipt.serialize());
+                    }
+                    log.message(
+                        "Binary cache: HIT (external validation disabled)");
+                    log.message("PCH: not loaded (binary HIT)");
+                    log.timing("Cache lookup", lookup_start);
+                    log.report();
+                    execute(fd.value, program);
+                }
+            } catch (const Error &e) {
+                if (e.code == 126) {
+                    throw;
+                }
+                log.message("Direct cache entry ignored: " +
+                            std::string(e.what()));
+            }
+        }
+    }
+    auto publish_direct = [&](const fs::path &binary) {
+        if (!direct_metadata.empty()) {
+            Manifest receipt;
+            receipt.extra = {direct_key};
+            receipt.add_file(binary);
+            atomic_write(direct_metadata, receipt.serialize());
+        }
+    };
     auto begin = Clock::now();
     auto compiler = discover(o, cache, log);
     log.timing("Compiler identity", begin);
@@ -101,10 +162,6 @@ int run(int argc, char **argv) {
         compiler.cacheable = false;
         compiler.bypass_reason = "volatile or opaque preprocessing in script";
     }
-    auto selection =
-        o.pch ? (o.pch_header.empty() ? std::string(default_pch)
-                                      : cxx::absolute(o.pch_header).string())
-              : "no-pch";
     auto key = hash(
         pack({std::string(format_version), source, o.script, script.string(),
               compiler.identity, pack(compiler.compile_flags), pack(o.flags.ld),
@@ -112,8 +169,6 @@ int run(int argc, char **argv) {
     auto binary = cache.root / "binaries" / (key + ".bin");
     auto metadata = cache.root / "metadata" / ("bin-" + key);
     Lock lock(cache.lock_path("bin-" + key));
-    Strings program{o.script};
-    append(program, o.program_args);
     begin = Clock::now();
     if (compiler.cacheable && !o.rebuild && safe_file(binary) &&
         safe_file(metadata)) {
@@ -131,6 +186,7 @@ int run(int argc, char **argv) {
                     atomic_write(metadata, manifest.serialize());
                 }
                 auto fd = executable_fd(binary);
+                publish_direct(binary);
                 log.message("Binary cache: HIT");
                 log.message("PCH: not loaded (binary HIT)");
                 log.timing("Cache lookup", begin);
@@ -331,6 +387,7 @@ int run(int argc, char **argv) {
             fs::rename(output, binary);
             manifest.add_file(binary);
             atomic_write(metadata, manifest.serialize());
+            publish_direct(binary);
             fd = executable_fd(binary);
         } else {
             log.message("Binary cache: BYPASS (" + compiler.bypass_reason +

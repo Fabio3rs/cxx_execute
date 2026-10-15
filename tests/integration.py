@@ -40,6 +40,11 @@ class Integration(unittest.TestCase):
         path.write_text(text)
         return path
 
+    def external_validation(self):
+        config = self.root / 'config/cxx_execute'
+        config.mkdir(parents=True, exist_ok=True)
+        (config / 'config.conf').write_text('validate_external_dependencies = true\n')
+
     def run_script(self, compiler, path, args=(), flags=('--no-pch', '--verbose'),
                    input='', env=None, cwd=None, code=0):
         result = subprocess.run([EXE, '--compiler', compiler, *flags, str(path), *args],
@@ -62,9 +67,11 @@ std::cerr << "program stderr"; return 17; }
                 self.assertEqual(second.stdout, f'{path}|2|a b|other')
                 self.assertIn('program stderr', first.stderr)
                 self.assertIn('Binary cache: HIT', second.stderr)
-                self.assertIn('identity HIT', second.stderr)
+                self.assertIn('external validation disabled', second.stderr)
+                self.assertNotIn('Compiler:', second.stderr)
 
     def test_source_headers_and_link_inputs(self):
+        self.external_validation()
         header = self.scripts / 'value.hpp'; nested = self.scripts / 'nested.hpp'
         nested.write_text('#define VALUE 3\n'); header.write_text('#include "nested.hpp"\n')
         path = self.script('#include "value.hpp"\nint main(){return VALUE;}\n')
@@ -79,24 +86,92 @@ std::cerr << "program stderr"; return 17; }
                 nested.write_text('#define VALUE 5\n'); os.utime(nested, ns=(old.st_atime_ns, old.st_mtime_ns))
                 self.run_script(c, path, code=5)
 
+    def test_default_direct_hit_and_explicit_rebuild(self):
+        header = self.scripts / 'value.hpp'
+        path = self.script('#include "value.hpp"\nint main(){return VALUE;}\n')
+        for c in COMPILERS:
+            for flags in (('--no-pch', '--verbose'),
+                          ('--pch', str(header), '--verbose')):
+                header.write_text('#pragma once\n#define VALUE 3\n')
+                self.run_script(c, path, flags=(*flags, '--rebuild'), code=3)
+                header.write_text('#pragma once\n#define VALUE 4\n')
+                hit = self.run_script(c, path, flags=flags, code=3)
+                self.assertIn('external validation disabled', hit.stderr)
+                self.assertNotIn('Compiler:', hit.stderr)
+                self.run_script(c, path, flags=(*flags, '--rebuild'), code=4)
+                self.assertIn('Binary cache: HIT', self.run_script(c, path, flags=flags, code=4).stderr)
+        # Source contents still invalidate even with preserved mtime.
+        stamp = path.stat()
+        path.write_text('#include "value.hpp"\nint main(){return 1 + 1;}\n')
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertIn('Binary cache: MISS', self.run_script(COMPILERS[0], path, code=2).stderr)
+
+    def test_external_validation_config_precedence(self):
+        header = self.scripts / 'value.hpp'
+        header.write_text('#define VALUE 1\n')
+        path = self.script('#include "value.hpp"\nint main(){return VALUE;}\n')
+        c = COMPILERS[0]
+        self.run_script(c, path, code=1)
+        self.external_validation()
+        header.write_text('#define VALUE 2\n')
+        self.assertIn('Binary cache: MISS', self.run_script(c, path, code=2).stderr)
+        local = Path(str(path) + '.cxx.conf')
+        local.write_text('validate_external_dependencies = false\n')
+        self.run_script(c, path, code=2)
+        header.write_text('#define VALUE 3\n')
+        self.assertIn('external validation disabled', self.run_script(c, path, code=2).stderr)
+        local.unlink()
+        self.run_script(c, path, code=3)
+        local.write_text('validate_external_dependencies = "false"\n')
+        self.assertIn('must be true or false', self.run_script(c, path, code=2).stderr)
+
+    def test_direct_hit_without_installed_compiler(self):
+        compiler = self.root / 'compiler'
+        compiler.symlink_to(COMPILERS[0])
+        path = self.script('int main(){return 0;}\n')
+        self.run_script(str(compiler), path)
+        compiler.unlink()
+        self.assertIn('external validation disabled', self.run_script(str(compiler), path).stderr)
+        self.run_script(str(compiler), path, flags=('--no-pch', '--rebuild'), code=127)
+
     def test_pch_reuse_rebuild_and_syntax(self):
         path = self.script('int main(){return 0;}\n')
         for c in COMPILERS:
             with self.subTest(compiler=c):
-                first = self.run_script(c, path, flags=('--verbose',))
+                first = self.run_script(c, path, flags=('--pch-default', '--verbose',))
                 self.assertIn('PCH: MISS', first.stderr)
-                self.assertIn('Binary cache: HIT', self.run_script(c, path, flags=('--verbose',)).stderr)
-                warm = self.run_script(c, path, flags=('--verbose', '--rebuild'))
+                self.assertIn('Binary cache: HIT', self.run_script(c, path, flags=('--pch-default', '--verbose',)).stderr)
+                warm = self.run_script(c, path, flags=('--pch-default', '--verbose', '--rebuild'))
                 self.assertIn('PCH: HIT', warm.stderr)
                 path.write_text('int main(){ syntax error; }\n')
-                bad = self.run_script(c, path, flags=('--verbose',), code=1)
+                bad = self.run_script(c, path, flags=('--pch-default', '--verbose',), code=1)
                 self.assertIn('PCH: HIT', bad.stderr)
                 self.assertNotIn('PCH rejected', bad.stderr)
                 path.write_text('int main(){return 0;}\n')
-                rebuilt = self.run_script(c, path, flags=('--verbose', '--rebuild-pch'))
+                rebuilt = self.run_script(c, path, flags=('--pch-default', '--verbose', '--rebuild-pch'))
                 self.assertIn('PCH: MISS', rebuilt.stderr)
 
+    def test_pch_is_opt_in_and_cli_overrides_config(self):
+        path = self.script('int main(){return 0;}\n')
+        local = Path(str(path) + '.cxx.conf')
+        header = self.scripts / 'prefix.hpp'
+        header.write_text('#include <vector>\n')
+        for c in COMPILERS:
+            local.unlink(missing_ok=True)
+            result = self.run_script(c, path, flags=('--verbose', '--rebuild'))
+            self.assertIn('PCH: OFF', result.stderr)
+            local.write_text('pch = true\npch_header = "prefix.hpp"\n')
+            result = self.run_script(c, path, flags=('--verbose', '--rebuild'))
+            self.assertIn('PCH: MISS', result.stderr)
+            result = self.run_script(c, path, flags=('--no-pch', '--verbose', '--rebuild'))
+            self.assertIn('PCH: OFF', result.stderr)
+            local.write_text('pch = false\npch_header = "does-not-exist.hpp"\n')
+            result = self.run_script(c, path, flags=('--pch-default', '--verbose', '--rebuild'))
+            self.assertIn('PCH: MISS', result.stderr)
+            self.run_script(c, path, flags=('--no-pch', '--rebuild-pch'), code=2)
+
     def test_custom_pch_and_corruption(self):
+        self.external_validation()
         header = self.scripts / 'prefix.hpp'; header.write_text('#define VALUE 3\n')
         path = self.script('int main(){return VALUE;}\n')
         for c in COMPILERS:
@@ -180,6 +255,7 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
             self.assertEqual(result.returncode, 7, result.stderr)
 
     def test_static_library_change_and_link_only_flags(self):
+        self.external_validation()
         library_source = self.scripts / 'library.cpp'
         archive = self.scripts / 'libvalue.a'
         path = self.script('extern int value(); int main(){return value();}\n')
@@ -225,7 +301,7 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
         path = self.script('int main(){return 0;}\n')
         self.run_script(COMPILERS[0], path)
         trace = self.root / 'trace.log'
-        result = subprocess.run([tracer, '-f', '-e', 'trace=execve,execveat', '-o', str(trace),
+        result = subprocess.run([tracer, '-f', '-e', 'trace=%file', '-o', str(trace),
                                  EXE, '--compiler', COMPILERS[0], '--no-pch', '--verbose', str(path)],
                                 env=self.env, cwd=self.root, capture_output=True, text=True)
         if 'Operation not permitted' in result.stderr:
@@ -233,10 +309,14 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Binary cache: HIT', result.stderr)
         lines = trace.read_text().splitlines()
+        self.assertNotIn('/usr/include', trace.read_text())
+        self.assertNotIn('/metadata/compiler-', trace.read_text())
+        self.assertNotIn('/metadata/bin-', trace.read_text())
         self.assertEqual(sum('execve(' in line for line in lines), 1, lines)
         self.assertEqual(sum('execveat(' in line for line in lines), 1, lines)
 
     def test_new_header_shadows_previous_search_result(self):
+        self.external_validation()
         first = self.scripts / 'first'; second = self.scripts / 'second'
         first.mkdir(); second.mkdir(); (second / 'select.hpp').write_text('#define VALUE 1\n')
         path = self.script('#include <select.hpp>\nint main(){return VALUE;}\n')
@@ -282,8 +362,8 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
         path = self.script('int main(){return value();}\n')
         for c in COMPILERS:
             environment = dict(self.env, CPPFLAGS=f'-include "{forced}"', LDLIBS='-pthread')
-            self.run_script(c, path, flags=('--verbose',), env=environment, code=19)
-            result = self.run_script(c, path, flags=('--verbose', '--rebuild'), env=environment, code=19)
+            self.run_script(c, path, flags=('--pch-default', '--verbose',), env=environment, code=19)
+            result = self.run_script(c, path, flags=('--pch-default', '--verbose', '--rebuild'), env=environment, code=19)
             self.assertIn('PCH: HIT', result.stderr)
 
     def test_compiler_rejects_incompatible_pch_and_recovers_once(self):
@@ -323,6 +403,7 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
             self.assertEqual(result.stderr.count('PCH rejected'), 1, result.stderr)
 
     def test_compiler_identity_change_and_cache_quota(self):
+        self.external_validation()
         # Change the actual ELF bytes while retaining a working GCC driver.
         if not shutil.which('g++'):
             self.skipTest('GCC-specific relocation test requires g++')
@@ -364,6 +445,7 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
                 path.chmod(0o600)
 
     def test_library_search_paths_in_compile_flags(self):
+        self.external_validation()
         first = self.root / 'first library'; second = self.root / 'second library'
         first.mkdir(); second.mkdir()
         source = self.root / 'lib.cpp'; obj = self.root / 'lib.o'
@@ -402,6 +484,7 @@ int main(){auto l=std::source_location::current();std::printf("%d|%s|%d|%s|%u",V
                 future.result()
 
     def test_clang_implicit_configuration_disables_reuse(self):
+        self.external_validation()
         original = shutil.which('clang++')
         if not original:
             self.skipTest('Clang required')
