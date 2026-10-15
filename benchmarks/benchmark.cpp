@@ -1,4 +1,6 @@
 #!/usr/bin/env -S cxx_execute
+#include <algorithm>
+
 #include "benchmark_support.hpp"
 using namespace bench;
 int main(int argc, char **argv) {
@@ -9,13 +11,15 @@ int main(int argc, char **argv) {
             {"O2", {"--cxxflag=-O2"}},
             {"pipe", {"--cxxflag=-pipe"}},
             {"lld", {"--ldflag=-fuse-ld=lld"}}};
-        for (auto &p : split(o.profiles))
+        for (auto &p : split(o.profiles)) {
             require(profiles.contains(p), "Unknown profile: " + p);
-        for (auto &s : split(o.scenarios))
+        }
+        for (auto &s : split(o.scenarios)) {
             require(s == "cold" || s == "no_pch" || s == "prepared_pch" ||
                         s == "hit" || s == "source_change" ||
                         s == "header_change",
                     "Unknown scenario: " + s);
+        }
         Json results = Json::Object{
             {"machine", machine()},
             {"cpu", ""},
@@ -33,23 +37,27 @@ int main(int argc, char **argv) {
         std::strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%SZ",
                       std::gmtime(&now));
         results["timestamp_utc"] = date;
-        for (auto &line : split(read("/proc/cpuinfo"), '\n'))
+        for (auto &line : split(read("/proc/cpuinfo"), '\n')) {
             if (line.starts_with("model name")) {
                 results["cpu_model"] = line.substr(line.find(':') + 2);
                 break;
             }
+        }
         std::vector<double> startups;
         for (int i = 0; i < o.warmups + o.samples; ++i) {
             Process p({o.executable, "--version"});
             auto r = p.wait();
             require(r.code == 0, r.err);
-            if (i >= o.warmups)
+            if (i >= o.warmups) {
                 startups.push_back(milliseconds(Clock::now() - p.start));
+            }
         }
         results["version_startup_ms"] = summary(startups);
         Temp temp;
-        auto root = temp.path, scripts = root / "scripts",
-             script = scripts / "bench.cpp", header = scripts / "value.hpp";
+        auto root = temp.path;
+        auto scripts = root / "scripts";
+        auto script = scripts / "bench.cpp";
+        auto header = scripts / "value.hpp";
         write(script, source);
         write(header, "#define VALUE 1\n");
         auto env = isolated(root);
@@ -66,7 +74,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 auto label = name;
-                std::replace(label.begin(), label.end(), '/', '_');
+                std::ranges::replace(label, '/', '_');
                 auto cache = root / ("cache-" + label + "-" + profile);
                 env["XDG_CACHE_HOME"] = cache;
                 Args base = {o.executable, "--compiler", compiler, "--timings",
@@ -74,48 +82,57 @@ int main(int argc, char **argv) {
                 base.insert(base.end(), profiles[profile].begin(),
                             profiles[profile].end());
                 for (auto &scenario : split(o.scenarios)) {
-                    if (scenario == "cold" && profile != "base")
+                    if (scenario == "cold" && profile != "base") {
                         continue;
+                    }
                     write(script, source);
                     write(header, "#define VALUE 1\n");
                     auto initial = base;
                     initial.push_back(script);
-                    if (scenario != "cold")
+                    if (scenario != "cold") {
                         measure(initial, env, root);
+                    }
                     std::vector<double> elapsed;
                     std::map<std::string, std::vector<double>> stages;
                     Args cmd;
                     for (int i = 0; i < o.warmups + o.samples; ++i) {
                         cmd = base;
-                        if (scenario == "cold")
+                        if (scenario == "cold") {
                             fs::remove_all(cache);
-                        else if (scenario == "no_pch") {
-                            cmd.push_back("--no-pch");
-                            cmd.push_back("--rebuild");
-                        } else if (scenario == "prepared_pch")
-                            cmd.push_back("--rebuild");
-                        else if (scenario == "source_change")
+                        } else if (scenario == "no_pch") {
+                            cmd.emplace_back("--no-pch");
+                            cmd.emplace_back("--rebuild");
+                        } else if (scenario == "prepared_pch") {
+                            cmd.emplace_back("--rebuild");
+                        } else if (scenario == "source_change") {
                             write(script, source + "\n// revision " +
                                               std::to_string(i) + "\n");
-                        else if (scenario == "header_change")
+                        } else if (scenario == "header_change") {
                             write(header, "#define VALUE " +
                                               std::to_string(i + 2) + "\n");
+                        }
                         cmd.push_back(script);
                         auto m = measure(cmd, env, root);
                         if (i >= o.warmups) {
                             elapsed.push_back(m.ms);
-                            for (auto &[k, v] : m.stages)
+                            for (auto &[k, v] : m.stages) {
                                 stages[k].push_back(v);
+                            }
                         }
                     }
                     auto cache_root = cache / "cxx_execute";
-                    uintmax_t artifact_bytes = 0, executable_bytes = 0;
-                    for (auto &p : files(cache_root / "pch"))
-                        if (p.extension() == ".pch" || p.extension() == ".gch")
+                    uintmax_t artifact_bytes = 0;
+                    uintmax_t executable_bytes = 0;
+                    for (auto &p : files(cache_root / "pch")) {
+                        if (p.extension() == ".pch" ||
+                            p.extension() == ".gch") {
                             artifact_bytes += fs::file_size(p);
-                    for (auto &p : files(cache_root / "binaries", ".bin"))
+                        }
+                    }
+                    for (auto &p : files(cache_root / "binaries", ".bin")) {
                         executable_bytes =
                             std::max(executable_bytes, fs::file_size(p));
+                    }
                     auto times = summary(elapsed);
                     results["results"].push(
                         Json::Object{{"compiler", compiler},

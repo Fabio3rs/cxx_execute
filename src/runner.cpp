@@ -356,7 +356,7 @@ int run(int argc, char **argv) {
                 bool refreshed = false;
                 if (!manifest.valid(reason, refreshed) ||
                     changed_since(manifest, compile_start, cache.root)) {
-                    if (attempt != 0u) {
+                    if (attempt != 0U) {
                         throw Error(
                             "inputs changed repeatedly during compilation", 1);
                     }

@@ -22,20 +22,22 @@ inline Measurement measure(const Args &cmd, const Env &env,
                            const fs::path &cwd) {
     auto r = run(cmd, env, cwd, "", true);
     require(r.code == 0, "Benchmark failed:\n" + r.err);
-    Measurement m{r.main_ms, {}};
+    Measurement m{.ms = r.main_ms, .stages = {}};
     std::regex pattern(R"(^([^\n]+): ([0-9.]+) ms$)");
     for (auto &line : split(r.err, '\n')) {
         std::smatch match;
-        if (std::regex_match(line, match, pattern))
+        if (std::regex_match(line, match, pattern)) {
             m.stages[match[1]] = std::stod(match[2]);
+        }
     }
     return m;
 }
 inline Json
 stage_summary(const std::map<std::string, std::vector<double>> &samples) {
     Json result = Json::Object{};
-    for (auto &[k, v] : samples)
+    for (const auto &[k, v] : samples) {
         result[k] = summary(v);
+    }
     return result;
 }
 struct Options {
@@ -77,20 +79,21 @@ struct Options {
                     require(end == value.size(), "Invalid number: " + value);
                     return n;
                 };
-                if (key == "--samples")
+                if (key == "--samples") {
                     samples = number();
-                else if (key == "--output")
+                } else if (key == "--output") {
                     output = value;
-                else if (key == "--compilers")
+                } else if (key == "--compilers") {
                     compilers = value;
-                else if (key == "--warmups" && !profile)
+                } else if (key == "--warmups" && !profile) {
                     warmups = number();
-                else if (key == "--profiles" && !profile)
+                } else if (key == "--profiles" && !profile) {
                     profiles = value;
-                else if (key == "--scenarios" && !profile)
+                } else if (key == "--scenarios" && !profile) {
                     scenarios = value;
-                else
+                } else {
                     throw std::runtime_error("Unknown option: " + key);
+                }
             } else {
                 require(executable.empty(), "Unexpected argument: " + key);
                 executable = fs::absolute(key);

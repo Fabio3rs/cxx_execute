@@ -290,7 +290,7 @@ void private_dir(const fs::path &path) {
     }
     struct stat s{};
     if ((::lstat(path.c_str(), &s) != 0) || !S_ISDIR(s.st_mode) ||
-        s.st_uid != ::geteuid() || ((s.st_mode & 0077) != 0u)) {
+        s.st_uid != ::geteuid() || ((s.st_mode & 0077) != 0U)) {
         throw Error("unsafe cache directory (must be owned by this user, mode "
                     "0700, not a symlink): " +
                     path.string());
@@ -299,7 +299,7 @@ void private_dir(const fs::path &path) {
 bool safe_file(const fs::path &path) {
     struct stat s{};
     return (::lstat(path.c_str(), &s) == 0) && S_ISREG(s.st_mode) &&
-           s.st_uid == ::geteuid() && ((s.st_mode & 0022) == 0u);
+           s.st_uid == ::geteuid() && ((s.st_mode & 0022) == 0U);
 }
 TempDir::TempDir(const fs::path &parent) {
     std::string name = (parent / "job-XXXXXX").string();

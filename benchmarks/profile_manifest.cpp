@@ -20,8 +20,12 @@ int main(int argc, char **argv) {
             for (int i = -3; i < 30; ++i) {
                 auto manifest = original;
                 const std::string mode(phase);
-                if (mode == "validate_directories") manifest.files.clear();
-                if (mode == "validate_files") manifest.dirs.clear();
+                if (mode == "validate_directories") {
+                    manifest.files.clear();
+                }
+                if (mode == "validate_files") {
+                    manifest.dirs.clear();
+                }
                 bool refreshed = false;
                 std::string reason;
                 const auto start = cxx::Clock::now();
@@ -34,7 +38,9 @@ int main(int argc, char **argv) {
                 }
                 const auto ms = std::chrono::duration<double, std::milli>(
                     cxx::Clock::now() - start).count();
-                if (i >= 0) std::cout << phase << ',' << i << ',' << ms << '\n';
+                if (i >= 0) {
+                    std::cout << phase << ',' << i << ',' << ms << '\n';
+                }
             }
         }
     } catch (const std::exception &error) {

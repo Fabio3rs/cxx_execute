@@ -40,8 +40,9 @@ using Clock = std::chrono::steady_clock;
 using Args = std::vector<std::string>;
 using Env = std::map<std::string, std::string>;
 inline void require(bool ok, const std::string &message) {
-    if (!ok)
+    if (!ok) {
         throw std::runtime_error(message);
+    }
 }
 inline std::string read(const fs::path &p) {
     std::ifstream f(p, std::ios::binary);
@@ -49,8 +50,9 @@ inline std::string read(const fs::path &p) {
     return {std::istreambuf_iterator<char>(f), {}};
 }
 inline void write(const fs::path &p, const std::string &s) {
-    if (!p.parent_path().empty())
+    if (!p.parent_path().empty()) {
         fs::create_directories(p.parent_path());
+    }
     std::ofstream f(p, std::ios::binary);
     f << s;
     require(bool(f), "Cannot write " + p.string());
@@ -59,13 +61,14 @@ inline Args split(const std::string &s, char delimiter = ',') {
     Args result;
     std::istringstream in(s);
     std::string v;
-    while (std::getline(in, v, delimiter))
+    while (std::getline(in, v, delimiter)) {
         result.push_back(v);
+    }
     return result;
 }
 inline Env environment() {
     Env e;
-    for (auto p = environ; *p; ++p) {
+    for (auto *p = environ; *p != nullptr; ++p) {
         std::string s = *p;
         auto at = s.find('=');
         e[s.substr(0, at)] = s.substr(at + 1);
@@ -74,24 +77,27 @@ inline Env environment() {
 }
 inline Env isolated(const fs::path &root) {
     auto e = environment();
-    for (auto key :
+    for (const auto *key :
          {"CXX", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LDLIBS", "CPATH",
           "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH",
-          "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"})
+          "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"}) {
         e.erase(key);
+    }
     e["XDG_CACHE_HOME"] = (root / "cache").string();
     e["XDG_CONFIG_HOME"] = (root / "config").string();
     return e;
 }
 inline std::string which(const std::string &name) {
-    if (name.find('/') != std::string::npos)
+    if (name.find('/') != std::string::npos) {
         return access(name.c_str(), X_OK) == 0 ? fs::absolute(name).string()
                                                : "";
+    }
     auto e = environment();
     for (auto &dir : split(e["PATH"], ':')) {
         auto p = fs::path(dir.empty() ? "." : dir) / name;
-        if (access(p.c_str(), X_OK) == 0)
+        if (access(p.c_str(), X_OK) == 0) {
             return fs::absolute(p).string();
+        }
     }
     return "";
 }
@@ -136,22 +142,27 @@ struct Process {
         write(io.path / "in", input);
         write(io.path / "out", "");
         write(io.path / "err", "");
-        if (measure)
+        if (measure) {
             env["CXX_EXECUTE_BENCH_FD"] = "3";
+        }
         Args vars;
-        for (auto &[k, v] : env)
+        for (auto &[k, v] : env) {
             vars.push_back(k + "=" + v);
+        }
         int pipefd[2] = {-1, -1};
         if (measure) {
             require(pipe2(pipefd, O_CLOEXEC) == 0, "pipe failed");
             marker = pipefd[0];
         }
-        std::vector<char *> av, ev;
-        for (auto &a : args)
+        std::vector<char *> av;
+        std::vector<char *> ev;
+        for (const auto &a : args) {
             av.push_back(const_cast<char *>(a.c_str()));
+        }
         av.push_back(nullptr);
-        for (auto &v : vars)
+        for (auto &v : vars) {
             ev.push_back(v.data());
+        }
         ev.push_back(nullptr);
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
@@ -161,12 +172,14 @@ struct Process {
                                          O_WRONLY, 0600);
         posix_spawn_file_actions_addopen(&actions, 2, (io.path / "err").c_str(),
                                          O_WRONLY, 0600);
-        if (!cwd.empty())
+        if (!cwd.empty()) {
             posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str());
+        }
         if (measure) {
             posix_spawn_file_actions_adddup2(&actions, pipefd[1], 3);
-            if (pipefd[1] != 3)
+            if (pipefd[1] != 3) {
                 posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+            }
         }
         posix_spawnattr_t attr;
         posix_spawnattr_init(&attr);
@@ -177,11 +190,13 @@ struct Process {
             posix_spawnp(&pid, av[0], &actions, &attr, av.data(), ev.data());
         posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attr);
-        if (measure)
+        if (measure) {
             close(pipefd[1]);
-        if (error) {
-            if (marker >= 0)
+        }
+        if (error != 0) {
+            if (marker >= 0) {
                 close(marker);
+            }
             marker = -1;
             pid = -1;
             throw std::runtime_error("spawn " + args[0] + ": " +
@@ -192,18 +207,19 @@ struct Process {
     bool poll() {
         if (!done) {
             auto r = waitpid(pid, &status, WNOHANG);
-            if (r == pid)
+            if (r == pid) {
                 done = true;
-            else if (r < 0 && errno != EINTR)
+            } else if (r < 0 && errno != EINTR) {
                 throw std::runtime_error("waitpid failed");
+            }
         }
         return done;
     }
     Result wait(int seconds = 90) {
         auto deadline = start + std::chrono::seconds(seconds);
         if (marker >= 0) {
-            pollfd fd{marker, POLLIN, 0};
-            int r;
+            pollfd fd{.fd = marker, .events = POLLIN, .revents = 0};
+            int r = 0;
             do {
                 r = ::poll(&fd, 1,
                            std::max(0, int(std::chrono::duration_cast<
@@ -222,7 +238,7 @@ struct Process {
             require(Clock::now() < deadline,
                     "Process timeout: " + read(io.path / "err"));
             if (pidfd >= 0) {
-                pollfd fd{pidfd, POLLIN, 0};
+                pollfd fd{.fd = pidfd, .events = POLLIN, .revents = 0};
                 const auto remaining =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         deadline - Clock::now())
@@ -234,8 +250,11 @@ struct Process {
                 std::this_thread::sleep_for(1ms);
             }
         }
-        return {WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
-                read(io.path / "out"), read(io.path / "err"), main_ms};
+        return {.code =
+                    WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
+                .out = read(io.path / "out"),
+                .err = read(io.path / "err"),
+                .main_ms = main_ms};
     }
     ~Process() {
         if (pid > 0 && !done) {
@@ -243,10 +262,12 @@ struct Process {
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
         }
-        if (marker >= 0)
+        if (marker >= 0) {
             close(marker);
-        if (pidfd >= 0)
+        }
+        if (pidfd >= 0) {
             close(pidfd);
+        }
     }
 };
 inline Result run(const Args &args, const Env &env = environment(),
@@ -272,19 +293,24 @@ inline void excludes(const std::string &s, const std::string &part) {
 inline std::vector<fs::path> files(const fs::path &root,
                                    const std::string &suffix = "") {
     std::vector<fs::path> v;
-    if (fs::exists(root))
-        for (auto &e : fs::recursive_directory_iterator(root))
+    if (fs::exists(root)) {
+        for (const auto &e : fs::recursive_directory_iterator(root)) {
             if (e.is_regular_file() &&
-                (suffix.empty() || e.path().extension() == suffix))
+                (suffix.empty() || e.path().extension() == suffix)) {
                 v.push_back(e.path());
-    std::sort(v.begin(), v.end());
+            }
+        }
+    }
+    std::ranges::sort(v);
     return v;
 }
 inline uintmax_t size(const fs::path &root) {
     uintmax_t n = 0;
-    for (auto &p : files(root))
-        if (!fs::is_symlink(p))
+    for (auto &p : files(root)) {
+        if (!fs::is_symlink(p)) {
             n += fs::file_size(p);
+        }
+    }
     return n;
 }
 inline std::string sha256(const fs::path &p) {
@@ -297,8 +323,9 @@ inline Args unpack(const std::string &data) {
     while (pos < data.size()) {
         require(data.size() - pos >= 8, "Truncated manifest");
         uint64_t n = 0;
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 8; ++i) {
             n |= uint64_t(static_cast<unsigned char>(data[pos++])) << (8 * i);
+        }
         require(n <= data.size() - pos, "Truncated manifest field");
         fields.push_back(data.substr(pos, n));
         pos += n;
@@ -307,10 +334,11 @@ inline Args unpack(const std::string &data) {
 }
 inline std::string pack(const Args &fields) {
     std::string s;
-    for (auto &f : fields) {
+    for (const auto &f : fields) {
         uint64_t n = f.size();
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 8; ++i) {
             s += char(n >> (i * 8));
+        }
         s += f;
     }
     return s;
@@ -330,63 +358,69 @@ struct Json {
     Json(Array v) : value(std::move(v)) {}
     Json(Object v) : value(std::move(v)) {}
     Json(const Args &a) : value(Array{}) {
-        for (auto &s : a)
+        for (const auto &s : a) {
             push(s);
+        }
     }
     Json &operator[](const std::string &key) {
-        if (!std::holds_alternative<Object>(value))
+        if (!std::holds_alternative<Object>(value)) {
             value = Object{};
+        }
         return std::get<Object>(value)[key];
     }
     void push(Json v) {
-        if (!std::holds_alternative<Array>(value))
+        if (!std::holds_alternative<Array>(value)) {
             value = Array{};
+        }
         std::get<Array>(value).push_back(std::move(v));
     }
     static std::string quote(const std::string &s) {
         std::ostringstream o;
         o << '"';
         for (unsigned char c : s) {
-            if (c == '"' || c == '\\')
+            if (c == '"' || c == '\\') {
                 o << '\\' << c;
-            else if (c < 32)
+            } else if (c < 32) {
                 o << "\\u" << std::hex << std::setw(4) << std::setfill('0')
                   << int(c) << std::dec;
-            else
+            } else {
                 o << c;
+            }
         }
         o << '"';
         return o.str();
     }
-    std::string dump() const {
+    [[nodiscard]] std::string dump() const {
         return std::visit(
             [](auto &&v) -> std::string {
                 using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, std::nullptr_t>)
+                if constexpr (std::is_same_v<T, std::nullptr_t>) {
                     return "null";
-                else if constexpr (std::is_same_v<T, bool>)
+                } else if constexpr (std::is_same_v<T, bool>) {
                     return v ? "true" : "false";
-                else if constexpr (std::is_same_v<T, double>) {
+                } else if constexpr (std::is_same_v<T, double>) {
                     std::ostringstream o;
                     o << std::setprecision(15) << v;
                     return o.str();
-                } else if constexpr (std::is_same_v<T, std::string>)
+                } else if constexpr (std::is_same_v<T, std::string>) {
                     return quote(v);
-                else {
+                } else {
                     std::string s;
                     if constexpr (std::is_same_v<T, Array>) {
                         s = "[";
                         for (auto &x : v) {
-                            if (s.size() > 1)
+                            if (s.size() > 1) {
                                 s += ",";
+                            }
                             s += x.dump();
                         }
                         return s + "]";
                     } else {
                         s = "{";
                         for (auto &[k, x] : v) {
-                            if (s.size() > 1)
+                            if (s.size() > 1) {
                                 s += ",";
+                            }
                             s += quote(k) + ":" + x.dump();
                         }
                         return s + "}";
@@ -399,9 +433,10 @@ struct Json {
 inline Json summary(std::vector<double> v) {
     require(!v.empty(), "No samples");
     Json a = Json::Array{};
-    for (auto x : v)
+    for (auto x : v) {
         a.push(x);
-    std::sort(v.begin(), v.end());
+    }
+    std::ranges::sort(v);
     return Json::Object{
         {"median", (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2},
         {"p95", v[size_t(std::ceil(v.size() * .95)) - 1]},

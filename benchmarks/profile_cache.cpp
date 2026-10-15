@@ -9,16 +9,18 @@ int main(int argc, char **argv) {
         fs::create_directories(o.output);
         Temp temp;
         temp.retain = true;
-        auto root = temp.path, script = root / "scripts/bench.cpp";
+        auto root = temp.path;
+        auto script = root / "scripts/bench.cpp";
         std::cout << "Fixtures retained for follow-up profiling: " << root
                   << '\n'
                   << std::flush;
         write(script, source);
         write(root / "scripts/value.hpp", "#define VALUE 1\n");
         auto env = isolated(root);
-        if (o.external)
+        if (o.external) {
             write(root / "config/cxx_execute/config.conf",
                   "validate_external_dependencies = true\n");
+        }
         Json results =
             Json::Object{{"machine", machine()},
                          {"fixture", root.string()},
@@ -45,15 +47,19 @@ int main(int argc, char **argv) {
                     return checked(prefix, env, root).err;
                 };
                 write(o.output / (label + "-cold.txt"), invoke());
-                for (int i = 0; i < 3; ++i)
+                for (int i = 0; i < 3; ++i) {
                     contains(invoke(), "Binary cache: HIT");
-                std::vector<double> elapsed, user, system;
+                }
+                std::vector<double> elapsed;
+                std::vector<double> user;
+                std::vector<double> system;
                 std::map<std::string, std::vector<double>> stages;
                 auto cpu = [](timeval t) {
-                    return t.tv_sec * 1000. + t.tv_usec / 1000.;
+                    return (t.tv_sec * 1000.) + (t.tv_usec / 1000.);
                 };
                 for (int i = 0; i < o.samples; ++i) {
-                    rusage before{}, after{};
+                    rusage before{};
+                    rusage after{};
                     getrusage(RUSAGE_CHILDREN, &before);
                     auto m = measure(cmd, env, root);
                     getrusage(RUSAGE_CHILDREN, &after);
@@ -64,8 +70,9 @@ int main(int argc, char **argv) {
                     user.push_back(cpu(after.ru_utime) - cpu(before.ru_utime));
                     system.push_back(cpu(after.ru_stime) -
                                      cpu(before.ru_stime));
-                    for (auto &[k, v] : m.stages)
+                    for (auto &[k, v] : m.stages) {
                         stages[k].push_back(v);
+                    }
                 }
                 contains(invoke({"strace", "-f", "-c", "-o",
                                  o.output / (label + "-strace-summary.txt")}),
@@ -80,12 +87,13 @@ int main(int argc, char **argv) {
                 for (auto &p : files(root / label / "cxx_execute/metadata")) {
                     auto data = read(p);
                     auto entries = unpack(data);
-                    int file_count = 0, dir_count = 0;
+                    int file_count = 0;
+                    int dir_count = 0;
                     for (size_t i = 2; i < entries.size(); ++i) {
                         auto e = unpack(entries[i]);
                         require(!e.empty(), "Empty manifest entry");
-                        file_count += e[0] == "f";
-                        dir_count += e[0] == "d";
+                        file_count += static_cast<int>(e[0] == "f");
+                        dir_count += static_cast<int>(e[0] == "d");
                     }
                     manifests.push(Json::Object{{"name", p.filename().string()},
                                                 {"bytes", data.size()},
