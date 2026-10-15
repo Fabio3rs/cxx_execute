@@ -45,7 +45,7 @@ jobs:
           -DENABLE_TESTS=ON
 
       - name: Build
-        run: cmake --build build-ci --parallel 2
+        run: cmake --build build-ci --parallel $(nproc)
 
       - name: Test
         run: ctest --test-dir build-ci --verbose --no-tests=error
