@@ -12,26 +12,32 @@ namespace {
 volatile sig_atomic_t child_pid = 0;
 volatile sig_atomic_t interrupted = 0;
 constexpr int forwarded[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+
 struct sigaction original[4]{};
 sigset_t original_mask;
+
 void signal_handler(int signal) {
     interrupted = signal;
     if (child_pid > 0) {
         ::kill(-child_pid, signal);
     }
 }
+
 void restore() {
     for (unsigned i = 0; i < 4; ++i) {
         ::sigaction(forwarded[i], &original[i], nullptr);
     }
     ::sigprocmask(SIG_SETMASK, &original_mask, nullptr);
 }
+
 } // namespace
+
 void check_interrupted() {
     if (interrupted != 0) {
         throw Error("interrupted", 128 + interrupted);
     }
 }
+
 void install_signals() {
     ::sigprocmask(SIG_SETMASK, nullptr, &original_mask);
     for (unsigned i = 0; i < 4; ++i) {
@@ -44,6 +50,7 @@ void install_signals() {
         }
     }
 }
+
 Result process(const Strings &args, const fs::path &scratch) {
     if (args.empty()) {
         throw Error("empty subprocess command");
@@ -51,12 +58,14 @@ Result process(const Strings &args, const fs::path &scratch) {
     if (interrupted != 0) {
         throw Error("interrupted", 128 + interrupted);
     }
+
     int pipes[2];
     if (::pipe2(pipes, O_CLOEXEC) != 0) {
         throw Error("cannot create subprocess pipe");
     }
     Fd read_end(pipes[0]);
     Fd write_end(pipes[1]);
+
     // Keep pipe descriptors separate from potentially closed standard streams.
     for (auto *fd : {&read_end, &write_end}) {
         if (fd->value <= STDERR_FILENO) {
@@ -67,11 +76,13 @@ Result process(const Strings &args, const fs::path &scratch) {
             *fd = Fd(replacement);
         }
     }
+
     std::vector<char *> argv;
     for (const auto &arg : args) {
         argv.push_back(const_cast<char *>(arg.c_str()));
     }
     argv.push_back(nullptr);
+
     auto pid = ::fork();
     if (pid < 0) {
         throw Error("fork failed");
@@ -93,6 +104,7 @@ Result process(const Strings &args, const fs::path &scratch) {
         if (!scratch.empty()) {
             ::setenv("TMPDIR", scratch.c_str(), 1);
         }
+
         ::execvp(argv[0], argv.data());
         const char *message =
             "cxx_execute: cannot execute compiler or helper\n";
@@ -102,11 +114,13 @@ Result process(const Strings &args, const fs::path &scratch) {
         (void)ignored;
         ::_exit(failure == ENOENT ? 127 : 126);
     }
+
     ::setpgid(pid, pid);
     child_pid = pid;
     if (interrupted != 0) {
         ::kill(-pid, interrupted);
     }
+
     write_end = Fd();
     Result result;
     char buffer[16384];
@@ -120,6 +134,7 @@ Result process(const Strings &args, const fs::path &scratch) {
         }
         result.output.append(buffer, static_cast<std::size_t>(n));
     }
+
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -130,14 +145,17 @@ Result process(const Strings &args, const fs::path &scratch) {
     if (interrupted != 0) {
         throw Error("interrupted", 128 + interrupted);
     }
+
     result.code =
         WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     return result;
 }
+
 [[noreturn]] void execute(int fd, const Strings &args) {
     if (interrupted != 0) {
         throw Error("interrupted", 128 + interrupted);
     }
+
     std::vector<char *> argv;
     for (const auto &arg : args) {
         argv.push_back(const_cast<char *>(arg.c_str()));
@@ -149,4 +167,5 @@ Result process(const Strings &args, const fs::path &scratch) {
                     std::string(std::strerror(errno)),
                 126);
 }
+
 } // namespace cxx

@@ -16,6 +16,7 @@ std::set<std::string> observed_directories(const Manifest &manifest) {
     }
     return paths;
 }
+
 std::string Manifest::serialize() const {
     Strings entries{std::string(format_version), pack(extra)};
     std::set<std::string> seen;
@@ -25,6 +26,7 @@ std::string Manifest::serialize() const {
             entries.push_back(std::move(entry));
         }
     }
+
     for (const auto &[p, s] : dirs) {
         auto entry = pack({"d", p, s});
         if (seen.insert(entry).second) {
@@ -33,11 +35,13 @@ std::string Manifest::serialize() const {
     }
     return pack(entries);
 }
+
 Manifest Manifest::parse(std::string_view data) {
     auto entries = unpack(data);
     if (entries.size() < 2 || entries[0] != format_version) {
         throw Error("unknown cache format");
     }
+
     Manifest result;
     result.extra = unpack(entries[1]);
     for (std::size_t i = 2; i < entries.size(); ++i) {
@@ -52,8 +56,10 @@ Manifest Manifest::parse(std::string_view data) {
     }
     return result;
 }
+
 bool Manifest::valid(std::string &reason, bool &refreshed) {
     refreshed = false;
+
     // Resolve each ancestor once per validation. Every leaf is still inspected;
     // symlinks retain canonical-path validation, including their target chains.
     std::unordered_map<std::string, std::string> resolved;
@@ -84,12 +90,14 @@ bool Manifest::valid(std::string &reason, bool &refreshed) {
         resolved.emplace(name, result);
         return result;
     };
+
     for (const auto &[path, signature] : dirs) {
         if (pack({fingerprint(path), canonical(path)}) != signature) {
             reason = "search directory changed: " + path;
             return false;
         }
     }
+
     for (auto &f : files) {
         auto now = fingerprint(f.path);
         if (now == "missing" || canonical(f.path) != f.link) {
@@ -108,6 +116,7 @@ bool Manifest::valid(std::string &reason, bool &refreshed) {
     }
     return true;
 }
+
 void Manifest::add_file(const fs::path &path) {
     auto p = cxx::absolute(path).string();
     if (std::ranges::any_of(files,
@@ -117,6 +126,7 @@ void Manifest::add_file(const fs::path &path) {
     if (!fs::is_regular_file(p)) {
         throw Error("untrackable dependency: " + p);
     }
+
     auto before = fingerprint(p);
     auto digest = file_hash(p);
     if (fingerprint(p) != before) {
@@ -124,6 +134,7 @@ void Manifest::add_file(const fs::path &path) {
     }
     files.push_back({p, before, link_fingerprint(p), digest});
 }
+
 void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
     std::set<std::string> recorded;
     std::set<std::string> traversed;
@@ -131,6 +142,7 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
         (void)sig;
         recorded.insert(path);
     }
+
     auto record = [&](const fs::path &p) {
         auto path = cxx::absolute(p).string();
         if (recorded.insert(path).second) {
@@ -142,10 +154,12 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
                         "cache disabled");
         }
     };
+
     std::vector<fs::path> pending;
     for (const auto &root : roots) {
         pending.push_back(cxx::absolute(root.empty() ? "." : root));
     }
+
     while (!pending.empty()) {
         auto path = pending.back();
         pending.pop_back();
@@ -165,6 +179,7 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
             }
             continue;
         }
+
         auto resolved = fs::canonical(path, ec);
         if (ec) {
             throw Error("cannot resolve include search directory: " +
@@ -184,10 +199,12 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
         }
     }
 }
+
 Strings dependencies(std::string_view contents) {
     if (contents.find('\0') != std::string_view::npos) {
         throw Error("NUL in dependency file");
     }
+
     std::string joined;
     for (std::size_t i = 0; i < contents.size(); ++i) {
         if (contents[i] == '\\' && i + 1 < contents.size() &&
@@ -202,6 +219,7 @@ Strings dependencies(std::string_view contents) {
             joined += contents[i];
         }
     }
+
     std::size_t colon = std::string::npos;
     for (std::size_t i = 0; i < joined.size(); ++i) {
         if (joined[i] == '\\' && i + 1 < joined.size()) {
@@ -216,10 +234,12 @@ Strings dependencies(std::string_view contents) {
     if (colon == std::string::npos) {
         throw Error("dependency file has no target");
     }
+
     auto end = joined.find('\n', colon);
     std::string_view body(joined.data() + colon + 1,
                           (end == std::string::npos ? joined.size() : end) -
                               colon - 1);
+
     Strings result;
     std::string word;
     for (std::size_t i = 0; i < body.size(); ++i) {
@@ -246,6 +266,7 @@ Strings dependencies(std::string_view contents) {
     if (result.empty()) {
         throw Error("empty dependency file");
     }
+
     // GNU ld/lld append phony rules. Anything else is ambiguous (e.g. a newline
     // in a filename).
     if (end != std::string::npos) {
@@ -261,6 +282,7 @@ Strings dependencies(std::string_view contents) {
     }
     return result;
 }
+
 bool volatile_source(std::string_view contents, bool system) {
     // This is a conservative cacheability filter, not an include parser.
     // Splicing is removed before looking for tokens; false positives only
@@ -277,6 +299,7 @@ bool volatile_source(std::string_view contents, bool system) {
             normalized += contents[i];
         }
     }
+
     for (const auto *token : {"__TIME__", "__DATE__", "__TIMESTAMP__"}) {
         if (normalized.find(token) != std::string::npos) {
             return true;
@@ -292,4 +315,5 @@ bool volatile_source(std::string_view contents, bool system) {
     }
     return false;
 }
+
 } // namespace cxx

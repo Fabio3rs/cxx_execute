@@ -2,7 +2,9 @@
 #include <algorithm>
 
 #include "benchmark_support.hpp"
+
 using namespace bench;
+
 int main(int argc, char **argv) {
     try {
         Options o(argc, argv);
@@ -20,6 +22,7 @@ int main(int argc, char **argv) {
                         s == "header_change",
                     "Unknown scenario: " + s);
         }
+
         Json results = Json::Object{
             {"machine", machine()},
             {"cpu", ""},
@@ -43,6 +46,7 @@ int main(int argc, char **argv) {
                 break;
             }
         }
+
         std::vector<double> startups;
         for (int i = 0; i < o.warmups + o.samples; ++i) {
             Process p({o.executable, "--version"});
@@ -53,6 +57,7 @@ int main(int argc, char **argv) {
             }
         }
         results["version_startup_ms"] = summary(startups);
+
         Temp temp;
         auto root = temp.path;
         auto scripts = root / "scripts";
@@ -61,6 +66,7 @@ int main(int argc, char **argv) {
         write(script, source);
         write(header, "#define VALUE 1\n");
         auto env = isolated(root);
+
         for (auto &name : split(o.compilers)) {
             auto compiler = which(name);
             if (compiler.empty()) {
@@ -92,6 +98,7 @@ int main(int argc, char **argv) {
                     if (scenario != "cold") {
                         measure(initial, env, root);
                     }
+
                     std::vector<double> elapsed;
                     std::map<std::string, std::vector<double>> stages;
                     Args cmd;
@@ -120,6 +127,7 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
+
                     auto cache_root = cache / "cxx_execute";
                     uintmax_t artifact_bytes = 0;
                     uintmax_t executable_bytes = 0;
@@ -133,6 +141,7 @@ int main(int argc, char **argv) {
                         executable_bytes =
                             std::max(executable_bytes, fs::file_size(p));
                     }
+
                     auto times = summary(elapsed);
                     results["results"].push(
                         Json::Object{{"compiler", compiler},
@@ -154,6 +163,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+
         write(o.output, results.dump() + "\n");
         std::cout << "Raw measurements: " << o.output << '\n';
         return 0;

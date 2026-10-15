@@ -16,8 +16,10 @@ Cache::Cache() {
             throw Error("cannot create cache parent");
         }
     }
+
     root = cxx::absolute(parent / "cxx_execute");
     private_dir(root);
+
     // Resolve trusted ancestor symlinks once, then keep all internal paths
     // beneath this root.
     root = fs::canonical(root);
@@ -31,6 +33,7 @@ Cache::Cache() {
         path = next;
     }
     std::ranges::reverse(ancestors);
+
     struct stat root_status{};
     if (::stat("/", &root_status) != 0) {
         throw Error("cannot inspect filesystem root");
@@ -48,14 +51,17 @@ Cache::Cache() {
             break;
         }
     }
+
     for (const auto *name :
          {"pch", "binaries", "metadata", "temporary", "locks"}) {
         private_dir(root / name);
     }
 }
+
 fs::path Cache::lock_path(std::string_view key) const {
     return root / "locks" / (std::string(key) + ".lock");
 }
+
 void Cache::stats() const {
     std::uint64_t total = 0;
     for (const auto *name :
@@ -78,11 +84,13 @@ void Cache::stats() const {
     }
     std::cout << "Total: " << total << " bytes\n";
 }
+
 void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     Lock collector(lock_path("gc"), true, false);
     if (!collector.acquired) {
         return;
     }
+
     struct Entry {
         fs::path path;
         std::string key;
@@ -91,6 +99,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
         bool binary;
         std::string lock_name;
     };
+
     std::vector<Entry> entries;
     std::uint64_t total = 0;
     for (const auto *category : {"binaries", "pch", "metadata", "temporary"}) {
@@ -98,6 +107,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             if (entry.is_symlink()) {
                 continue;
             }
+
             std::uint64_t size = 0;
             std::error_code ec;
             if (entry.is_directory()) {
@@ -115,6 +125,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             } else {
                 continue;
             }
+
             auto key = entry.path().filename().string();
             bool binary = std::string_view(category) == "binaries";
             std::string lock_name;
@@ -146,12 +157,14 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             total += size;
         }
     }
+
     std::ranges::sort(
         entries, [](const auto &a, const auto &b) { return a.time < b.time; });
     for (const auto &entry : entries) {
         if (!all && total <= limit) {
             break;
         }
+
         Fd temporary_lease;
         if (entry.lock_name == "temporary") {
             temporary_lease = Fd(::open((entry.path / ".lease").c_str(),
@@ -161,10 +174,12 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
                 continue;
             }
         }
+
         Lock lock(lock_path(entry.lock_name), true, false);
         if (!lock.acquired) {
             continue;
         }
+
         Fd probe;
         if (entry.binary) {
             probe = Fd(
@@ -173,6 +188,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
                 continue; // ETXTBSY means an executable is running.
             }
         }
+
         std::error_code ec;
         fs::remove_all(entry.path, ec);
         if (!ec) {
@@ -197,4 +213,5 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     // them. Collection is best-effort; their compilation must remain usable.
     log.message("Cache cleanup: concurrent removal; collection deferred");
 }
+
 } // namespace cxx

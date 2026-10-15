@@ -32,23 +32,28 @@
 #include <unistd.h>
 #include <variant>
 #include <vector>
+
 extern char **environ;
+
 namespace script {
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Args = std::vector<std::string>;
 using Env = std::map<std::string, std::string>;
+
 inline void require(bool ok, const std::string &message) {
     if (!ok) {
         throw std::runtime_error(message);
     }
 }
+
 inline std::string read(const fs::path &p) {
     std::ifstream f(p, std::ios::binary);
     require(bool(f), "Cannot read " + p.string());
     return {std::istreambuf_iterator<char>(f), {}};
 }
+
 inline void write(const fs::path &p, const std::string &s) {
     if (!p.parent_path().empty()) {
         fs::create_directories(p.parent_path());
@@ -57,6 +62,7 @@ inline void write(const fs::path &p, const std::string &s) {
     f << s;
     require(bool(f), "Cannot write " + p.string());
 }
+
 inline Args split(const std::string &s, char delimiter = ',') {
     Args result;
     std::istringstream in(s);
@@ -66,6 +72,7 @@ inline Args split(const std::string &s, char delimiter = ',') {
     }
     return result;
 }
+
 inline Env environment() {
     Env e;
     for (auto *p = environ; *p != nullptr; ++p) {
@@ -75,6 +82,7 @@ inline Env environment() {
     }
     return e;
 }
+
 inline Env isolated(const fs::path &root) {
     auto e = environment();
     for (const auto *key :
@@ -87,6 +95,7 @@ inline Env isolated(const fs::path &root) {
     e["XDG_CONFIG_HOME"] = (root / "config").string();
     return e;
 }
+
 inline std::string which(const std::string &name) {
     if (name.find('/') != std::string::npos) {
         return access(name.c_str(), X_OK) == 0 ? fs::absolute(name).string()
@@ -101,32 +110,39 @@ inline std::string which(const std::string &name) {
     }
     return "";
 }
+
 struct Temp {
     fs::path path;
     bool retain = false;
+
     Temp() {
         std::string s =
             (fs::temp_directory_path() / "cxx-script-XXXXXX").string();
         require(mkdtemp(s.data()) != nullptr, "mkdtemp failed");
         path = s;
     }
+
     ~Temp() {
         if (!retain) {
             std::error_code ec;
             fs::remove_all(path, ec);
         }
     }
+
     Temp(const Temp &) = delete;
     Temp &operator=(const Temp &) = delete;
 };
+
 inline double milliseconds(Clock::duration d) {
     return std::chrono::duration<double, std::milli>(d).count();
 }
+
 struct Result {
     int code;
     std::string out, err;
     double main_ms = 0;
 };
+
 struct Process {
     Temp io;
     pid_t pid = -1;
@@ -136,6 +152,7 @@ struct Process {
     int pidfd = -1;
     double main_ms = 0;
     Clock::time_point start;
+
     Process(const Args &args, Env env = environment(), const fs::path &cwd = {},
             const std::string &input = "", bool measure = false) {
         require(!args.empty(), "Empty command");
@@ -145,15 +162,18 @@ struct Process {
         if (measure) {
             env["CXX_EXECUTE_BENCH_FD"] = "3";
         }
+
         Args vars;
         for (auto &[k, v] : env) {
             vars.push_back(k + "=" + v);
         }
+
         int pipefd[2] = {-1, -1};
         if (measure) {
             require(pipe2(pipefd, O_CLOEXEC) == 0, "pipe failed");
             marker = pipefd[0];
         }
+
         std::vector<char *> av;
         std::vector<char *> ev;
         for (const auto &a : args) {
@@ -164,6 +184,7 @@ struct Process {
             ev.push_back(v.data());
         }
         ev.push_back(nullptr);
+
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
         posix_spawn_file_actions_addopen(&actions, 0, (io.path / "in").c_str(),
@@ -181,10 +202,12 @@ struct Process {
                 posix_spawn_file_actions_addclose(&actions, pipefd[1]);
             }
         }
+
         posix_spawnattr_t attr;
         posix_spawnattr_init(&attr);
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
         posix_spawnattr_setpgroup(&attr, 0);
+
         start = Clock::now();
         int error =
             posix_spawnp(&pid, av[0], &actions, &attr, av.data(), ev.data());
@@ -202,8 +225,10 @@ struct Process {
             throw std::runtime_error("spawn " + args[0] + ": " +
                                      strerror(error));
         }
+
         pidfd = syscall(SYS_pidfd_open, pid, 0);
     }
+
     bool poll() {
         if (!done) {
             auto r = waitpid(pid, &status, WNOHANG);
@@ -215,6 +240,7 @@ struct Process {
         }
         return done;
     }
+
     Result wait(int seconds = 90) {
         auto deadline = start + std::chrono::seconds(seconds);
         if (marker >= 0) {
@@ -234,6 +260,7 @@ struct Process {
             marker = -1;
             require(ok, "Missing first-main marker: " + read(io.path / "err"));
         }
+
         while (!poll()) {
             require(Clock::now() < deadline,
                     "Process timeout: " + read(io.path / "err"));
@@ -250,12 +277,14 @@ struct Process {
                 std::this_thread::sleep_for(1ms);
             }
         }
+
         return {.code =
                     WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
                 .out = read(io.path / "out"),
                 .err = read(io.path / "err"),
                 .main_ms = main_ms};
     }
+
     ~Process() {
         if (pid > 0 && !done) {
             kill(-pid, SIGKILL);
@@ -270,26 +299,31 @@ struct Process {
         }
     }
 };
+
 inline Result run(const Args &args, const Env &env = environment(),
                   const fs::path &cwd = {}, const std::string &input = "",
                   bool measure = false) {
     Process p(args, env, cwd, input, measure);
     return p.wait(180);
 }
+
 inline Result checked(const Args &args, const Env &env = environment(),
                       const fs::path &cwd = {}) {
     auto r = run(args, env, cwd);
     require(r.code == 0, "Command failed: " + args[0] + "\n" + r.err);
     return r;
 }
+
 inline void contains(const std::string &s, const std::string &part) {
     require(s.find(part) != std::string::npos,
             "Missing '" + part + "' in:\n" + s);
 }
+
 inline void excludes(const std::string &s, const std::string &part) {
     require(s.find(part) == std::string::npos,
             "Unexpected '" + part + "' in:\n" + s);
 }
+
 inline std::vector<fs::path> files(const fs::path &root,
                                    const std::string &suffix = "") {
     std::vector<fs::path> v;
@@ -301,9 +335,11 @@ inline std::vector<fs::path> files(const fs::path &root,
             }
         }
     }
+
     std::ranges::sort(v);
     return v;
 }
+
 inline uintmax_t size(const fs::path &root) {
     uintmax_t n = 0;
     for (auto &p : files(root)) {
@@ -313,10 +349,12 @@ inline uintmax_t size(const fs::path &root) {
     }
     return n;
 }
+
 inline std::string sha256(const fs::path &p) {
     auto s = read(p);
     return picosha2::hash256_hex_string(s);
 }
+
 inline Args unpack(const std::string &data) {
     Args fields;
     size_t pos = 0;
@@ -332,6 +370,7 @@ inline Args unpack(const std::string &data) {
     }
     return fields;
 }
+
 inline std::string pack(const Args &fields) {
     std::string s;
     for (const auto &f : fields) {
@@ -343,11 +382,13 @@ inline std::string pack(const Args &fields) {
     }
     return s;
 }
+
 struct Json {
     using Array = std::vector<Json>;
     using Object = std::map<std::string, Json>;
     std::variant<std::nullptr_t, bool, double, std::string, Array, Object>
         value = nullptr;
+
     Json() = default;
     Json(bool v) : value(v) {}
     Json(double v) : value(v) {}
@@ -357,23 +398,27 @@ struct Json {
     Json(std::string v) : value(std::move(v)) {}
     Json(Array v) : value(std::move(v)) {}
     Json(Object v) : value(std::move(v)) {}
+
     Json(const Args &a) : value(Array{}) {
         for (const auto &s : a) {
             push(s);
         }
     }
+
     Json &operator[](const std::string &key) {
         if (!std::holds_alternative<Object>(value)) {
             value = Object{};
         }
         return std::get<Object>(value)[key];
     }
+
     void push(Json v) {
         if (!std::holds_alternative<Array>(value)) {
             value = Array{};
         }
         std::get<Array>(value).push_back(std::move(v));
     }
+
     static std::string quote(const std::string &s) {
         std::ostringstream o;
         o << '"';
@@ -390,6 +435,7 @@ struct Json {
         o << '"';
         return o.str();
     }
+
     [[nodiscard]] std::string dump() const {
         return std::visit(
             [](auto &&v) -> std::string {
@@ -430,24 +476,29 @@ struct Json {
             value);
     }
 };
+
 inline Json summary(std::vector<double> v) {
     require(!v.empty(), "No samples");
     Json a = Json::Array{};
     for (auto x : v) {
         a.push(x);
     }
+
     std::ranges::sort(v);
     return Json::Object{
         {"median", (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2},
         {"p95", v[size_t(std::ceil(v.size() * .95)) - 1]},
         {"samples", a}};
 }
+
 inline std::string machine() {
     utsname u{};
     uname(&u);
     return std::string(u.sysname) + " " + u.release + " " + u.machine;
 }
+
 inline std::string first_line(const std::string &s) {
     return s.substr(0, s.find('\n'));
 }
+
 } // namespace script

@@ -1,12 +1,15 @@
 #!/usr/bin/env -S cxx_execute
 #include "benchmark_support.hpp"
+
 using namespace bench;
+
 int main(int argc, char **argv) {
     try {
         Options o(argc, argv, true);
         require(!which("strace").empty(), "strace required");
         require(!which("gzip").empty(), "gzip required");
         fs::create_directories(o.output);
+
         Temp temp;
         temp.retain = true;
         auto root = temp.path;
@@ -21,6 +24,7 @@ int main(int argc, char **argv) {
             write(root / "config/cxx_execute/config.conf",
                   "validate_external_dependencies = true\n");
         }
+
         Json results =
             Json::Object{{"machine", machine()},
                          {"fixture", root.string()},
@@ -31,6 +35,7 @@ int main(int argc, char **argv) {
                          {"measurement", "Untraced time to first main marker; "
                                          "strace timings are diagnostic only."},
                          {"cases", Json::Array{}}};
+
         for (auto &name : split(o.compilers)) {
             auto compiler = which(name);
             require(!compiler.empty(), "Compiler unavailable: " + name);
@@ -46,10 +51,12 @@ int main(int argc, char **argv) {
                     prefix.insert(prefix.end(), cmd.begin(), cmd.end());
                     return checked(prefix, env, root).err;
                 };
+
                 write(o.output / (label + "-cold.txt"), invoke());
                 for (int i = 0; i < 3; ++i) {
                     contains(invoke(), "Binary cache: HIT");
                 }
+
                 std::vector<double> elapsed;
                 std::vector<double> user;
                 std::vector<double> system;
@@ -74,6 +81,7 @@ int main(int argc, char **argv) {
                         stages[k].push_back(v);
                     }
                 }
+
                 contains(invoke({"strace", "-f", "-c", "-o",
                                  o.output / (label + "-strace-summary.txt")}),
                          "Binary cache: HIT");
@@ -83,6 +91,7 @@ int main(int argc, char **argv) {
                 contains(diagnostic, "Binary cache: HIT");
                 write(o.output / (label + "-hit.txt"), diagnostic);
                 checked({"gzip", "-f", trace});
+
                 Json manifests = Json::Array{};
                 for (auto &p : files(root / label / "cxx_execute/metadata")) {
                     auto data = read(p);
@@ -100,6 +109,7 @@ int main(int argc, char **argv) {
                                                 {"files", file_count},
                                                 {"directories", dir_count}});
                 }
+
                 results["cases"].push(Json::Object{
                     {"label", label},
                     {"command", cmd},

@@ -19,7 +19,9 @@ Fd::~Fd() {
         ::close(value);
     }
 }
+
 Fd::Fd(Fd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+
 Fd &Fd::operator=(Fd &&other) noexcept {
     if (this != &other) {
         if (value >= 0) {
@@ -29,16 +31,19 @@ Fd &Fd::operator=(Fd &&other) noexcept {
     }
     return *this;
 }
+
 std::string env(std::string_view name) {
     const char *p = std::getenv(std::string(name).c_str());
     return (p != nullptr) ? p : "";
 }
+
 std::string read_file(const fs::path &path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         throw Error("cannot read " + path.string() + ": " +
                     std::strerror(errno));
     }
+
     std::ostringstream out;
     out << input.rdbuf();
     if (input.bad()) {
@@ -46,6 +51,7 @@ std::string read_file(const fs::path &path) {
     }
     return out.str();
 }
+
 void write_file(const fs::path &path, std::string_view contents,
                 unsigned mode) {
     Fd fd(::open(path.c_str(),
@@ -54,6 +60,7 @@ void write_file(const fs::path &path, std::string_view contents,
         throw Error("cannot create " + path.string() + ": " +
                     std::strerror(errno));
     }
+
     while (!contents.empty()) {
         auto n = ::write(fd.value, contents.data(), contents.size());
         if (n < 0 && errno == EINTR) {
@@ -68,12 +75,14 @@ void write_file(const fs::path &path, std::string_view contents,
         throw Error("fsync failed: " + path.string());
     }
 }
+
 void atomic_write(const fs::path &path, std::string_view contents) {
     std::string pattern = path.string() + ".tmp-XXXXXX";
     Fd fd(::mkostemp(pattern.data(), O_CLOEXEC));
     if (fd.value < 0) {
         throw Error("cannot create metadata temporary file");
     }
+
     try {
         while (!contents.empty()) {
             auto n = ::write(fd.value, contents.data(), contents.size());
@@ -89,6 +98,7 @@ void atomic_write(const fs::path &path, std::string_view contents) {
             (::rename(pattern.c_str(), path.c_str()) != 0)) {
             throw Error("metadata publication failed");
         }
+
         Fd dir(::open(path.parent_path().c_str(),
                       O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (dir.value >= 0) {
@@ -99,14 +109,17 @@ void atomic_write(const fs::path &path, std::string_view contents) {
         throw;
     }
 }
+
 std::string hash(std::string_view data) {
     return picosha2::hash256_hex_string(data.begin(), data.end());
 }
+
 std::string file_hash(const fs::path &path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         throw Error("cannot hash " + path.string());
     }
+
     picosha2::hash256_one_by_one hasher;
     std::array<char, 65536> buffer{};
     while (input) {
@@ -116,9 +129,11 @@ std::string file_hash(const fs::path &path) {
     if (input.bad()) {
         throw Error("cannot hash " + path.string());
     }
+
     hasher.finish();
     return picosha2::get_hash_hex_string(hasher);
 }
+
 std::string pack(const Strings &fields) {
     std::string out;
     for (const auto &f : fields) {
@@ -130,10 +145,12 @@ std::string pack(const Strings &fields) {
     }
     return out;
 }
+
 Strings unpack(std::string_view data) {
     if (data.size() > 64ULL * 1024 * 1024) {
         throw Error("metadata too large");
     }
+
     Strings out;
     while (!data.empty()) {
         if (data.size() < 8 || out.size() >= 1000000) {
@@ -153,6 +170,7 @@ Strings unpack(std::string_view data) {
     }
     return out;
 }
+
 std::string fingerprint(const fs::path &path) {
     struct stat s{};
     if (::stat(path.c_str(), &s) != 0) {
@@ -164,11 +182,13 @@ std::string fingerprint(const fs::path &path) {
          std::to_string(s.st_mtim.tv_sec), std::to_string(s.st_mtim.tv_nsec),
          std::to_string(s.st_ctim.tv_sec), std::to_string(s.st_ctim.tv_nsec)});
 }
+
 std::string link_fingerprint(const fs::path &path) {
     std::error_code ec;
     auto resolved = fs::canonical(path, ec);
     return ec ? "missing" : resolved.string();
 }
+
 std::string quote_cpp(std::string_view text) {
     std::string out = "\"";
     for (unsigned char c : text) {
@@ -192,6 +212,7 @@ std::string quote_cpp(std::string_view text) {
     }
     return out + '"';
 }
+
 std::string trim(std::string_view text) {
     auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) {
@@ -200,6 +221,7 @@ std::string trim(std::string_view text) {
     return std::string(
         text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
 }
+
 Strings split_args(std::string_view text) {
     Strings out;
     std::string word;
@@ -237,6 +259,7 @@ Strings split_args(std::string_view text) {
             started = true;
         }
     }
+
     if (quote != 0) {
         throw Error("unterminated quote in argument string");
     }
@@ -245,9 +268,11 @@ Strings split_args(std::string_view text) {
     }
     return out;
 }
+
 void append(Strings &target, const Strings &source) {
     target.insert(target.end(), source.begin(), source.end());
 }
+
 fs::path absolute(const fs::path &path) {
     auto result = fs::absolute(path);
     // '..' must follow directory symlinks before being simplified. Preserve
@@ -261,6 +286,7 @@ fs::path absolute(const fs::path &path) {
     }
     return result.lexically_normal();
 }
+
 bool within(const fs::path &child, const fs::path &parent) {
     auto c = cxx::absolute(child);
     auto p = cxx::absolute(parent);
@@ -272,11 +298,13 @@ bool within(const fs::path &child, const fs::path &parent) {
     }
     return true;
 }
+
 fs::path xdg(std::string_view variable, std::string_view fallback) {
     auto value = env(variable);
     if (!value.empty() && fs::path(value).is_absolute()) {
         return value;
     }
+
     auto home = env("HOME");
     if (home.empty() || !fs::path(home).is_absolute()) {
         throw Error("HOME or an absolute " + std::string(variable) +
@@ -284,10 +312,12 @@ fs::path xdg(std::string_view variable, std::string_view fallback) {
     }
     return fs::path(home) / fallback;
 }
+
 void private_dir(const fs::path &path) {
     if ((::mkdir(path.c_str(), 0700) != 0) && errno != EEXIST) {
         throw Error("cannot create directory " + path.string());
     }
+
     struct stat s{};
     if ((::lstat(path.c_str(), &s) != 0) || !S_ISDIR(s.st_mode) ||
         s.st_uid != ::geteuid() || ((s.st_mode & 0077) != 0U)) {
@@ -296,17 +326,20 @@ void private_dir(const fs::path &path) {
                     path.string());
     }
 }
+
 bool safe_file(const fs::path &path) {
     struct stat s{};
     return (::lstat(path.c_str(), &s) == 0) && S_ISREG(s.st_mode) &&
            s.st_uid == ::geteuid() && ((s.st_mode & 0022) == 0U);
 }
+
 TempDir::TempDir(const fs::path &parent) {
     std::string name = (parent / "job-XXXXXX").string();
     if (::mkdtemp(name.data()) == nullptr) {
         throw Error("cannot create temporary directory: " +
                     std::string(std::strerror(errno)));
     }
+
     path = name;
     lease = Fd(::open((path / ".lease").c_str(),
                       O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -314,16 +347,19 @@ TempDir::TempDir(const fs::path &parent) {
         throw Error("cannot acquire temporary directory lease");
     }
 }
+
 TempDir::~TempDir() {
     std::error_code ec;
     fs::remove_all(path, ec);
 }
+
 Lock::Lock(const fs::path &path, bool exclusive, bool wait) {
     fd = Fd(
         ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (fd.value < 0 || !safe_file(path)) {
         throw Error("unsafe or inaccessible lock: " + path.string());
     }
+
     int result = 0;
     do {
         check_interrupted();
@@ -336,21 +372,25 @@ Lock::Lock(const fs::path &path, bool exclusive, bool wait) {
         throw Error("cannot acquire cache lock");
     }
 }
+
 void Log::message(std::string_view text) const {
     if (verbose) {
         std::cerr << text << '\n';
     }
 }
+
 void Log::timing(std::string label, Clock::time_point begin) {
     stages.emplace_back(
         std::move(label),
         std::chrono::duration<double, std::milli>(Clock::now() - begin)
             .count());
 }
+
 void Log::report() const {
     if (!timings) {
         return;
     }
+
     for (const auto &[name, ms] : stages) {
         std::cerr << name << ": " << std::fixed << std::setprecision(3) << ms
                   << " ms\n";
@@ -360,4 +400,5 @@ void Log::report() const {
                      .count()
               << " ms\n";
 }
+
 } // namespace cxx

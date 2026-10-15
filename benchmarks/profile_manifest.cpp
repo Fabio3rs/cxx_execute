@@ -11,9 +11,11 @@ int main(int argc, char **argv) {
         std::cerr << "usage: profile_manifest MANIFEST\n";
         return 2;
     }
+
     try {
         const auto data = cxx::read_file(argv[1]);
         const auto original = cxx::Manifest::parse(data);
+
         std::cout << "phase,sample,ms\n";
         for (const auto *phase : {"read_parse", "parse", "validate_all",
                                   "validate_directories", "validate_files"}) {
@@ -26,6 +28,7 @@ int main(int argc, char **argv) {
                 if (mode == "validate_files") {
                     manifest.dirs.clear();
                 }
+
                 bool refreshed = false;
                 std::string reason;
                 const auto start = cxx::Clock::now();
@@ -36,6 +39,7 @@ int main(int argc, char **argv) {
                 } else if (!manifest.valid(reason, refreshed) || refreshed) {
                     throw cxx::Error("fixture changed: " + reason);
                 }
+
                 const auto ms = std::chrono::duration<double, std::milli>(
                     cxx::Clock::now() - start).count();
                 if (i >= 0) {

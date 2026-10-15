@@ -1,7 +1,9 @@
 #pragma once
 #include "../tools/script_support.hpp"
+
 namespace bench {
 using namespace script;
+
 inline const std::string source = R"(#include <cstdlib>
 #include <unistd.h>
 #include <vector>
@@ -14,14 +16,17 @@ int main() {
  return values.size()!=3 || VALUE<0;
 }
 )";
+
 struct Measurement {
     double ms;
     std::map<std::string, double> stages;
 };
+
 inline Measurement measure(const Args &cmd, const Env &env,
                            const fs::path &cwd) {
     auto r = run(cmd, env, cwd, "", true);
     require(r.code == 0, "Benchmark failed:\n" + r.err);
+
     Measurement m{.ms = r.main_ms, .stages = {}};
     std::regex pattern(R"(^([^\n]+): ([0-9.]+) ms$)");
     for (auto &line : split(r.err, '\n')) {
@@ -32,6 +37,7 @@ inline Measurement measure(const Args &cmd, const Env &env,
     }
     return m;
 }
+
 inline Json
 stage_summary(const std::map<std::string, std::vector<double>> &samples) {
     Json result = Json::Object{};
@@ -40,6 +46,7 @@ stage_summary(const std::map<std::string, std::vector<double>> &samples) {
     }
     return result;
 }
+
 struct Options {
     fs::path executable, output = "benchmarks/results.json";
     int samples = 20, warmups = 3;
@@ -47,11 +54,13 @@ struct Options {
                 scenarios =
                     "cold,no_pch,prepared_pch,hit,source_change,header_change";
     bool external = false;
+
     Options(int argc, char **argv, bool profile = false) {
         if (profile) {
             samples = 30;
             output.clear();
         }
+
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
             if (key == "--help") {
@@ -99,6 +108,7 @@ struct Options {
                 executable = fs::absolute(key);
             }
         }
+
         require(!executable.empty(), "Executable required; use --help");
         require(!output.empty(), "--output required");
         require(samples > 0 && warmups >= 0,
@@ -108,4 +118,5 @@ struct Options {
         output = fs::absolute(output);
     }
 };
+
 } // namespace bench

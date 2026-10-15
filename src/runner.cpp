@@ -19,6 +19,7 @@ std::string effective_source(const std::string &original,
     }
     return "#line 1 " + quote_cpp(name) + "\n" + source;
 }
+
 bool changed_since(const Manifest &manifest, const timespec &start,
                    const fs::path &excluded) {
     for (const auto &f : manifest.files) {
@@ -41,6 +42,7 @@ bool changed_since(const Manifest &manifest, const timespec &start,
     }
     return false;
 }
+
 void add_flat_directory(Manifest &m, const fs::path &directory) {
     auto p = cxx::absolute(directory).string();
     if (std::ranges::none_of(m.dirs,
@@ -48,17 +50,21 @@ void add_flat_directory(Manifest &m, const fs::path &directory) {
         m.dirs.emplace_back(p, pack({fingerprint(p), link_fingerprint(p)}));
     }
 }
+
 Fd executable_fd(const fs::path &path) {
     if (!safe_file(path)) {
         throw Error("unsafe or missing executable: " + path.string());
     }
+
     Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (fd.value < 0) {
         throw Error("cannot open compiled executable", 126);
     }
     return fd;
 }
+
 } // namespace
+
 int run(int argc, char **argv) {
     install_signals();
     auto start = Clock::now();
@@ -71,11 +77,13 @@ int run(int argc, char **argv) {
         std::cout << "cxx_execute 0.1.0\n";
         return 0;
     }
+
     Log log;
     log.start = start;
     log.verbose = o.verbose;
     log.timings = o.timings;
     log.timing("Configuration", start);
+
     Cache cache;
     if (o.action == "stats") {
         cache.stats();
@@ -85,6 +93,7 @@ int run(int argc, char **argv) {
         cache.clean(0, true, log);
         return 0;
     }
+
     auto script = cxx::absolute(o.script);
     if (!fs::is_regular_file(script)) {
         throw Error("script is not a regular file: " + o.script);
@@ -94,12 +103,14 @@ int run(int argc, char **argv) {
     if (fingerprint(script) != script_stamp) {
         throw Error("script changed while being read; retry the invocation", 1);
     }
+
     auto selection =
         o.pch ? (o.pch_header.empty() ? std::string(default_pch)
                                       : cxx::absolute(o.pch_header).string())
               : "no-pch";
     Strings program{o.script};
     append(program, o.program_args);
+
     // A small receipt lets the default policy execute before toolchain
     // discovery or external dependency validation. Only the published binary
     // itself is checked; source and effective options are part of the key.
@@ -147,6 +158,7 @@ int run(int argc, char **argv) {
             }
         }
     }
+
     auto publish_direct = [&](const fs::path &binary) {
         if (!direct_metadata.empty()) {
             Manifest receipt;
@@ -155,6 +167,7 @@ int run(int argc, char **argv) {
             atomic_write(direct_metadata, receipt.serialize());
         }
     };
+
     auto begin = Clock::now();
     auto compiler = discover(o, cache, log);
     log.timing("Compiler identity", begin);
@@ -162,6 +175,7 @@ int run(int argc, char **argv) {
         compiler.cacheable = false;
         compiler.bypass_reason = "volatile or opaque preprocessing in script";
     }
+
     auto key = hash(
         pack({std::string(format_version), source, o.script, script.string(),
               compiler.identity, pack(compiler.compile_flags), pack(o.flags.ld),
@@ -207,6 +221,7 @@ int run(int argc, char **argv) {
                                              compiler.bypass_reason + ")");
     }
     log.timing("Cache lookup", begin);
+
     TempDir temp(cache.root / "temporary");
     private_dir(temp.path / "source");
     private_dir(temp.path / "scratch");
@@ -215,6 +230,7 @@ int run(int argc, char **argv) {
     auto output = temp.path / "program";
     auto depfile = temp.path / "compile.d";
     auto linkdeps = temp.path / "link.d";
+
     auto pch = prepare_pch(o, compiler, cache, log, temp.path / "scratch");
     bool recovered = false;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
@@ -222,9 +238,11 @@ int run(int argc, char **argv) {
             throw Error(
                 "script changed during compilation; retry the invocation", 1);
         }
+
         Manifest manifest;
         manifest.extra = {key};
         manifest.add_file(script);
+
         // Capture search namespaces BEFORE compilation, otherwise a newly
         // created header could be mistaken for the namespace used by the
         // compiler.
@@ -249,6 +267,7 @@ int run(int argc, char **argv) {
             compiler.cacheable = false;
             compiler.bypass_reason = e.what();
         }
+
         timespec compile_start{};
         ::clock_gettime(CLOCK_REALTIME, &compile_start);
         auto args = compiler.command;
@@ -263,6 +282,7 @@ int run(int argc, char **argv) {
                    {"-Xlinker", "--dependency-file=" + linkdeps.string()});
         }
         append(args, {"-o", output.string()});
+
         log.message("Compiling...");
         begin = Clock::now();
         auto result = process(args, temp.path / "scratch");
@@ -297,6 +317,7 @@ int run(int argc, char **argv) {
                 log.timing("Compilation retry", begin);
             }
         }
+
         if (!result.output.empty()) {
             std::cerr << result.output;
         }
@@ -306,6 +327,7 @@ int run(int argc, char **argv) {
         if (!safe_file(output)) {
             throw Error("compiler did not produce a regular executable", 1);
         }
+
         begin = Clock::now();
         if (compiler.cacheable) {
             try {
@@ -330,28 +352,33 @@ int run(int argc, char **argv) {
                             "volatile or opaque header: " + path;
                     }
                 }
+
                 for (const auto &path : dependencies(read_file(linkdeps))) {
                     if (within(path, temp.path)) {
                         continue;
                     }
                     manifest.add_file(path);
                 }
+
                 for (const auto &f : pch.manifest.files) {
                     if (!within(f.path, cache.root)) {
                         // Keep the digest actually used to construct the PCH.
                         manifest.files.push_back(f);
                     }
                 }
+
                 for (const auto &f : compiler.toolchain.files) {
                     // Discovery already hashed and validated the toolchain.
                     // Retain those exact observations, as with PCH inputs.
                     manifest.files.push_back(f);
                 }
+
                 // Preserve PCH namespace observations too; do not observe them
                 // afresh.
                 manifest.dirs.insert(manifest.dirs.end(),
                                      pch.manifest.dirs.begin(),
                                      pch.manifest.dirs.end());
+
                 std::string reason;
                 bool refreshed = false;
                 if (!manifest.valid(reason, refreshed) ||
@@ -375,9 +402,11 @@ int run(int argc, char **argv) {
                 compiler.bypass_reason = e.what();
             }
         }
+
         if (::chmod(output.c_str(), 0700) != 0) {
             throw Error("cannot set executable permissions", 1);
         }
+
         Fd fd;
         if (compiler.cacheable) {
             auto sync = executable_fd(output);
@@ -394,6 +423,7 @@ int run(int argc, char **argv) {
                         ")");
             fd = executable_fd(output);
         }
+
         log.timing("Dependency validation + publication", begin);
         pch.lease.reset();
         fs::remove_all(temp.path); // exec does not run C++ destructors.
@@ -402,6 +432,8 @@ int run(int argc, char **argv) {
         log.report();
         execute(fd.value, program);
     }
+
     throw Error("could not obtain stable compilation inputs", 1);
 }
+
 } // namespace cxx

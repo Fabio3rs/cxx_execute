@@ -9,6 +9,7 @@ std::string parse_string(std::string_view text, std::size_t &i) {
     if (i >= text.size() || (text[i] != '"' && text[i] != '\'')) {
         throw Error("expected quoted string");
     }
+
     char quote = text[i++];
     std::string out;
     while (i < text.size()) {
@@ -44,18 +45,21 @@ std::string parse_string(std::string_view text, std::size_t &i) {
     }
     throw Error("unterminated string");
 }
+
 void space(std::string_view text, std::size_t &i) {
     while (i < text.size() &&
            (text[i] == ' ' || text[i] == '\t' || text[i] == '\r')) {
         ++i;
     }
 }
+
 void finish(std::string_view text, std::size_t i) {
     space(text, i);
     if (i < text.size() && text[i] != '#') {
         throw Error("unexpected characters after value");
     }
 }
+
 std::string scalar(std::string_view text) {
     std::size_t i = 0;
     space(text, i);
@@ -63,12 +67,14 @@ std::string scalar(std::string_view text) {
     finish(text, i);
     return value;
 }
+
 Strings array(std::string_view text) {
     std::size_t i = 0;
     space(text, i);
     if (i == text.size() || text[i] != '[') {
         throw Error("expected array of quoted strings");
     }
+
     ++i;
     Strings result;
     for (;;) {
@@ -90,6 +96,7 @@ Strings array(std::string_view text) {
         throw Error("expected ',' or ']' in array");
     }
 }
+
 void merge(Flags &a, const Flags &b) {
     append(a.cpp, b.cpp);
     append(a.cxx, b.cxx);
@@ -102,6 +109,7 @@ void merge(Flags &a, const Flags &b) {
         append(a.ordered, b.cxx);
     }
 }
+
 void config(const fs::path &path, Options &out, bool local) {
     std::error_code ec;
     if (!fs::exists(path, ec)) {
@@ -110,6 +118,7 @@ void config(const fs::path &path, Options &out, bool local) {
         }
         return;
     }
+
     std::istringstream input(read_file(path));
     std::string line;
     unsigned number = 0;
@@ -122,6 +131,7 @@ void config(const fs::path &path, Options &out, bool local) {
             if (cleaned.empty() || cleaned[0] == '#') {
                 continue;
             }
+
             auto eq = cleaned.find('=');
             if (eq == std::string::npos) {
                 throw Error("expected key = value");
@@ -131,6 +141,7 @@ void config(const fs::path &path, Options &out, bool local) {
             if (!seen.insert(key).second) {
                 throw Error("duplicate key: " + key);
             }
+
             if (key == "compiler") {
                 out.compiler = scalar(value);
             } else if (key == "standard") {
@@ -185,15 +196,19 @@ void config(const fs::path &path, Options &out, bool local) {
                         e.what());
         }
     }
+
     merge(out.flags, flags);
 }
+
 } // namespace
+
 Options options(int argc, char **argv) {
     Options cli;
     Flags flags;
     std::optional<bool> pch;
     bool default_pch = false;
     bool ended = false;
+
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (!ended && arg == "--") {
@@ -280,15 +295,18 @@ Options options(int argc, char **argv) {
             break;
         }
     }
+
     if (cli.script.empty() && cli.action == "run") {
         throw Error("a script is required; use --help");
     }
+
     Options out;
     config(xdg("XDG_CONFIG_HOME", ".config") / "cxx_execute/config.conf", out,
            false);
     if (!cli.script.empty()) {
         config(cxx::absolute(cli.script + ".cxx.conf"), out, true);
     }
+
     auto cxx = env("CXX");
     if (!cxx.empty()) {
         auto parts = split_args(cxx);
@@ -302,6 +320,7 @@ Options options(int argc, char **argv) {
         out.compiler = cli.compiler;
         out.compiler_args.clear();
     }
+
     Flags environment;
     environment.cpp = split_args(env("CPPFLAGS"));
     environment.cxx = split_args(env("CXXFLAGS"));
@@ -316,6 +335,7 @@ Options options(int argc, char **argv) {
     }
     merge(out.flags, environment);
     merge(out.flags, flags);
+
     if (!cli.pch_header.empty()) {
         out.pch_header = cli.pch_header;
     } else if (default_pch) {
@@ -324,6 +344,7 @@ Options options(int argc, char **argv) {
     if (pch) {
         out.pch = *pch;
     }
+
     out.action = cli.action;
     out.script = cli.script;
     out.program_args = cli.program_args;
@@ -331,14 +352,17 @@ Options options(int argc, char **argv) {
     out.timings = cli.timings;
     out.rebuild = cli.rebuild;
     out.rebuild_pch = cli.rebuild_pch;
+
     if (out.rebuild_pch && !out.pch) {
         throw Error("--rebuild-pch conflicts with disabled PCH");
     }
     if (out.standard.empty() || out.optimization.empty()) {
         throw Error("standard and optimization cannot be empty");
     }
+
     return out;
 }
+
 std::string help() {
     return R"(cxx_execute 0.1.0 — execute C++ scripts on Linux
 Usage: cxx_execute [options] [--] script.cpp [program arguments...]
@@ -367,4 +391,5 @@ Config validate_external_dependencies = true enables dependency checks on hits
 Shebang: #!/usr/bin/env -S cxx_execute
 )";
 }
+
 } // namespace cxx

@@ -11,6 +11,7 @@ Strings consuming_flags(const Compiler &compiler, const Pch &pch) {
     if (!pch.compiled) {
         return compiler.compile_flags;
     }
+
     Strings flags;
     for (std::size_t i = 0; i < compiler.compile_flags.size(); ++i) {
         const auto &flag = compiler.compile_flags[i];
@@ -22,6 +23,7 @@ Strings consuming_flags(const Compiler &compiler, const Pch &pch) {
     }
     return flags;
 }
+
 Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                 const fs::path &scratch, bool force) {
     Pch pch;
@@ -29,6 +31,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         log.message("PCH: OFF");
         return pch;
     }
+
     auto begin = Clock::now();
     auto contents = o.pch_header.empty()
                         ? std::string(default_pch)
@@ -38,6 +41,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     pch.identity = hash(pack({std::string(format_version), compiler.identity,
                               pack(compiler.compile_flags), contents,
                               fs::current_path().string()}));
+
     auto directory = cache.root / "pch" / pch.identity;
     pch.lease = std::make_unique<Lock>(cache.lock_path("pch-" + pch.identity));
     private_dir(directory);
@@ -50,6 +54,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         compiler.family == "gcc"
             ? Strings{"-include", prefix.string(), "-Werror=invalid-pch"}
             : Strings{"-include-pch", pch.artifact.string()};
+
     if (compiler.cacheable && !force && !o.rebuild_pch && safe_file(metadata) &&
         safe_file(pch.artifact)) {
         try {
@@ -73,6 +78,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     } else {
         log.message("PCH: MISS");
     }
+
     // These source paths remain stable across atomic artifact publication
     // (important for Clang).
     if (!safe_file(pch.header) || read_file(pch.header) != contents) {
@@ -84,6 +90,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         compiler.bypass_reason =
             "custom PCH contains volatile or opaque preprocessing";
     }
+
     if (!compiler.cacheable) {
         pch.use_flags = {"-include", pch.header.string()};
         log.message("PCH: BYPASS (using textual prefix)");
@@ -94,6 +101,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     if (compiler.family == "gcc") {
         atomic_write(prefix, "#error CXX_EXECUTE_PCH_REQUIRED\n");
     }
+
     pch.manifest = {};
     try {
         auto roots = compiler.include_roots;
@@ -108,6 +116,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         ::flock(pch.lease->fd.value, LOCK_SH);
         return pch;
     }
+
     auto temporary = directory / ("artifact-" + std::to_string(::getpid()));
     auto depfile = directory / ("deps-" + std::to_string(::getpid()));
     auto args = compiler.command;
@@ -115,6 +124,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     append(args, {"-x", "c++-header", pch.header.string(), "-MD", "-MF",
                   depfile.string(), "-MT", "cxx_execute_pch", "-o",
                   temporary.string()});
+
     timespec construction_start{};
     ::clock_gettime(CLOCK_REALTIME, &construction_start);
     auto result = process(args, scratch);
@@ -127,6 +137,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         fs::remove(depfile, ec);
         throw Error("PCH compilation failed", result.code);
     }
+
     try {
         auto deps = dependencies(read_file(depfile));
         const auto observed = observed_directories(pch.manifest);
@@ -162,6 +173,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         if (!o.pch_header.empty()) {
             pch.manifest.add_file(o.pch_header);
         }
+
         std::string reason;
         bool refreshed = false;
         if (!pch.manifest.valid(reason, refreshed)) {
@@ -171,6 +183,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         compiler.cacheable = false;
         compiler.bypass_reason = e.what();
     }
+
     Fd artifact_fd(
         ::open(temporary.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (artifact_fd.value < 0 || ::fsync(artifact_fd.value) != 0) {
@@ -192,8 +205,10 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         // compilation.
         pch.use_flags = {"-include", pch.header.string()};
     }
+
     ::flock(pch.lease->fd.value, LOCK_SH);
     log.timing("PCH construction", begin);
     return pch;
 }
+
 } // namespace cxx
