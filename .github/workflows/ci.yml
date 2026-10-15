@@ -1,0 +1,59 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Ubuntu 24.04 / ${{ matrix.cxx }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++-14, clang++-20]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++-14 clang-20 strace
+
+      - name: Select compilers for integration tests
+        # The integration suite discovers g++ and clang++ through PATH.
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-compilers"
+          ln -s /usr/bin/g++-14 "$RUNNER_TEMP/ci-compilers/g++"
+          ln -s /usr/bin/clang++-20 "$RUNNER_TEMP/ci-compilers/clang++"
+          echo "$RUNNER_TEMP/ci-compilers" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build-ci -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DENABLE_TESTS=ON
+
+      - name: Build
+        run: cmake --build build-ci --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build-ci --verbose --no-tests=error
+
+      - name: Test C++23 print example
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cxx-execute-cache
+          XDG_CONFIG_HOME: ${{ runner.temp }}/cxx-execute-config
+        run: >-
+          build-ci/cxx_execute --compiler ${{ matrix.cxx }} --no-pch
+          examples/print.cpp CI
