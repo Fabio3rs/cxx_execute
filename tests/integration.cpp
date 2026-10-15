@@ -1,0 +1,709 @@
+#!/usr/bin/env -S cxx_execute
+#include "../tools/script_support.hpp"
+using namespace script;
+struct Skip : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+std::string exe;
+Args compilers;
+struct Fixture {
+    Temp temp;
+    fs::path root = temp.path, scripts = root / "scripts";
+    Env env = isolated(root);
+    Fixture() { fs::create_directories(scripts); }
+    fs::path source(const std::string &text,
+                    const std::string &name = "script.cpp") {
+        auto p = scripts / name;
+        write(p, text);
+        return p;
+    }
+    void external() {
+        write(root / "config/cxx_execute/config.conf",
+              "validate_external_dependencies = true\n");
+    }
+    Result invoke(const std::string &compiler, const fs::path &path,
+                  int code = 0, Args flags = {"--no-pch", "--verbose"},
+                  Args args = {}, std::string input = "", Env overrides = {},
+                  fs::path cwd = {}) {
+        Args cmd = {exe, "--compiler", compiler};
+        cmd.insert(cmd.end(), flags.begin(), flags.end());
+        cmd.push_back(path.string());
+        cmd.insert(cmd.end(), args.begin(), args.end());
+        auto e = env;
+        for (auto &[k, v] : overrides)
+            e[k] = v;
+        auto r = run(cmd, e, cwd.empty() ? root : cwd, input);
+        require(r.code == code, "Expected exit " + std::to_string(code) +
+                                    ", got " + std::to_string(r.code) + "\n" +
+                                    r.err);
+        return r;
+    }
+};
+using Test = std::pair<std::string, std::function<void(Fixture &)>>;
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        std::cerr << "Usage: integration.cpp <cxx_execute>\n";
+        return 2;
+    }
+    exe = fs::absolute(argv[1]);
+    for (auto name : {"g++", "clang++"})
+        if (auto c = which(name); !c.empty())
+            compilers.push_back(c);
+    if (compilers.empty()) {
+        std::cerr << "GCC or Clang required\n";
+        return 1;
+    }
+    std::vector<Test> tests = {
+        {"io_arguments_and_cache",
+         [](Fixture &f) {
+             auto p = f.source(R"(#include <iostream>
+#include <string>
+int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<<argv[0]<<"|"<<argc<<"|"<<argv[1]<<"|"<<s;std::cerr<<"program stderr";return 17;}
+)");
+             for (auto &c : compilers) {
+                 auto a = f.invoke(c, p, 17, {"--no-pch", "--verbose"}, {"a b"},
+                                   "stdin data\n");
+                 auto b = f.invoke(c, p, 17, {"--no-pch", "--verbose"}, {"a b"},
+                                   "other\n");
+                 require(b.out == p.string() + "|2|a b|other", b.out);
+                 contains(a.err, "program stderr");
+                 contains(b.err, "Binary cache: HIT");
+                 contains(b.err, "external validation disabled");
+                 excludes(b.err, "Compiler:");
+             }
+         }},
+        {"source_headers_and_link_inputs",
+         [](Fixture &f) {
+             f.external();
+             auto h = f.scripts / "nested.hpp";
+             write(f.scripts / "value.hpp", "#include \"nested.hpp\"\n");
+             auto p = f.source(
+                 "#include \"value.hpp\"\nint main(){return VALUE;}\n");
+             for (auto &c : compilers) {
+                 write(h, "#define VALUE 3\n");
+                 f.invoke(c, p, 3);
+                 contains(f.invoke(c, p, 3).err, "Binary cache: HIT");
+                 write(h, "#define VALUE 4\n");
+                 contains(f.invoke(c, p, 4).err, "Binary cache: MISS");
+                 auto stamp = fs::last_write_time(h);
+                 write(h, "#define VALUE 5\n");
+                 fs::last_write_time(h, stamp);
+                 f.invoke(c, p, 5);
+             }
+         }},
+        {"default_direct_hit_and_explicit_rebuild",
+         [](Fixture &f) {
+             auto h = f.scripts / "value.hpp";
+             auto p = f.source(
+                 "#include \"value.hpp\"\nint main(){return VALUE;}\n");
+             for (auto &c : compilers)
+                 for (Args flags :
+                      std::vector<Args>{{"--no-pch", "--verbose"},
+                                        {"--pch", h, "--verbose"}}) {
+                     write(h, "#pragma once\n#define VALUE 3\n");
+                     auto rebuild = flags;
+                     rebuild.push_back("--rebuild");
+                     f.invoke(c, p, 3, rebuild);
+                     write(h, "#pragma once\n#define VALUE 4\n");
+                     auto hit = f.invoke(c, p, 3, flags);
+                     contains(hit.err, "external validation disabled");
+                     excludes(hit.err, "Compiler:");
+                     f.invoke(c, p, 4, rebuild);
+                     contains(f.invoke(c, p, 4, flags).err,
+                              "Binary cache: HIT");
+                 }
+             auto stamp = fs::last_write_time(p);
+             write(p, "int main(){return 1+1;}\n");
+             fs::last_write_time(p, stamp);
+             contains(f.invoke(compilers[0], p, 2).err, "Binary cache: MISS");
+         }},
+        {"external_validation_config_precedence",
+         [](Fixture &f) {
+             auto h = f.scripts / "value.hpp";
+             write(h, "#define VALUE 1\n");
+             auto p = f.source(
+                 "#include \"value.hpp\"\nint main(){return VALUE;}\n");
+             auto c = compilers[0];
+             f.invoke(c, p, 1);
+             f.external();
+             write(h, "#define VALUE 2\n");
+             contains(f.invoke(c, p, 2).err, "Binary cache: MISS");
+             auto local = p.string() + ".cxx.conf";
+             write(local, "validate_external_dependencies = false\n");
+             f.invoke(c, p, 2);
+             write(h, "#define VALUE 3\n");
+             contains(f.invoke(c, p, 2).err, "external validation disabled");
+             fs::remove(local);
+             f.invoke(c, p, 3);
+             write(local, "validate_external_dependencies = \"false\"\n");
+             contains(f.invoke(c, p, 2).err, "must be true or false");
+         }},
+        {"direct_hit_without_installed_compiler",
+         [](Fixture &f) {
+             auto c = f.root / "compiler";
+             fs::create_symlink(compilers[0], c);
+             auto p = f.source("int main(){return 0;}\n");
+             f.invoke(c, p);
+             fs::remove(c);
+             contains(f.invoke(c, p).err, "external validation disabled");
+             f.invoke(c, p, 127, {"--no-pch", "--rebuild"});
+         }},
+        {"pch_reuse_rebuild_and_syntax",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             for (auto &c : compilers) {
+                 contains(f.invoke(c, p, 0, {"--pch-default", "--verbose"}).err,
+                          "PCH: MISS");
+                 contains(f.invoke(c, p, 0, {"--pch-default", "--verbose"}).err,
+                          "Binary cache: HIT");
+                 contains(f.invoke(c, p, 0,
+                                   {"--pch-default", "--verbose", "--rebuild"})
+                              .err,
+                          "PCH: HIT");
+                 write(p, "int main(){syntax error;}\n");
+                 auto bad = f.invoke(c, p, 1, {"--pch-default", "--verbose"});
+                 contains(bad.err, "PCH: HIT");
+                 excludes(bad.err, "PCH rejected");
+                 write(p, "int main(){return 0;}\n");
+                 contains(
+                     f.invoke(c, p, 0,
+                              {"--pch-default", "--verbose", "--rebuild-pch"})
+                         .err,
+                     "PCH: MISS");
+             }
+         }},
+        {"pch_is_opt_in_and_cli_overrides_config",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             auto local = p.string() + ".cxx.conf";
+             write(f.scripts / "prefix.hpp", "#include <vector>\n");
+             for (auto &c : compilers) {
+                 fs::remove(local);
+                 contains(f.invoke(c, p, 0, {"--verbose", "--rebuild"}).err,
+                          "PCH: OFF");
+                 write(local, "pch = true\npch_header = \"prefix.hpp\"\n");
+                 contains(f.invoke(c, p, 0, {"--verbose", "--rebuild"}).err,
+                          "PCH: MISS");
+                 contains(
+                     f.invoke(c, p, 0, {"--no-pch", "--verbose", "--rebuild"})
+                         .err,
+                     "PCH: OFF");
+                 write(local,
+                       "pch = false\npch_header = \"does-not-exist.hpp\"\n");
+                 contains(f.invoke(c, p, 0,
+                                   {"--pch-default", "--verbose", "--rebuild"})
+                              .err,
+                          "PCH: MISS");
+                 f.invoke(c, p, 2, {"--no-pch", "--rebuild-pch"});
+             }
+         }},
+        {"custom_pch_and_corruption",
+         [](Fixture &f) {
+             f.external();
+             auto h = f.scripts / "prefix.hpp";
+             auto p = f.source("int main(){return VALUE;}\n");
+             for (auto &c : compilers) {
+                 Args flags = {"--verbose", "--pch", h};
+                 write(h, "#define VALUE 3\n");
+                 f.invoke(c, p, 3, flags);
+                 write(h, "#define VALUE 6\n");
+                 f.invoke(c, p, 6, flags);
+                 for (auto &a : files(f.root / "cache/cxx_execute/pch"))
+                     if (a.extension() == ".pch" || a.extension() == ".gch")
+                         write(a, "corrupt");
+                 flags.push_back("--rebuild");
+                 f.invoke(c, p, 6, flags);
+             }
+         }},
+        {"search_order_and_locations",
+         [](Fixture &f) {
+             write(f.root / "local.hpp", "#define VALUE 90\n");
+             write(f.scripts / "local.hpp", "#define VALUE 12\n");
+             auto p = f.source(
+                 "#!/usr/bin/env -S cxx_execute\n#include "
+                 "\"local.hpp\"\n#include <cstdio>\n#include "
+                 "<source_location>\nint main(){auto "
+                 "l=std::source_location::current();std::printf(\"%d|%s|%d|%s|%"
+                 "u\",VALUE,__FILE__,__LINE__,l.file_name(),l.line());}\n",
+                 "a \"ação\"\nfile.cpp");
+             for (auto &c : compilers) {
+                 auto r = f.invoke(c, p);
+                 require(r.out ==
+                             "12|" + p.string() + "|5|" + p.string() + "|5",
+                         r.out);
+                 contains(f.invoke(c, p).err, "Binary cache: HIT");
+             }
+         }},
+        {"flags_config_and_environment",
+         [](Fixture &f) {
+             write(f.root / "config/cxx_execute/config.conf",
+                   "cxxflags = [\"-DVALUE=1\"]\npch = false\n");
+             auto p = f.source("int main(){return VALUE;}\n");
+             write(p.string() + ".cxx.conf",
+                   "cppflags = [\"-UVALUE\", \"-DVALUE=2\"]\n");
+             for (auto &c : compilers) {
+                 f.invoke(c, p, 2, {"--verbose"});
+                 Env e = {{"CXXFLAGS", "-UVALUE -DVALUE=3"}};
+                 f.invoke(c, p, 3, {"--verbose"}, {}, "", e);
+                 f.invoke(c, p, 4, {"--cppflag=-UVALUE", "--cppflag=-DVALUE=4"},
+                          {}, "", e);
+             }
+             write(f.root / "config/cxx_execute/config.conf",
+                   "unknown = true\n");
+             f.invoke(compilers[0], p, 2);
+         }},
+        {"failures_and_reserved_options",
+         [](Fixture &f) {
+             auto p = f.source("int main(){invalid syntax}\n");
+             for (auto &c : compilers) {
+                 f.invoke(c, p, 1);
+                 f.invoke(c, p, 2, {"--cxxflag=-o"});
+                 f.invoke(c, p, 2, {"--no-pch"}, {}, "",
+                          {{"CXXFLAGS", "\"unterminated"}});
+             }
+             f.invoke("/nonexistent/compiler", p, 127);
+             write(p, "extern int missing();int main(){return missing();}\n");
+             f.invoke(compilers[0], p, 1);
+         }},
+        {"concurrency_and_clean",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             for (auto &c : compilers) {
+                 std::vector<std::future<Result>> futures;
+                 for (int i = 0; i < 6; ++i)
+                     futures.push_back(std::async(
+                         std::launch::async, [&] { return f.invoke(c, p); }));
+                 int count = 0;
+                 for (auto &x : futures)
+                     count +=
+                         x.get().err.find("Compiling...") != std::string::npos;
+                 require(count == 1, "Expected exactly one compilation");
+             }
+             contains(checked({exe, "cache", "stats"}, f.env).out, "Total:");
+             checked({exe, "cache", "clean"}, f.env);
+             require(
+                 files(f.root / "cache/cxx_execute/binaries", ".bin").empty(),
+                 "Cache not cleaned");
+         }},
+        {"negative_include_query_bypasses_cache",
+         [](Fixture &f) {
+             // Assemble the probe name so fixture text does not disable
+             // caching of the harness itself under the conservative scanner.
+             auto p = f.source("#if __has_" "include(\"optional.hpp\")\n#include "
+                               "\"optional.hpp\"\n#else\n#define VALUE "
+                               "1\n#endif\nint main(){return VALUE;}\n");
+             for (auto &c : compilers) {
+                 fs::remove(f.scripts / "optional.hpp");
+                 contains(f.invoke(c, p, 1).err, "BYPASS");
+                 write(f.scripts / "optional.hpp", "#define VALUE 2\n");
+                 f.invoke(c, p, 2);
+             }
+         }},
+        {"shebang_and_program_options",
+         [](Fixture &f) {
+             fs::create_directories(f.root / "bin");
+             fs::create_symlink(exe, f.root / "bin/cxx_execute");
+             auto p =
+                 f.source("#!/usr/bin/env -S cxx_execute --no-pch\n#include "
+                          "<cstring>\nint main(int n,char** a){return n==2 && "
+                          "std::strcmp(a[1],\"--version\")==0 ? 7:8;}\n");
+             chmod(p.c_str(), 0700);
+             for (auto &c : compilers) {
+                 auto e = f.env;
+                 e["CXX"] = c;
+                 e["PATH"] = (f.root / "bin").string() + ":" + e["PATH"];
+                 auto r = run({p, "--version"}, e);
+                 require(r.code == 7, r.err);
+             }
+         }},
+        {"static_library_change_and_link_only_flags",
+         [](Fixture &f) {
+             f.external();
+             auto src = f.scripts / "library.cpp",
+                  obj = f.scripts / "library.o", lib = f.scripts / "libvalue.a";
+             auto p =
+                 f.source("extern int value();int main(){return value();}\n");
+             for (auto &c : compilers)
+                 for (int v : {9, 10}) {
+                     write(src,
+                           "int value(){return " + std::to_string(v) + ";}\n");
+                     checked({c, "-c", src, "-o", obj});
+                     checked({"ar", "rcs", lib, obj});
+                     Args flags = {"--verbose", "--no-pch", "--lib", lib};
+                     f.invoke(c, p, v, flags);
+                     contains(f.invoke(c, p, v, flags).err,
+                              "Binary cache: HIT");
+                 }
+             write(p, "int main(){return 0;}\n");
+             auto h = f.scripts / "prefix.hpp";
+             write(h, "#include <vector>\n");
+             for (auto &c : compilers) {
+                 Args flags = {"--verbose", "--pch", h};
+                 f.invoke(c, p, 0, flags);
+                 flags.push_back("--ldflag=-Wl,--as-needed");
+                 auto r = f.invoke(c, p, 0, flags);
+                 contains(r.err, "PCH: HIT");
+                 contains(r.err, "Binary cache: MISS");
+             }
+         }},
+        {"signals_pid_and_clean_running_executable",
+         [](Fixture &f) {
+             auto p = f.source("#include <cstdio>\n#include <unistd.h>\nint "
+                               "main(){std::printf(\"%d\\n\",getpid());std::"
+                               "fflush(stdout);pause();}\n");
+             Process child({exe, "--compiler", compilers[0], "--no-pch", p},
+                           f.env);
+             auto deadline = Clock::now() + 30s;
+             while (read(child.io.path / "out").empty() && !child.poll() &&
+                    Clock::now() < deadline)
+                 std::this_thread::sleep_for(10ms);
+             require(read(child.io.path / "out") ==
+                         std::to_string(child.pid) + "\n",
+                     "PID not preserved");
+             auto bins = files(f.root / "cache/cxx_execute/binaries", ".bin");
+             require(bins.size() == 1, "Expected one binary");
+             checked({exe, "cache", "clean"}, f.env);
+             require(fs::exists(bins[0]), "Clean removed running executable");
+             kill(child.pid, SIGTERM);
+             require(child.wait().code == -SIGTERM, "Signal status lost");
+         }},
+        {"no_compiler_process_on_cache_hit",
+         [](Fixture &f) {
+             auto tracer = which("strace");
+             if (tracer.empty())
+                 throw Skip("strace unavailable");
+             auto p = f.source("int main(){return 0;}\n");
+             f.invoke(compilers[0], p);
+             auto trace = f.root / "trace.log";
+             auto r =
+                 run({tracer, "-f", "-e", "trace=%file", "-o", trace, exe,
+                      "--compiler", compilers[0], "--no-pch", "--verbose", p},
+                     f.env, f.root);
+             if (r.err.find("Operation not permitted") != std::string::npos)
+                 throw Skip("ptrace unavailable");
+             require(r.code == 0, r.err);
+             contains(r.err, "Binary cache: HIT");
+             auto s = read(trace);
+             for (auto bad :
+                  {"/usr/include", "/metadata/compiler-", "/metadata/bin-"})
+                 excludes(s, bad);
+             for (auto call : {"execve(", "execveat("}) {
+                 size_t n = 0, pos = 0;
+                 while ((pos = s.find(call, pos)) != std::string::npos) {
+                     ++n;
+                     ++pos;
+                 }
+                 require(n == 1, s);
+             }
+         }},
+        {"new_header_shadows_previous_search_result",
+         [](Fixture &f) {
+             f.external();
+             auto a = f.scripts / "first", b = f.scripts / "second";
+             fs::create_directories(a);
+             write(b / "select.hpp", "#define VALUE 1\n");
+             auto p =
+                 f.source("#include <select.hpp>\nint main(){return VALUE;}\n");
+             Args flags = {"--no-pch", "--verbose", "--cppflag=-I" + a.string(),
+                           "--cppflag=-I" + b.string()};
+             for (auto &c : compilers) {
+                 fs::remove(a / "select.hpp");
+                 f.invoke(c, p, 1, flags);
+                 write(a / "select.hpp", "#define VALUE 2\n");
+                 contains(f.invoke(c, p, 2, flags).err, "Binary cache: MISS");
+             }
+         }},
+        {"cache_security_and_incomplete_artifact",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             f.invoke(compilers[0], p);
+             auto bin =
+                 files(f.root / "cache/cxx_execute/binaries", ".bin").at(0);
+             write(bin, "partial");
+             f.invoke(compilers[0], p);
+             auto dir = f.root / "cache/cxx_execute";
+             chmod(dir.c_str(), 0777);
+             contains(f.invoke(compilers[0], p, 2).err,
+                      "unsafe cache directory");
+             chmod(dir.c_str(), 0700);
+             fs::remove(bin);
+             auto victim = f.root / "victim";
+             write(victim, "untouched");
+             fs::create_symlink(victim, bin);
+             f.invoke(compilers[0], p);
+             require(read(victim) == "untouched", "Symlink victim changed");
+         }},
+        {"cppflags_forced_header_and_cxx_extra_arguments",
+         [](Fixture &f) {
+             auto h = f.scripts / "forced header.hpp";
+             write(h, "#define VALUE 13\n");
+             auto p = f.source("int main(){return VALUE;}\n");
+             for (auto &c : compilers) {
+                 f.invoke(c, p, 13, {"--no-pch"}, {}, "",
+                          {{"CPPFLAGS", "-include \"" + h.string() + "\""}});
+                 auto e = f.env;
+                 e["CXX"] = "\"" + c + "\" -DVALUE=14";
+                 auto r = run({exe, "--no-pch", p}, e);
+                 require(r.code == 14, r.err);
+             }
+         }},
+        {"forced_declarations_and_pthread_with_pch",
+         [](Fixture &f) {
+             auto h = f.scripts / "forced.hpp";
+             write(h, "inline int value(){return 19;}\n");
+             auto p = f.source("int main(){return value();}\n");
+             for (auto &c : compilers) {
+                 Env e = {{"CPPFLAGS", "-include \"" + h.string() + "\""},
+                          {"LDLIBS", "-pthread"}};
+                 f.invoke(c, p, 19, {"--pch-default", "--verbose"}, {}, "", e);
+                 contains(f.invoke(c, p, 19,
+                                   {"--pch-default", "--verbose", "--rebuild"},
+                                   {}, "", e)
+                              .err,
+                          "PCH: HIT");
+             }
+         }},
+        {"compiler_rejects_incompatible_pch_and_recovers_once",
+         [](Fixture &f) {
+             auto h = f.scripts / "prefix.hpp";
+             write(h, "#include <vector>\n");
+             auto p = f.source("int main(){return 0;}\n");
+             for (auto &c : compilers) {
+                 Args flags = {"--verbose", "--pch", h};
+                 f.invoke(c, p, 0, flags);
+                 std::vector<fs::path> candidates;
+                 for (auto &x : files(f.root / "cache/cxx_execute/pch"))
+                     if (x.filename() == "manifest")
+                         candidates.push_back(x);
+                 auto meta = *std::max_element(
+                     candidates.begin(), candidates.end(),
+                     [](auto &a, auto &b) {
+                         return fs::last_write_time(a) < fs::last_write_time(b);
+                     });
+                 fs::path artifact;
+                 for (auto &x : files(meta.parent_path()))
+                     if (x.extension() == ".pch" || x.extension() == ".gch")
+                         artifact = x;
+                 require(!artifact.empty(), "Missing PCH");
+                 checked({c, "-std=c++23", "-O2", "-x", "c++-header",
+                          meta.parent_path() / "source.hpp", "-o", artifact});
+                 chmod(artifact.c_str(), 0600);
+                 auto data = unpack(read(meta));
+                 for (size_t i = 2; i < data.size(); ++i) {
+                     auto rec = unpack(data[i]);
+                     if (rec[0] == "f" && rec[1] == artifact.string()) {
+                         struct stat st{};
+                         require(stat(artifact.c_str(), &st) == 0,
+                                 "stat failed");
+                         Args stamp;
+                         for (auto v : std::vector<long long>{
+                                  (long long)st.st_dev, (long long)st.st_ino,
+                                  st.st_size, st.st_mode, st.st_mtim.tv_sec,
+                                  st.st_mtim.tv_nsec, st.st_ctim.tv_sec,
+                                  st.st_ctim.tv_nsec})
+                             stamp.push_back(std::to_string(v));
+                         rec[2] = pack(stamp);
+                         rec[4] = sha256(artifact);
+                         data[i] = pack(rec);
+                     }
+                 }
+                 write(meta, pack(data));
+                 flags.push_back("--rebuild");
+                 auto r = f.invoke(c, p, 0, flags);
+                 contains(r.err, "PCH rejected");
+                 require(r.err.find("PCH rejected", r.err.find("PCH rejected") +
+                                                        1) == std::string::npos,
+                         r.err);
+             }
+         }},
+        {"compiler_identity_change_and_cache_quota",
+         [](Fixture &f) {
+             f.external();
+             auto gcc = which("g++");
+             if (gcc.empty())
+                 throw Skip("GCC required");
+             auto c = f.root / "g++";
+             fs::copy_file(gcc, c);
+             auto helper =
+                 first_line(checked({gcc, "-print-prog-name=cc1plus"}).out);
+             auto runtime =
+                 first_line(checked({gcc, "-print-file-name=crtbegin.o"}).out);
+             Env e = {{"COMPILER_PATH", fs::canonical(helper).parent_path()},
+                      {"LIBRARY_PATH", fs::canonical(runtime).parent_path()}};
+             auto p = f.source("int main(){return 0;}\n");
+             f.invoke(c, p, 0, {"--no-pch", "--verbose"}, {}, "", e);
+             contains(
+                 f.invoke(c, p, 0, {"--no-pch", "--verbose"}, {}, "", e).err,
+                 "Binary cache: HIT");
+             {
+                 std::ofstream out(c, std::ios::app | std::ios::binary);
+                 out << "cxx_execute identity test";
+             }
+             contains(
+                 f.invoke(c, p, 0, {"--no-pch", "--verbose"}, {}, "", e).err,
+                 "Binary cache: MISS");
+             auto cache = f.root / "cache/cxx_execute",
+                  orphan = cache / "temporary/job-abandoned";
+             write(orphan / ".lease", "");
+             write(orphan / "partial", "partial");
+             checked({exe, "cache", "clean"}, f.env);
+             require(!fs::exists(orphan), "Orphan retained");
+             require(files(cache / "metadata").empty(), "Metadata retained");
+         }},
+        {"space_directory_relative_name_environment_and_permissions",
+         [](Fixture &f) {
+             auto dir = f.root / "directory with spaces";
+             write(dir / "local.hpp", "#define VALUE 7\n");
+             auto p = dir / "-ação.cpp";
+             write(p, "#include \"local.hpp\"\n#include <cstdlib>\n#include "
+                      "<cstdio>\n#include <unistd.h>\nint main(){char "
+                      "cwd[4096];getcwd(cwd,sizeof "
+                      "cwd);std::printf(\"%s|%s|%d\",cwd,std::getenv(\"SCRIPT_"
+                      "TEST_ENV\"),VALUE);}\n");
+             for (auto &c : compilers) {
+                 auto r = f.invoke(c, p.filename(), 0, {"--no-pch", "--"}, {},
+                                   "", {{"SCRIPT_TEST_ENV", "preserved"}}, dir);
+                 require(r.out == dir.string() + "|preserved|7", r.out);
+             }
+             if (geteuid() != 0) {
+                 chmod(p.c_str(), 0);
+                 f.invoke(compilers[0], p, 2);
+                 chmod(p.c_str(), 0600);
+             }
+         }},
+        {"library_search_paths_in_compile_flags",
+         [](Fixture &f) {
+             f.external();
+             auto a = f.root / "first library", b = f.root / "second library";
+             fs::create_directories(a);
+             fs::create_directories(b);
+             auto src = f.root / "lib.cpp", obj = f.root / "lib.o";
+             auto p =
+                 f.source("extern int value();int main(){return value();}\n");
+             for (auto &c : compilers) {
+                 fs::remove(a / "libvalue.a");
+                 Args flags = {"--no-pch", "--verbose",
+                               "--cxxflag=-L" + a.string(),
+                               "--cxxflag=-L" + b.string(), "--lib=-lvalue"};
+                 int v = 0;
+                 for (auto dir : {b, a}) {
+                     ++v;
+                     write(src,
+                           "int value(){return " + std::to_string(v) + ";}\n");
+                     checked({c, "-c", src, "-o", obj});
+                     checked({"ar", "rcs", dir / "libvalue.a", obj});
+                     contains(f.invoke(c, p, v, flags).err,
+                              "Binary cache: MISS");
+                 }
+             }
+         }},
+        {"pch_relative_search_paths_follow_cwd",
+         [](Fixture &f) {
+             auto h = f.scripts / "prefix.hpp";
+             write(h, "#include <value.hpp>\n");
+             auto p = f.source("int main(){return VALUE;}\n");
+             Args flags = {"--verbose", "--pch", h, "--cppflag=-Iinclude"};
+             for (int i : {1, 2})
+                 write(f.root / std::to_string(i) / "include/value.hpp",
+                       "#define VALUE " + std::to_string(i) + "\n");
+             for (auto &c : compilers)
+                 for (int i : {1, 2})
+                     f.invoke(c, p, i, flags, {}, "", {},
+                              f.root / std::to_string(i));
+         }},
+        {"clean_during_distinct_compilations",
+         [](Fixture &f) {
+             std::vector<std::future<Result>> futures;
+             for (int i = 0; i < 4; ++i) {
+                 auto p =
+                     f.source("int main(){return " + std::to_string(i) + ";}\n",
+                              "parallel-" + std::to_string(i) + ".cpp");
+                 futures.push_back(std::async(std::launch::async, [&, p, i] {
+                     return f.invoke(compilers[0], p, i);
+                 }));
+             }
+             while (std::any_of(futures.begin(), futures.end(), [](auto &x) {
+                 return x.wait_for(0s) != std::future_status::ready;
+             })) {
+                 checked({exe, "cache", "clean"}, f.env);
+                 std::this_thread::sleep_for(50ms);
+             }
+             for (auto &x : futures)
+                 x.get();
+         }},
+        {"clang_implicit_configuration_disables_reuse",
+         [](Fixture &f) {
+             f.external();
+             auto original = which("clang++");
+             if (original.empty())
+                 throw Skip("Clang required");
+             auto dir = f.root / "toolchain/bin";
+             fs::create_directories(dir);
+             auto c = dir / "clang++";
+             fs::copy_file(original, c);
+             Env e = {
+                 {"LD_LIBRARY_PATH",
+                  (fs::canonical(original).parent_path().parent_path() / "lib")
+                          .string() +
+                      ":" + f.env["LD_LIBRARY_PATH"]}};
+             auto p = f.source("#ifndef VALUE\n#define VALUE 1\n#endif\nint "
+                               "main(){return VALUE;}\n");
+             f.invoke(c, p, 1, {"--no-pch", "--verbose"}, {}, "", e);
+             contains(
+                 f.invoke(c, p, 1, {"--no-pch", "--verbose"}, {}, "", e).err,
+                 "Binary cache: HIT");
+             for (int v : {2, 3}) {
+                 write(dir / "clang++.cfg",
+                       "-DVALUE=" + std::to_string(v) + "\n");
+                 contains(
+                     f.invoke(c, p, v, {"--no-pch", "--verbose"}, {}, "", e)
+                         .err,
+                     "BYPASS");
+             }
+         }},
+        {"compilation_interruption_does_not_publish", [](Fixture &f) {
+             auto wrapper = f.root / "compiler-wrapper",
+                  marker = f.root / "started";
+             auto source =
+                 f.source("#include <fcntl.h>\n#include <unistd.h>\nint "
+                          "main(int,char** argv){close(open(" +
+                              Json::quote(marker.string()) +
+                              ",O_WRONLY|O_CREAT,0600));sleep(30);argv[0]="
+                              "const_cast<char*>(" +
+                              Json::quote(compilers[0]) +
+                              ");execv(argv[0],argv);return 127;}\n",
+                          "wrapper.cpp");
+             checked({compilers[0], source, "-o", wrapper});
+             auto p = f.source("int main(){return 0;}\n");
+             Process child({exe, "--compiler", wrapper, "--no-pch", p}, f.env);
+             auto deadline = Clock::now() + 10s;
+             while (!fs::exists(marker) && Clock::now() < deadline)
+                 std::this_thread::sleep_for(20ms);
+             require(fs::exists(marker), "Wrapper not started");
+             kill(child.pid, SIGTERM);
+             require(child.wait(15).code == 128 + SIGTERM,
+                     "Wrong interruption status");
+             require(
+                 files(f.root / "cache/cxx_execute/binaries", ".bin").empty(),
+                 "Interrupted binary published");
+             f.invoke(compilers[0], p);
+         }}};
+    int failures = 0, skips = 0;
+    for (auto &[name, test] : tests) {
+        std::cout << name << " ... " << std::flush;
+        try {
+            Fixture f;
+            test(f);
+            std::cout << "PASS\n";
+        } catch (const Skip &e) {
+            ++skips;
+            std::cout << "SKIP: " << e.what() << '\n';
+        } catch (const std::exception &e) {
+            ++failures;
+            std::cout << "FAIL: " << e.what() << '\n';
+        }
+    }
+    std::cout << tests.size() << " cases, " << failures << " failures, "
+              << skips << " skips\n";
+    return failures ? 1 : 0;
+}

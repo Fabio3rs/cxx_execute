@@ -6,14 +6,16 @@ compilado. Não há daemon, interpretador, shell de compilação ou runtime pró
 
 ## Compilar, testar e instalar
 
-Requisitos: Linux, compilador C++23, CMake 3.20+ e um gerador de build. Python 3
-é necessário somente para os testes de integração e benchmarks. O SHA-256
+Requisitos: Linux, compilador C++23, CMake 3.20+ e um gerador de build.
+Testes de integração e benchmarks são scripts C++ executados pelo próprio
+`cxx_execute`, sem Python. O SHA-256
 PicoSHA2 está incorporado, com revisão e licença em `third_party/picosha2`;
 o build não baixa dependências.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
+export PATH="$PWD/build:$PATH"
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$HOME/.local"
 ```
@@ -21,7 +23,7 @@ cmake --install build --prefix "$HOME/.local"
 Inclua `~/.local/bin` no `PATH`. Para escolher o compilador do **launcher**, use
 `-DCMAKE_CXX_COMPILER=g++` ou `clang++` em um diretório de build separado. O
 compilador dos **scripts** é escolhido em tempo de execução. Use
-`-DENABLE_TESTS=OFF` para dispensar Python e
+`-DENABLE_TESTS=OFF` para desativar os testes e
 `-DENABLE_SANITIZERS=ON` para instrumentar o launcher durante desenvolvimento.
 
 ```cpp
@@ -273,11 +275,29 @@ também inclui a captura prévia dos diretórios de busca e outros custos de
 coordenação; as etapas exibidas não são uma decomposição exaustiva do total.
 
 ```bash
-python3 benchmarks/benchmark.py build/cxx_execute --profiles base
-python3 benchmarks/benchmark.py build/cxx_execute \
+cxx_execute benchmarks/benchmark.cpp build/cxx_execute --profiles base
+cxx_execute benchmarks/benchmark.cpp build/cxx_execute \
   --profiles O2,pipe,lld --scenarios no_pch,prepared_pch \
   --output benchmarks/flags-results.json
 ```
+
+O CTest executa `tests/integration.cpp` com o launcher recém-compilado e um
+cache dentro do diretório de build. Execute os scripts a partir da raiz do
+repositório, usada também pelo CTest, para resolver os diretórios de include
+de suas configurações. Eles também aceitam execução direta pelo shebang,
+com `build/` no `PATH`:
+
+```bash
+./tests/integration.cpp build/cxx_execute
+./benchmarks/profile_cache.cpp build/cxx_execute --samples 30 \
+  --output /tmp/cxx-profile-direct
+```
+
+O perfil de cache requer `strace` e `gzip`; execute-o no NativeLab quando o
+ambiente restringir `ptrace`. O teste de integração de tracing informa SKIP
+quando `strace` ou `ptrace` não estão disponíveis. As configurações adjacentes
+dos scripts ativam a validação dos headers compartilhados em `tools/` e
+`benchmarks/`, para que mudanças nesses helpers invalidem o cache dos scripts.
 
 O harness usa três aquecimentos e vinte amostras por padrão. Mede até o primeiro
 marcador de `main` por pipe privado, incluindo escalonamento do sistema, e salva

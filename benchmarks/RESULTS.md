@@ -11,7 +11,7 @@ SHA-256 do launcher: `08f4e9334fb97b683096dcc46097ce03ca489c5a06e60904f8a6bfb3f7
 
 ## Tempo até o início de main
 
-Tempo medido pelo processo Python desde antes de criar o launcher até receber um marcador emitido no início de `main`. Inclui criação de processo, escalonamento, validação e, quando necessário, compilação. O cenário frio remove somente o cache do launcher, mantendo o page cache do Linux. Fonte: pequeno programa com vector, string e header local, disponível em [benchmark.py](benchmark.py).
+Tempo medido pelo processo Python desde antes de criar o launcher até receber um marcador emitido no início de `main`. Inclui criação de processo, escalonamento, validação e, quando necessário, compilação. O cenário frio remove somente o cache do launcher, mantendo o page cache do Linux. Fonte: pequeno programa com vector, string e header local, disponível em [benchmark.cpp](benchmark.cpp).
 
 | Cenário | GCC mediana / p95 (ms) | Clang mediana / p95 (ms) |
 |---|---:|---:|
@@ -118,7 +118,7 @@ ou otimização de produção foi aplicada neste profilamento.
 Reprodução via NativeLab, a partir da raiz do repositório:
 
 ```bash
-python3 benchmarks/profile_cache.py build/cxx_execute --validate-external --output benchmarks/cache-profile-full
+cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --validate-external --output benchmarks/cache-profile-full
 g++ -O3 -std=c++23 -Iinclude benchmarks/profile_manifest.cpp build/libcxx_execute_lib.a -o build/profile_manifest
 # Use o caminho do manifest bin-* no cache isolado informado por results.json:
 build/profile_manifest /caminho/do/cache/cxx_execute/metadata/bin-CHAVE
@@ -175,6 +175,15 @@ Dados brutos: [direto](cache-profile-direct/results.json) e
 SHA-256 do launcher e preservam summaries e traces comprimidos.
 
 ```bash
-python3 benchmarks/profile_cache.py build/cxx_execute --output benchmarks/cache-profile-direct
-python3 benchmarks/profile_cache.py build/cxx_execute --validate-external --output benchmarks/cache-profile-full
+cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --output benchmarks/cache-profile-direct
+cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --validate-external --output benchmarks/cache-profile-full
 ```
+
+### Migração do harness para C++
+
+Os números históricos acima foram coletados pelo harness Python original.
+Os comandos de reprodução agora usam scripts C++ executados pelo próprio
+`cxx_execute`. O novo harness usa `posix_spawnp`, captura diagnósticos em arquivos
+privados e mantém o pipe com marcador no início de `main`. Os relatórios novos
+identificam esse método no campo `measurement`; a migração não reescreve as
+amostras históricas e pode alterar o overhead do processo pai.

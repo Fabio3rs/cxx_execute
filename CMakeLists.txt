@@ -27,11 +27,14 @@ install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES third_party/picosha2/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party/picosha2)
 if(ENABLE_TESTS)
   enable_testing()
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_executable(unit_tests tests/unit.cpp)
   target_link_libraries(unit_tests PRIVATE cxx_execute_lib)
   add_test(NAME unit COMMAND unit_tests)
-  add_test(NAME integration COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(integration PROPERTIES TIMEOUT 600)
+  add_test(NAME integration COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.cpp $<TARGET_FILE:cxx_execute>)
+  set_tests_properties(integration PROPERTIES TIMEOUT 600
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
