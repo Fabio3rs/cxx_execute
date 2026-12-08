@@ -999,6 +999,47 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
                       "jobs must be auto");
          }},
 
+        {"no_artifacts_beside_sources_and_store_excluded",
+         [](Fixture &f) {
+             auto p = f.source("int main(){return 0;}\n");
+             auto listing = [&] {
+                 Args names;
+                 for (auto &e : fs::directory_iterator(f.scripts)) {
+                     names.push_back(e.path().filename().string());
+                 }
+                 std::ranges::sort(names);
+                 return names;
+             };
+             for (auto &c : compilers) {
+                 f.invoke(c, p);
+                 f.invoke(c, p, 0, {"--pch-default", "--rebuild"});
+                 f.invoke(c, p, 0, {"--workspace", f.scripts.string()});
+                 write(p, "int main(){syntax error}\n");
+                 f.invoke(c, p, 1, {"--pch-default"});
+                 write(p, "int main(){return 0;}\n");
+             }
+             require(listing() == Args{"script.cpp"},
+                     "artifacts left beside the script");
+             contains(f.invoke(compilers[0], p, 2, {"--workspace="}).err,
+                      "requires a directory");
+             write(f.root / "config/cxx_execute/config.conf",
+                   "workspace = \"elsewhere\"\n");
+             contains(f.invoke(compilers[0], p, 2).err,
+                      "only allowed in script configuration");
+
+             // Publications into a workspace store never invalidate scripts
+             // whose search directories contain it.
+             f.external();
+             fs::create_directories(f.scripts / ".cxxexecute/objects");
+             for (auto &c : compilers) {
+                 f.invoke(c, p);
+                 write(f.scripts / ".cxxexecute/objects" /
+                           fs::path(c).filename(),
+                       "artifact");
+                 contains(f.invoke(c, p).err, "Binary cache: HIT");
+             }
+         }},
+
         {"compilation_interruption_does_not_publish", [](Fixture &f) {
              auto wrapper = f.root / "compiler-wrapper";
              auto marker = f.root / "started";

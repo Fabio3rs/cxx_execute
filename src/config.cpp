@@ -170,6 +170,17 @@ void config(const fs::path &path, Options &out, bool local) {
                     header.empty()
                         ? ""
                         : cxx::absolute(path.parent_path() / header).string();
+            } else if (key == "workspace") {
+                if (!local) {
+                    throw Error("workspace is only allowed in script "
+                                "configuration");
+                }
+                auto directory = scalar(value);
+                out.workspace =
+                    directory.empty()
+                        ? ""
+                        : cxx::absolute(path.parent_path() / directory)
+                              .string();
             } else if (key == "cppflags") {
                 flags.cpp = array(value);
             } else if (key == "cxxflags") {
@@ -263,6 +274,12 @@ Options options(int argc, char **argv) {
                 flags.ordered.push_back(v);
             } else if (name == "--jobs") {
                 cli_jobs = parse_jobs(value());
+            } else if (name == "--workspace") {
+                auto directory = value();
+                if (directory.empty()) {
+                    throw Error("--workspace requires a directory");
+                }
+                cli.workspace = cxx::absolute(directory).string();
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -369,6 +386,9 @@ Options options(int argc, char **argv) {
     if (cli_jobs) {
         out.jobs = *cli_jobs;
     }
+    if (!cli.workspace.empty()) {
+        out.workspace = cli.workspace;
+    }
 
     out.action = cli.action;
     out.script = cli.script;
@@ -405,6 +425,9 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
   --rebuild-pch         Enable and rebuild PCH, then compile the script
   --jobs N|auto         Concurrency for discovery, hashing and validation
                         (default: auto)
+  --workspace DIR       Workspace root for local build artifacts
+                        (default: the script's directory; .cxxexecute/ is
+                        created there only when an artifact needs it)
   --verbose             Explain decisions on stderr
   --timings             Report measured launcher stages on stderr
   --help, --version

@@ -1,0 +1,367 @@
+#include "internal.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace cxx {
+namespace {
+constexpr std::array kinds = {
+    ArtifactKind::PrecompiledHeader, ArtifactKind::ModuleInterface,
+    ArtifactKind::HeaderUnit,        ArtifactKind::ObjectFile,
+    ArtifactKind::Executable,        ArtifactKind::DependencyManifest,
+    ArtifactKind::DependencyScan,    ArtifactKind::PackageResolution,
+};
+
+constexpr std::array store_directories = {
+    "objects", "modules",  "pch",       "deps",
+    "bin",     "metadata", "temporary", "locks",
+};
+
+std::string_view kind_directory(ArtifactKind kind) {
+    switch (kind) {
+    case ArtifactKind::PrecompiledHeader:
+        return "pch";
+    case ArtifactKind::ModuleInterface:
+    case ArtifactKind::HeaderUnit:
+        return "modules";
+    case ArtifactKind::ObjectFile:
+        return "objects";
+    case ArtifactKind::Executable:
+        return "bin";
+    case ArtifactKind::DependencyManifest:
+    case ArtifactKind::DependencyScan:
+    case ArtifactKind::PackageResolution:
+        return "deps";
+    }
+    throw Error("invalid artifact kind");
+}
+
+std::string_view kind_extension(ArtifactKind kind) {
+    switch (kind) {
+    case ArtifactKind::PrecompiledHeader:
+        return ".pch";
+    case ArtifactKind::ModuleInterface:
+    case ArtifactKind::HeaderUnit:
+        return ".bmi";
+    case ArtifactKind::ObjectFile:
+        return ".o";
+    case ArtifactKind::Executable:
+        return "";
+    case ArtifactKind::DependencyManifest:
+        return ".d";
+    case ArtifactKind::DependencyScan:
+    case ArtifactKind::PackageResolution:
+        return ".json";
+    }
+    throw Error("invalid artifact kind");
+}
+
+// Identities become file names: only lowercase SHA-256 hex is accepted, so
+// no stored or supplied key can name another path.
+std::string checked_key(const std::string &key) {
+    if (key.size() != 64 || !std::ranges::all_of(key, [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        })) {
+        throw Error("invalid artifact key");
+    }
+    return key;
+}
+
+std::string toolchain_directory(const std::string &toolchain) {
+    return checked_key(toolchain).substr(0, 16);
+}
+
+std::string entry_name(ArtifactKind kind, const std::string &identity) {
+    return std::string(artifact_kind_name(kind)) + "-" + checked_key(identity);
+}
+
+void fsync_directory(const fs::path &directory) {
+    Fd fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.value >= 0) {
+        ::fsync(fd.value);
+    }
+}
+
+// Abandoned "<name>.tmp-XXXXXX" files: their writer held <name>'s lock
+// until publication, so an unlocked name means the writer is gone.
+void collect_abandoned(const fs::path &directory, const fs::path &locks) {
+    std::error_code ec;
+    for (fs::directory_iterator it(directory, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        auto name = it->path().filename().string();
+        auto suffix = name.find(".tmp-");
+        if (suffix == std::string::npos || it->is_symlink(ec)) {
+            continue;
+        }
+        Lock lock(locks / (name.substr(0, suffix) + ".lock"), true, false);
+        if (lock.acquired) {
+            fs::remove_all(it->path(), ec);
+        }
+    }
+}
+} // namespace
+
+std::string_view artifact_kind_name(ArtifactKind kind) {
+    switch (kind) {
+    case ArtifactKind::PrecompiledHeader:
+        return "pch";
+    case ArtifactKind::ModuleInterface:
+        return "module";
+    case ArtifactKind::HeaderUnit:
+        return "header-unit";
+    case ArtifactKind::ObjectFile:
+        return "object";
+    case ArtifactKind::Executable:
+        return "executable";
+    case ArtifactKind::DependencyManifest:
+        return "depfile";
+    case ArtifactKind::DependencyScan:
+        return "scan";
+    case ArtifactKind::PackageResolution:
+        return "packages";
+    }
+    throw Error("invalid artifact kind");
+}
+
+std::string artifact_identity(ArtifactKind kind, std::string_view toolchain,
+                              const Strings &flags, std::string_view input_key,
+                              const Strings &requires_artifacts) {
+    return hash(
+        pack({std::string(format_version), "artifact-1",
+              std::string(artifact_kind_name(kind)), std::string(toolchain),
+              pack(flags), std::string(input_key), pack(requires_artifacts)}));
+}
+
+std::string Artifact::serialize() const {
+    return pack({std::string(format_version), "artifact-1",
+                 std::string(1, static_cast<char>(kind)), identity, toolchain,
+                 pack(flags), pack(requires_artifacts),
+                 std::string(1, static_cast<char>(validation)), path.string(),
+                 inputs.serialize()});
+}
+
+Artifact Artifact::parse(std::string_view data) {
+    auto fields = unpack(data);
+    if (fields.size() != 10 || fields[0] != format_version ||
+        fields[1] != "artifact-1" || fields[2].size() != 1 ||
+        fields[7].size() != 1) {
+        throw Error("invalid artifact record");
+    }
+    auto kind = static_cast<std::uint8_t>(fields[2][0]);
+    auto validation = static_cast<std::uint8_t>(fields[7][0]);
+    if (kind >= kinds.size() ||
+        validation > static_cast<std::uint8_t>(ValidationPolicy::External)) {
+        throw Error("invalid artifact record");
+    }
+    Artifact out;
+    out.kind = kinds[kind];
+    out.identity = checked_key(fields[3]);
+    out.toolchain = checked_key(fields[4]);
+    out.flags = unpack(fields[5]);
+    out.requires_artifacts = unpack(fields[6]);
+    out.validation = static_cast<ValidationPolicy>(validation);
+    out.path = fields[8];
+    out.inputs = Manifest::parse(fields[9]);
+    return out;
+}
+
+ArtifactStore ArtifactStore::global(const Cache &cache) {
+    ArtifactStore store;
+    store.root_ = cache.root / "artifacts";
+    store.global_ = true;
+    return store;
+}
+
+ArtifactStore ArtifactStore::workspace(const fs::path &workspace_root) {
+    ArtifactStore store;
+    store.root_ = cxx::absolute(workspace_root) / workspace_directory;
+    return store;
+}
+
+bool ArtifactStore::exists() const {
+    struct stat s{};
+    return ::lstat(root_.c_str(), &s) == 0;
+}
+
+void ArtifactStore::ensure() {
+    if (!global_) {
+        auto workspace = root_.parent_path();
+        struct stat s{};
+        if (::stat(workspace.c_str(), &s) != 0 || !S_ISDIR(s.st_mode)) {
+            throw Error("workspace is not a directory: " + workspace.string());
+        }
+        // Another user able to rename entries of the workspace could swap
+        // the store for a symlink after it is checked.
+        require_safe_ancestors(fs::canonical(workspace));
+    }
+    private_dir(root_);
+    for (const auto *name : store_directories) {
+        private_dir(root_ / name);
+    }
+    if (global_) {
+        return;
+    }
+
+    auto ignore = root_ / ".gitignore";
+    Fd fd(::open(ignore.c_str(),
+                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (fd.value >= 0) {
+        constexpr std::string_view text =
+            "# Build artifacts of cxx_execute; safe to delete.\n*\n";
+        if (::write(fd.value, text.data(), text.size()) !=
+            static_cast<ssize_t>(text.size())) {
+            throw Error("cannot write " + ignore.string());
+        }
+    } else if (errno != EEXIST || !safe_file(ignore)) {
+        throw Error("unsafe workspace store file: " + ignore.string());
+    }
+}
+
+fs::path ArtifactStore::path_of(const Artifact &artifact) const {
+    return root_ / kind_directory(artifact.kind) /
+           toolchain_directory(artifact.toolchain) /
+           (checked_key(artifact.identity) +
+            std::string(kind_extension(artifact.kind)));
+}
+
+fs::path ArtifactStore::lock_path(const Artifact &artifact) const {
+    return root_ / "locks" /
+           (entry_name(artifact.kind, artifact.identity) + ".lock");
+}
+
+fs::path ArtifactStore::metadata_path(ArtifactKind kind,
+                                      const std::string &toolchain,
+                                      const std::string &identity) const {
+    return root_ / "metadata" / toolchain_directory(toolchain) /
+           entry_name(kind, identity);
+}
+
+void ArtifactStore::publish(
+    Artifact &artifact, const std::function<void(const fs::path &)> &produce) {
+    ensure();
+    // Shared: publications proceed concurrently; remove() excludes them.
+    Lock store(root_ / "locks" / "store.lock", false);
+    Lock lock(lock_path(artifact));
+
+    const auto destination = path_of(artifact);
+    const auto metadata =
+        metadata_path(artifact.kind, artifact.toolchain, artifact.identity);
+    private_dir(destination.parent_path().parent_path());
+    private_dir(destination.parent_path());
+    private_dir(metadata.parent_path());
+
+    // A private directory per publication: produce() receives a path that
+    // does not exist yet, as a compiler's -o would.
+    std::string temporary =
+        (root_ / "temporary" /
+         (entry_name(artifact.kind, artifact.identity) + ".tmp-XXXXXX"))
+            .string();
+    if (::mkdtemp(temporary.data()) == nullptr) {
+        throw Error("cannot create artifact temporary: " +
+                    std::string(std::strerror(errno)));
+    }
+    const auto produced = fs::path(temporary) / "artifact";
+    try {
+        produce(produced);
+        Fd fd(::open(produced.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        struct stat s{};
+        if (fd.value < 0 || ::fstat(fd.value, &s) != 0 || !S_ISREG(s.st_mode) ||
+            ::fsync(fd.value) != 0) {
+            throw Error("artifact was not produced: " + destination.string());
+        }
+        if (::rename(produced.c_str(), destination.c_str()) != 0) {
+            throw Error("artifact publication failed: " + destination.string());
+        }
+    } catch (...) {
+        std::error_code ec;
+        fs::remove_all(temporary, ec);
+        throw;
+    }
+    std::error_code ec;
+    fs::remove_all(temporary, ec);
+    fsync_directory(destination.parent_path());
+
+    artifact.path = destination;
+    artifact.inputs.add_file(destination);
+    atomic_write(metadata, artifact.serialize());
+}
+
+std::optional<Artifact>
+ArtifactStore::lookup(ArtifactKind kind, const std::string &toolchain,
+                      const std::string &identity,
+                      const ExecutionPolicy &policy) const {
+    const auto metadata = metadata_path(kind, toolchain, identity);
+    if (!safe_file(metadata)) {
+        return std::nullopt;
+    }
+    try {
+        auto artifact = Artifact::parse(read_file(metadata));
+        std::string reason;
+        bool refreshed = false;
+        if (artifact.kind != kind || artifact.identity != identity ||
+            artifact.toolchain != toolchain ||
+            artifact.path != path_of(artifact) ||
+            !artifact.inputs.contains_file(artifact.path.string()) ||
+            !safe_file(artifact.path) ||
+            !artifact.inputs.valid(reason, refreshed, policy)) {
+            return std::nullopt;
+        }
+        if (refreshed) {
+            Lock lock(lock_path(artifact), true, false);
+            if (lock.acquired) {
+                atomic_write(metadata, artifact.serialize());
+            }
+        }
+        return artifact;
+    } catch (const Error &) {
+        return std::nullopt;
+    }
+}
+
+void ArtifactStore::collect_temporaries() const {
+    if (!exists()) {
+        return;
+    }
+    collect_abandoned(root_ / "temporary", root_ / "locks");
+    std::error_code ec;
+    for (fs::directory_iterator it(root_ / "metadata", ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec) && !it->is_symlink(ec)) {
+            collect_abandoned(it->path(), root_ / "locks");
+        }
+    }
+}
+
+void ArtifactStore::remove() const {
+    if (global_) {
+        throw Error("the global store is cleaned with 'cache clean'");
+    }
+    struct stat s{};
+    if (::lstat(root_.c_str(), &s) != 0) {
+        return;
+    }
+    // Only a directory this launcher created: never a symlink, another
+    // user's directory or an unrelated ".cxxexecute".
+    if (!S_ISDIR(s.st_mode) || s.st_uid != ::geteuid() ||
+        (s.st_mode & 0077) != 0 || !safe_file(root_ / ".gitignore")) {
+        throw Error("not a cxx_execute workspace store: " + root_.string());
+    }
+    Lock store(root_ / "locks" / "store.lock", true, false);
+    if (!store.acquired) {
+        throw Error("workspace store in use: " + root_.string());
+    }
+    fs::remove_all(root_);
+}
+
+fs::path workspace_root(const Options &options) {
+    if (!options.workspace.empty()) {
+        return cxx::absolute(options.workspace);
+    }
+    return cxx::absolute(options.script).parent_path();
+}
+
+} // namespace cxx

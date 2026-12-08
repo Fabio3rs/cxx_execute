@@ -1,4 +1,4 @@
-#include "cxx_execute.hpp"
+#include "internal.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -23,34 +23,7 @@ Cache::Cache() {
     // Resolve trusted ancestor symlinks once, then keep all internal paths
     // beneath this root.
     root = fs::canonical(root);
-    std::vector<fs::path> ancestors;
-    for (auto path = root.parent_path(); !path.empty();) {
-        ancestors.push_back(path);
-        auto next = path.parent_path();
-        if (next == path) {
-            break;
-        }
-        path = next;
-    }
-    std::ranges::reverse(ancestors);
-
-    struct stat root_status{};
-    if (::stat("/", &root_status) != 0) {
-        throw Error("cannot inspect filesystem root");
-    }
-    for (const auto &ancestor : ancestors) {
-        struct stat status{};
-        if (::stat(ancestor.c_str(), &status) != 0 ||
-            (status.st_uid != root_status.st_uid &&
-             status.st_uid != ::geteuid()) ||
-            ((status.st_mode & 0022) != 0 && (status.st_mode & S_ISVTX) == 0)) {
-            throw Error("unsafe cache ancestor: " + ancestor.string());
-        }
-        // A private ancestor prevents other users reaching any descendants.
-        if (status.st_uid == ::geteuid() && (status.st_mode & 0077) == 0) {
-            break;
-        }
-    }
+    require_safe_ancestors(root.parent_path());
 
     for (const auto *name :
          {"pch", "binaries", "metadata", "temporary", "locks"}) {
@@ -65,7 +38,10 @@ fs::path Cache::lock_path(std::string_view key) const {
 void Cache::stats() const {
     std::uint64_t total = 0;
     for (const auto *name :
-         {"pch", "binaries", "metadata", "temporary", "locks"}) {
+         {"pch", "binaries", "metadata", "temporary", "locks", "artifacts"}) {
+        if (!fs::is_directory(root / name)) {
+            continue;
+        }
         std::uint64_t size = 0;
         std::uint64_t count = 0;
         for (const auto &entry :
@@ -216,6 +192,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             log.message("Cache eviction: " + entry.key);
         }
     }
+    ArtifactStore::global(*this).collect_temporaries();
 } catch (const fs::filesystem_error &error) {
     if (error.code() != std::errc::no_such_file_or_directory &&
         error.code() != std::errc::not_a_directory) {

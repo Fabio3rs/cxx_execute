@@ -274,6 +274,35 @@ dos diretórios de busca só ocorrem com `validate_external_dependencies = true`
 inclusive na construção da PCH. Uma PCH reutilizada durante uma compilação
 continua validando os arquivos de que depende para evitar usar headers obsoletos.
 
+### Artefatos e store local
+
+Cada produto de build é descrito por um `ArtifactKind` (PCH, interface de
+módulo, header unit, objeto, executável, depfile, varredura de dependências,
+resolução de pacotes) com identidade, toolchain, flags, entradas, artefatos
+requeridos, política de validação e caminho publicado. A identidade é o
+SHA-256 de tipo, identidade da toolchain, flags, chave das entradas e
+identidades requeridas; o caminho separa por toolchain
+(`objects/<toolchain>/<identidade>.o`). Hoje só PCH e executáveis são
+produzidos, no cache global; os demais tipos já têm local e regras definidos
+para builds de objetos e módulos.
+
+Além do cache global, um workspace pode ter um store local `.cxxexecute/`
+(`objects`, `modules`, `pch`, `deps`, `bin`, `metadata`, `temporary`, `locks`
+e um `.gitignore` que ignora tudo). A raiz do workspace é o diretório do script,
+ou `--workspace DIR` / `workspace = "dir"` na configuração do script; não há
+busca em diretórios ancestrais. O store só é criado quando um artefato precisa
+dele: scripts simples não deixam nada ao lado dos fontes, e o compilador
+continua sendo executado no cwd do usuário, com saídas e depfiles no cache. O
+store exige diretórios privados (0700) do usuário, recusa symlinks e
+diretórios cujos ancestrais outros usuários possam alterar, publica por rename
+atômico a partir de `temporary/`, usa locks por identidade, e só é removido se
+for de fato um store e nenhuma publicação estiver em andamento. Diretórios
+`.cxxexecute` nunca são observados como diretórios de busca, então publicações
+não invalidam scripts. Opções de módulos do usuário (`-fmodule*`) continuam
+desativando o cache e mantêm a semântica do compilador (por exemplo
+`gcm.cache/` no cwd); o redirecionamento para `modules/` virá com o suporte a
+módulos.
+
 Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
 binários completos por rename atômico, seguidos de manifests atômicos. Entradas
 incompletas ou alteradas são misses. Cache hits não carregam PCH nem iniciam

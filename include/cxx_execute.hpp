@@ -167,7 +167,8 @@ struct Options {
          timings = false;
     bool standard_explicit = false;
     bool validate_external_dependencies = false;
-    unsigned jobs = 0; // 0 = automatic
+    unsigned jobs = 0;     // 0 = automatic
+    std::string workspace; // empty: the script's directory
     std::uint64_t cache_limit = 2048ULL * 1024 * 1024;
 };
 
@@ -327,6 +328,99 @@ Compiler discover(const Options &options, Cache &cache, Log &log,
 std::string environment_identity();
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
+// Every kind of artifact the launcher builds or will build. Only
+// PrecompiledHeader and Executable are produced today; the others fix their
+// storage location and identity rules ahead of object/module builds.
+enum class ArtifactKind : std::uint8_t {
+    PrecompiledHeader,
+    ModuleInterface,
+    HeaderUnit,
+    ObjectFile,
+    Executable,
+    DependencyManifest,
+    DependencyScan,
+    PackageResolution,
+};
+
+std::string_view artifact_kind_name(ArtifactKind kind);
+
+// How a stored artifact is revalidated before reuse.
+enum class ValidationPolicy : std::uint8_t {
+    Direct,   // recorded file inputs (content-addressed key)
+    External, // plus search-directory observations
+};
+
+// One build product: what it is, what produced it, what it depends on and
+// where it was published. Required artifacts are identities of other
+// artifacts it consumes (e.g. module interfaces); no scheduler uses them yet.
+struct Artifact {
+    ArtifactKind kind = ArtifactKind::ObjectFile;
+    std::string identity;
+    std::string toolchain;
+    Strings flags;
+    Manifest inputs;
+    Strings requires_artifacts;
+    ValidationPolicy validation = ValidationPolicy::Direct;
+    // Publication: the stored file, set by ArtifactStore.
+    fs::path path;
+
+    std::string serialize() const;
+    static Artifact parse(std::string_view data);
+};
+
+// Identity of an artifact: changes whenever anything that can change its
+// bytes or meaning changes. input_key summarizes the inputs' contents.
+std::string artifact_identity(ArtifactKind kind, std::string_view toolchain,
+                              const Strings &flags, std::string_view input_key,
+                              const Strings &requires_artifacts = {});
+
+// A directory of published artifacts: the global cache, or a workspace's
+// ".cxxexecute/" store. A workspace store is created on first use only;
+// scripts that never publish there leave nothing beside their sources.
+class ArtifactStore {
+  public:
+    static constexpr std::string_view workspace_directory = ".cxxexecute";
+
+    // The global cache root, already created and checked by Cache.
+    static ArtifactStore global(const Cache &cache);
+    // <workspace>/.cxxexecute; the filesystem is not touched.
+    static ArtifactStore workspace(const fs::path &workspace_root);
+
+    const fs::path &root() const { return root_; }
+    bool exists() const;
+    // Creates the store if needed and checks it is a private directory of
+    // this user (not a symlink). Idempotent and safe against races.
+    void ensure();
+
+    fs::path path_of(const Artifact &artifact) const;
+    fs::path lock_path(const Artifact &artifact) const;
+
+    // Writes the artifact through produce(temporary) and publishes it with
+    // an atomic rename, followed by its metadata; the caller holds no lock.
+    void publish(Artifact &artifact,
+                 const std::function<void(const fs::path &)> &produce);
+    // The stored artifact if its file and recorded inputs are still valid.
+    std::optional<Artifact> lookup(ArtifactKind kind,
+                                   const std::string &toolchain,
+                                   const std::string &identity,
+                                   const ExecutionPolicy &policy = {}) const;
+    // Removes temporaries abandoned by interrupted publications.
+    void collect_temporaries() const;
+    // Removes a workspace store entirely, only if it is a store.
+    void remove() const;
+
+  private:
+    fs::path root_;
+    bool global_ = false;
+
+    fs::path metadata_path(ArtifactKind kind, const std::string &toolchain,
+                           const std::string &identity) const;
+};
+
+// The workspace root: the explicit override, otherwise the script's
+// directory. Never searched upwards.
+fs::path workspace_root(const Options &options);
+
 struct Pch {
     fs::path header, artifact;
     std::string identity;

@@ -358,6 +358,188 @@ int main() {
             ::unsetenv("XDG_CACHE_HOME");
         }
 
+        {
+            // Artifact identities isolate toolchains, flags and inputs.
+            auto tc_a = hash("toolchain-a");
+            auto tc_b = hash("toolchain-b");
+            auto id = artifact_identity(ArtifactKind::ObjectFile, tc_a, {"-O2"},
+                                        hash("inputs"));
+            require(id != artifact_identity(ArtifactKind::ObjectFile, tc_b,
+                                            {"-O2"}, hash("inputs")) &&
+                        id != artifact_identity(ArtifactKind::ObjectFile, tc_a,
+                                                {"-O0"}, hash("inputs")) &&
+                        id != artifact_identity(ArtifactKind::ModuleInterface,
+                                                tc_a, {"-O2"},
+                                                hash("inputs")) &&
+                        id != artifact_identity(ArtifactKind::ObjectFile, tc_a,
+                                                {"-O2"}, hash("inputs"),
+                                                {hash("module")}),
+                    "artifact identity isolation");
+
+            TempDir temporary(fs::temp_directory_path());
+            auto workspace = temporary.path / "project";
+            fs::create_directories(workspace);
+            write_file(workspace / "input.hpp", "int x;\n");
+
+            // Lazy: constructing a store touches nothing.
+            auto store = ArtifactStore::workspace(workspace);
+            require(!store.exists() &&
+                        store.root() == workspace / ".cxxexecute",
+                    "workspace store created eagerly");
+            require(!ArtifactStore::workspace(workspace)
+                            .lookup(ArtifactKind::ObjectFile, tc_a, id)
+                            .has_value() &&
+                        !store.exists(),
+                    "lookup created the store");
+
+            Artifact object;
+            object.kind = ArtifactKind::ObjectFile;
+            object.toolchain = tc_a;
+            object.identity = id;
+            object.flags = {"-O2"};
+            object.requires_artifacts = {hash("module")};
+            object.inputs.add_file(workspace / "input.hpp");
+            store.publish(object, [](const fs::path &out) {
+                write_file(out, "object code");
+            });
+            for (const auto *name : {"objects", "modules", "pch", "deps", "bin",
+                                     "metadata", "temporary", "locks"}) {
+                struct stat st{};
+                require(::lstat((store.root() / name).c_str(), &st) == 0 &&
+                            S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+                        "store directory layout");
+            }
+            require(read_file(store.root() / ".gitignore").ends_with("*\n"),
+                    "store .gitignore");
+            require(object.path == store.path_of(object) &&
+                        object.path.parent_path().filename() ==
+                            tc_a.substr(0, 16) &&
+                        read_file(object.path) == "object code",
+                    "artifact published at its path");
+            require(fs::is_empty(store.root() / "temporary"),
+                    "publication left a temporary");
+
+            auto found = store.lookup(ArtifactKind::ObjectFile, tc_a, id);
+            require(found && found->path == object.path &&
+                        found->flags == object.flags &&
+                        found->requires_artifacts == object.requires_artifacts,
+                    "artifact lookup");
+            require(!store.lookup(ArtifactKind::ObjectFile, tc_b, id),
+                    "lookup ignores the toolchain");
+            require(Artifact::parse(object.serialize()).identity == id,
+                    "artifact record round trip");
+
+            // An input change or a modified artifact invalidates it.
+            atomic_write(workspace / "input.hpp", "int y;\n");
+            require(!store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                    "stale input accepted");
+            atomic_write(workspace / "input.hpp", "int x;\n");
+            object.inputs = {};
+            object.inputs.add_file(workspace / "input.hpp");
+            store.publish(object,
+                          [](const fs::path &out) { write_file(out, "v2"); });
+            require(
+                store.lookup(ArtifactKind::ObjectFile, tc_a, id).has_value(),
+                "republication");
+            atomic_write(object.path, "tampered");
+            require(!store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                    "modified artifact accepted");
+
+            // A failed production publishes nothing and leaves no temporary.
+            Artifact failing = object;
+            failing.identity = hash("failing");
+            failing.inputs = {};
+            failed = false;
+            try {
+                store.publish(failing, [](const fs::path &) {
+                    throw Error("compiler failed");
+                });
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed && !fs::exists(store.path_of(failing)) &&
+                        fs::is_empty(store.root() / "temporary"),
+                    "failed publication");
+
+            // Keys are hex digests: nothing can name a path elsewhere.
+            failing.identity = "../../escape";
+            failed = false;
+            try {
+                (void)store.path_of(failing);
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed, "path traversal through an identity");
+
+            // Abandoned temporaries go; one whose writer holds the lock
+            // stays.
+            auto abandoned = store.root() / "temporary" /
+                             ("object-" + hash("gone") + ".tmp-abcdef");
+            auto active =
+                store.root() / "temporary" / ("object-" + id + ".tmp-123456");
+            write_file(abandoned, "x");
+            write_file(active, "x");
+            {
+                Lock writer(store.lock_path(object));
+                store.collect_temporaries();
+            }
+            require(!fs::exists(abandoned) && fs::exists(active),
+                    "temporary collection");
+
+            // Removal: refused while a publication holds the store, and
+            // for anything that is not a store.
+            {
+                Lock publishing(store.root() / "locks" / "store.lock", false);
+                failed = false;
+                try {
+                    store.remove();
+                } catch (const Error &) {
+                    failed = true;
+                }
+                require(failed && store.exists(), "store removed while in use");
+            }
+            store.remove();
+            require(!store.exists() && fs::exists(workspace / "input.hpp"),
+                    "store removal");
+
+            fs::create_directories(workspace / ".cxxexecute");
+            write_file(workspace / ".cxxexecute/keep", "user data");
+            failed = false;
+            try {
+                store.remove();
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed && fs::exists(workspace / ".cxxexecute/keep"),
+                    "removed a directory that is not a store");
+            fs::remove_all(workspace / ".cxxexecute");
+
+            // A symlinked store is refused, and its target left untouched.
+            auto elsewhere = temporary.path / "elsewhere";
+            fs::create_directories(elsewhere);
+            ::chmod(elsewhere.c_str(), 0700);
+            fs::create_directory_symlink(elsewhere, workspace / ".cxxexecute");
+            failed = false;
+            try {
+                store.ensure();
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed && fs::is_empty(elsewhere), "symlinked store used");
+            fs::remove(workspace / ".cxxexecute");
+
+            // A store directory accessible to others is refused.
+            fs::create_directories(workspace / ".cxxexecute");
+            ::chmod((workspace / ".cxxexecute").c_str(), 0755);
+            failed = false;
+            try {
+                store.ensure();
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed, "non-private store used");
+        }
+
         std::cout << "unit tests passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

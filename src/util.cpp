@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "sha256.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -418,6 +419,37 @@ fs::path xdg(std::string_view variable, std::string_view fallback) {
                     " is required");
     }
     return fs::path(home) / fallback;
+}
+
+void require_safe_ancestors(const fs::path &directory) {
+    std::vector<fs::path> ancestors;
+    for (auto path = directory; !path.empty();) {
+        ancestors.push_back(path);
+        auto next = path.parent_path();
+        if (next == path) {
+            break;
+        }
+        path = next;
+    }
+    std::ranges::reverse(ancestors);
+
+    struct stat root_status{};
+    if (::stat("/", &root_status) != 0) {
+        throw Error("cannot inspect filesystem root");
+    }
+    for (const auto &ancestor : ancestors) {
+        struct stat status{};
+        if (::stat(ancestor.c_str(), &status) != 0 ||
+            (status.st_uid != root_status.st_uid &&
+             status.st_uid != ::geteuid()) ||
+            ((status.st_mode & 0022) != 0 && (status.st_mode & S_ISVTX) == 0)) {
+            throw Error("unsafe cache ancestor: " + ancestor.string());
+        }
+        // A private ancestor prevents other users reaching any descendants.
+        if (status.st_uid == ::geteuid() && (status.st_mode & 0077) == 0) {
+            break;
+        }
+    }
 }
 
 void private_dir(const fs::path &path) {

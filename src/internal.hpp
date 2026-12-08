@@ -8,6 +8,11 @@ namespace cxx {
 FileStat to_file_stat(const struct stat &status);
 
 // Opens for reading with O_CLOEXEC; value < 0 on failure (errno set).
+// Throws unless directory and each ancestor (up to the first one private to
+// this user) is owned by this user or root and not writable by others
+// without the sticky bit: nobody else can replace entries beneath it.
+void require_safe_ancestors(const fs::path &directory);
+
 // flags: added to O_RDONLY | O_CLOEXEC | O_NOCTTY.
 Fd open_read(const fs::path &path, int flags = 0);
 

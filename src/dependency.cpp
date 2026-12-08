@@ -458,6 +458,11 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
             continue;
         }
         for (const auto &entry : fs::directory_iterator(path)) {
+            // Workspace artifact stores are build outputs, not search
+            // inputs: observing them would invalidate on every publication.
+            if (entry.path().filename() == ArtifactStore::workspace_directory) {
+                continue;
+            }
             if (entry.is_directory(ec)) {
                 pending.push_back(entry.path());
             } else if (ec) {
