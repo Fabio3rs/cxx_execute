@@ -812,7 +812,10 @@ Scanner::scan_all(const std::vector<ScanRequest> &requests) {
         }
     }
     std::map<std::size_t, ClangBatchEntry> batch;
-    if (clang.size() > 1 && !options_.pch && compiler_.family == "clang") {
+    // CXX_EXECUTE_CLANG_BATCH=0 scans each unit separately (diagnostics
+    // and benchmarks).
+    if (clang.size() > 1 && !options_.pch && compiler_.family == "clang" &&
+        env("CXX_EXECUTE_CLANG_BATCH") != "0") {
         batch = clang_batch(requests, pending, clang);
     }
 

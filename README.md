@@ -326,6 +326,109 @@ Um SIGKILL entre criar o diretório temporário e criar sua lease pode deixar um
 diretório órfão que exige remoção manual com os launchers parados. Locks não são
 apagados, para não criar duas instâncias de lock para a mesma chave.
 
+## Descoberta de dependências e pacotes
+
+`scan` e `packages` inspecionam dependências **sem compilar nem executar** o
+programa. A execução normal não depende deles: continua lendo os depfiles
+escritos durante a compilação e nunca inicia um scanner.
+
+```sh
+cxx_execute scan app.cpp                       # texto
+cxx_execute scan --format=json main.cpp a.cppm b.cppm
+cxx_execute scan --format=dot --backend=clang *.cppm | dot -Tsvg > deps.svg
+cxx_execute scan --resolve uses_libxml.cpp     # includes ausentes → pacotes
+cxx_execute scan --package=openssl --static tls.cpp
+cxx_execute packages find curl/curl.h SDL2/SDL.h
+cxx_execute packages resolve --static libcurl zlib
+cxx_execute packages refresh
+```
+
+Um script chamado `scan` ou `packages` continua executável com `--`
+(`cxx_execute -- scan`). As opções `--format`, `--backend`, `--package`,
+`--resolve`, `--static` e `--no-scan-cache` só valem para esses comandos.
+O código de saída é 0 quando não há problemas, 1 quando há (dependência não
+resolvida, varredura incompleta, problema no grafo de módulos ou resolução
+ambígua) e 2 para uso incorreto.
+
+### Modelo
+
+Cada unidade produz um `DependencyScanResult`: arquivos com papel (fonte,
+header local, header de sistema, recurso da toolchain, `-include`, `-imacros`,
+PCH) e evidência (**observado** pelo compilador ou **inferido** pelo launcher),
+módulos fornecidos e requeridos (nomeados, partições, header units), includes
+ausentes e um status: `complete`, `partial` (há includes ausentes),
+`inconclusive` (construções que um depfile não representa: `__has_include`,
+`##`, `#embed`, macros temporais — a mesma política conservadora da execução),
+`unsupported` ou `invalid`. Um depfile é o conjunto transitivo de arquivos
+lidos, não as arestas entre includes, e o grafo não inventa essas arestas.
+
+### Backends
+
+| Backend | Quando | Como |
+|---|---|---|
+| `legacy` | padrão para unidades sem módulos | pré-processador real com `-M -MG`; `-MG` só identifica includes ausentes, e o resultado deixa de ser completo |
+| `gcc` | GCC 14+ e unidades com `module`/`import` | `-fmodules-ts -fdeps-format=p1689r5` + depfile no mesmo processo |
+| `clang` | Clang e unidades com módulos | `clang-scan-deps -format=p1689` da mesma versão (major.minor) do Clang selecionado, + depfile; várias unidades numa única compilation database |
+
+`auto` escolhe `legacy` salvo quando a unidade declara ou importa módulos (um
+teste léxico, nunca tomado como fato). Se o scanner falha, a unidade é
+pré-processada e o resultado diz que as dependências de módulo são
+desconhecidas. `-fmodules` nunca é usado no Clang. Limitações medidas no GCC 14:
+não há `--compile-std-module` nem `-fmodules` (GCC 15), então `import std` não
+tem provedor; `-fmodules-ts` define `__cpp_modules` (avisado quando um arquivo o
+testa); uma PCH é rejeitada ou ignorada em unidades `-fmodules-ts`, e um prefixo
+não pode preceder a declaração de módulo, por isso não é aplicado a unidades de
+módulo. O GCC também trata como o mesmo arquivo dois headers `#pragma once` de
+conteúdo e mtime idênticos e omite o segundo do depfile; a varredura avisa.
+
+O grafo (`DependencyGraph`) usa apenas as unidades informadas, sem supor que o
+nome do módulo é o nome do arquivo. Ele calcula a ordem dos provedores e aponta
+ciclos de módulos (com o caminho), provedores ausentes ou duplicados, partições
+importadas por outro módulo, includes não resolvidos, varreduras incompletas e
+toolchains diferentes. Ciclos de include protegidos por guards não são
+problemas.
+
+Resultados completos ficam no store global (`DependencyScan`). A identidade
+cobre o conteúdo do fonte, a toolchain, o backend e a versão do scanner, as
+flags efetivas, a PCH, o cwd, o ambiente relevante e a versão do formato. A
+validade cobre todos os arquivos lidos e os diretórios de busca, inclusive o de
+cada unidade, de modo que um header novo que sombreie outro invalida o
+resultado. Resultados parciais ou inconclusivos nunca são armazenados.
+
+### Pacotes
+
+1. **pkg-config/pkgconf** (`PKG_CONFIG` seleciona a implementação): versões,
+   `--cflags` e `--libs` na ordem informada, com opções repetidas e opções de
+   efeito duplo como `-pthread`; `--static` inclui `Requires.private` e
+   `Libs.private`; a proveniência lista os `.pc` usados.
+2. **Descoberta reversa** (header → pacote → módulo → flags). No Debian, Ubuntu
+   e Mint usa as listas de arquivos do dpkg (respeitando `DPKG_ADMINDIR`). O
+   módulo escolhido é aquele cujo `-I` cobre o diretório do header, sem supor
+   que pacote, header e módulo tenham o mesmo nome. Um header no caminho padrão
+   do compilador associa o único módulo do pacote. O resultado é `reliable`,
+   `ambiguous` (vários módulos; escolha com `--package`) ou `inconclusive`
+   (sem metadados; sugere só um `-I` de compilação, nunca flags de link).
+   Interfaces RPM e Pacman existem e se declaram indisponíveis.
+3. **Includes ausentes** (`scan --resolve`): resolve os headers que `-MG`
+   reportou e repete a varredura com as novas flags até estabilizar. Para quando
+   não há progresso, quando o conjunto ausente se repete ou após 4 rodadas.
+
+Nada é instalado nem baixado, e nenhum script de configuração de terceiros é
+executado. Headers da biblioteca padrão não geram bibliotecas. As resoluções
+ficam no store (`PackageResolution`) e são invalidadas por `.pc`, diretórios do
+`pc_path`, banco do dpkg e listas dos pacotes donos; `packages refresh` as
+descarta.
+
+As buscas reversas usam um índice SQLite em `<cache>/packages/`, carregado com
+`dlopen("libsqlite3.so.0")` apenas por esses comandos (o launcher não liga
+SQLite). Guarda só caminhos sob diretórios `include/` e é atualizado de forma
+incremental. Enquanto o diretório `info/` e o arquivo `status` do dpkg não
+mudam, nada mais é examinado; caso contrário, só as listas alteradas são
+relidas, e `packages refresh` verifica todas. Sem libsqlite3, ou com
+`CXX_EXECUTE_DPKG_INDEX=0`, as listas são lidas diretamente.
+`CXX_EXECUTE_CLANG_BATCH=0` faz o Clang varrer uma unidade por processo. Os
+números estão em [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
 ## Métricas, testes e benchmarks
 
 `--verbose` explica HIT/MISS/BYPASS. `--timings` mede configuração, identificação
@@ -379,6 +482,15 @@ configuração inválida e artefatos corrompidos. Quando disponível, strace ver
 que cache hit não inicia compilador. Testes não disponíveis são explicitamente
 marcados, sem simular resultados.
 
+O CTest também executa `scan_tests` (P1689 nas grafias do GCC e do Clang,
+papéis do depfile, problemas do grafo, registros e JSON) e
+`tests/scan_integration.cpp`. Este último cobre includes convencionais,
+invalidação, PCH, `#embed`, módulos e seus problemas, pacotes locais
+determinísticos (um `PKG_CONFIG_PATH` e um banco dpkg privados, com bibliotecas
+estática e dinâmica construídas no teste) e as bibliotecas instaladas (libcurl,
+SQLite, zlib, libxml2, OpenSSL, fmt, nlohmann/json e GLM; ausentes viram SKIP
+com o motivo). `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
+
 A validação local anterior passou nos testes unitários e em 25 testes de integração
 sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
 ASan/UBSan e instalação também foram verificados. O `clang-format` passou com a
@@ -392,10 +504,14 @@ estilo e interoperabilidade com APIs POSIX a tratar. O registro está em
 classifica flags; `pch.cpp` implementa os dois backends; `dependency.cpp` lê
 depfiles e manifests; `cache.cpp` cuida de armazenamento/limpeza; `process.cpp`
 isola subprocessos e execução; `runner.cpp` coordena o fluxo. `util.cpp` reúne
-hash, serialização, arquivos e locks.
+hash, serialização, arquivos e locks. `scan.cpp` (backends), `graph.cpp`,
+`scan_cli.cpp`, `packages.cpp`, `dpkg_index.cpp` e `json.cpp` implementam a
+descoberta de dependências e pacotes.
 
-O MVP suporta uma unidade de tradução principal. Não implementa REPL, módulos,
-daemon, pacotes, cache remoto ou outros sistemas operacionais. Uma PCH grande
+A execução suporta uma unidade de tradução principal. Módulos são descobertos
+e ordenados por `scan`, mas ainda não compilados pela execução, e pacotes
+resolvidos não são aplicados automaticamente a ela. Não implementa REPL,
+daemon, cache remoto ou outros sistemas operacionais. Uma PCH grande
 pode custar mais que uma compilação simples; a prioridade é cache hit correto.
 Perfis de headers menores e redução dos custos de validação são próximos passos
 a avaliar com os benchmarks, preservando o contrato de validade.

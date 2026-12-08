@@ -237,3 +237,70 @@ nesse caminho.
 
 PCH e paralelismo não são presumidos vantajosos: a PCH padrão continua mais
 lenta que compilar este programa sem PCH, e o hit direto não cria workers.
+
+# GOAL 2 — descoberta de dependências e pacotes — 08/12/2026
+
+Mesma máquina (Ryzen 9 5900X, 24 threads). Launcher Release (GCC 14.2).
+Compiladores: `g++-14` (14.2) e `clang++`/`clang-scan-deps` 23.1.2. Cada valor
+é a mediana de 15 amostras do tempo de parede de uma invocação completa
+(identificação da toolchain a partir do store incluída), com os casos de cada
+grupo intercalados após 2 aquecimentos. Reproduzir:
+`cxx_execute benchmarks/scan_benchmark.cpp <cxx_execute> 15 out.json`. Dados
+brutos: [goal2-results.json](goal2-results.json).
+
+## Uma unidade (ms)
+
+| Varredura | GCC 14 | Clang 23 |
+|---|---:|---:|
+| Convencional `-M -MG` (unidade com `<iostream>`, `<vector>`, `<map>`, 4 headers locais) | 62.81 | 52.25 |
+| P1689 + depfile, mesma unidade | 85.71 | 62.67 |
+| P1689 + depfile, interface de módulo | 52.18 | 43.94 |
+| Resultado armazenado (hit) | 7.49 | 7.86 |
+
+P1689 custa 37% (GCC, efeito de `-fmodules-ts`) e 20% (Clang) a mais que o
+pré-processamento convencional, por isso `auto` só o usa em unidades com
+módulos. O hit valida todos os arquivos lidos e os diretórios de busca.
+
+## 16 interfaces de módulo (ms)
+
+| Configuração | `--jobs 1` | `--jobs auto` (8) |
+|---|---:|---:|
+| GCC 14, um processo por unidade | 754.36 | 115.16 |
+| Clang, um processo por unidade | 544.28 | 87.40 |
+| Clang, uma compilation database | 269.07 | 86.48 |
+| Clang, resultados armazenados | — | 37.91 |
+
+A compilation database compartilha os caches de arquivos e diretivas do
+scanner: metade do trabalho sequencial e o mesmo tempo com 8 jobs. Ela é
+usada sempre que várias unidades Clang não estão no store; se falhar, cada
+unidade é varrida isoladamente. Os resultados são iguais aos das varreduras
+isoladas e ainda trazem o caminho do provedor de cada import.
+
+## Pacotes (ms)
+
+| Operação | Mediana |
+|---|---:|
+| `dpkg-query -S '*/curl/curl.h'` (referência) | 1701.98 |
+| `packages find curl/curl.h`, busca direta nas listas (6091 listas, 137 MB) | 58.89 |
+| idem, índice SQLite (verificação de frescor 0.014 ms, consulta < 1 ms) | 9.23 |
+| idem, resolução armazenada | 2.06 |
+| construção do índice a partir de nada (608684 caminhos, 40 MB) | 1297.02 |
+| `packages resolve libcurl` (pkg-config) | 7.18 |
+| idem, armazenada | 1.96 |
+| `scan --resolve` com libxml2 e SDL2 ausentes do caminho padrão | 215.23 |
+| idem, com resoluções armazenadas | 75.21 |
+
+O `scan --resolve` armazenado ainda faz duas varreduras: a primeira é parcial
+(includes ausentes) e resultados parciais nunca são armazenados; só a segunda,
+completa, vem do store. Duas buscas pelo índice levam o tempo de uma consulta
+cada. Uma rodada anterior, com 3 amostras, deu os mesmos valores (±3%).
+
+## Decisões medidas
+
+| Decisão | Medição | Resultado |
+|---|---|---|
+| Índice reverso do dpkg | busca direta 47 ms por header (cache de páginas quente); `dpkg-query -S` 1.1–1.8 s; stat das 6091 listas 15 ms; consulta 0.25 ms | SQLite via `dlopen`, frescor pelo `info/` e pelo `status` do dpkg, atualização incremental, só caminhos sob `include/` |
+| Formato do índice | tabela única 117 MB; diretórios e pacotes normalizados 40 MB | normalizado; compactação acima de 25% de páginas livres |
+| Concorrência do índice | 6 construções simultâneas | uma escreve, as outras esperam o lock e não reescrevem; `integrity_check` ok, sem duplicatas |
+| Lote do Clang | 17 unidades: 1 processo 129 ms (`-j1`) contra 17 processos 415 ms; 57 ms com 8 jobs nos dois | compilation database para unidades Clang não armazenadas |
+| Modos de cache da execução | hit `source` 2.15 ms (2.21 antes), `exists` 2.08, `strict` 7.22 (7.26 antes) | `--cache=off|exists|source|strict`, sem regressão no hit padrão |
