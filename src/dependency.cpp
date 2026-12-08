@@ -1,37 +1,180 @@
-#include "cxx_execute.hpp"
+#include "internal.hpp"
+#include "sha256.hpp"
 #include <algorithm>
-#include <functional>
+#include <atomic>
+#include <cstring>
+#include <optional>
 #include <sstream>
 #include <sys/stat.h>
 #include <unordered_map>
 
 namespace cxx {
+namespace {
+constexpr std::size_t kMaxSearchDirectories = 20000;
+// Below this many records, starting threads costs more than it saves.
+constexpr std::size_t kParallelValidationThreshold = 512;
+constexpr std::size_t kValidationChunk = 64;
+
+std::string_view without_trailing_slashes(std::string_view path) {
+    while (path.size() > 1 && path.back() == '/') {
+        path.remove_suffix(1);
+    }
+    return path;
+}
+
+// Lexical parent of an absolute, lexically normal path.
+std::string_view lexical_parent(std::string_view path) {
+    auto slash = path.rfind('/');
+    return slash == 0 || slash == std::string_view::npos
+               ? std::string_view("/")
+               : path.substr(0, slash);
+}
+
+struct Lstat {
+    bool probed = false;
+    bool exists = false;
+    struct stat status{};
+};
+
+Lstat probe(std::string_view path) {
+    Lstat out;
+    out.probed = true;
+    std::string name(path);
+    out.exists = ::lstat(name.c_str(), &out.status) == 0;
+    return out;
+}
+
+// Resolves canonical paths for one validation. Each path, recorded or
+// ancestor, is inspected once with lstat(); a non-symlink inside an
+// unchanged, symlink-free ancestry is its own canonical path, so the common
+// case builds no strings. Keys view the manifest's own path strings.
+class Resolver {
+  public:
+    struct Node {
+        Lstat lstat;
+        bool resolved = false;
+        bool missing = false;
+        bool identity = false;
+        std::string canonical;
+    };
+
+    void seed(std::string_view path, const Lstat &result) {
+        nodes_[without_trailing_slashes(path)].lstat = result;
+    }
+
+    Node &node(std::string_view path) {
+        auto &n = nodes_[without_trailing_slashes(path)];
+        if (!n.lstat.probed) {
+            n.lstat = probe(without_trailing_slashes(path));
+        }
+        return n;
+    }
+
+    // Current metadata, following a final symlink.
+    FileStat stat(std::string_view path) {
+        auto &n = node(path);
+        if (!n.lstat.exists) {
+            return {};
+        }
+        return S_ISLNK(n.lstat.status.st_mode) ? file_stat(std::string(path))
+                                               : to_file_stat(n.lstat.status);
+    }
+
+    bool canonical_equals(std::string_view path, std::string_view expected) {
+        path = without_trailing_slashes(path);
+        const auto &n = resolve(path);
+        if (n.missing) {
+            return expected == "missing";
+        }
+        return n.identity ? expected == path : expected == n.canonical;
+    }
+
+  private:
+    const Node &resolve(std::string_view path) {
+        static const Node root{.lstat = {},
+                               .resolved = true,
+                               .missing = false,
+                               .identity = true,
+                               .canonical = {}};
+        if (path == "/") {
+            return root;
+        }
+        auto &n = node(path);
+        if (n.resolved) {
+            return n;
+        }
+        n.resolved = true;
+        if (!n.lstat.exists) {
+            n.missing = true;
+        } else if (S_ISLNK(n.lstat.status.st_mode)) {
+            n.canonical = link_fingerprint(std::string(path));
+            n.missing = n.canonical == "missing";
+        } else {
+            auto parent_path = lexical_parent(path);
+            const auto &parent = resolve(parent_path);
+            if (parent.missing) {
+                n.missing = true;
+            } else if (parent.identity) {
+                n.identity = true;
+            } else {
+                n.canonical = parent.canonical;
+                if (n.canonical != "/") {
+                    n.canonical += '/';
+                }
+                n.canonical += path.substr(path.rfind('/') + 1);
+            }
+        }
+        return n;
+    }
+
+    std::unordered_map<std::string_view, Node> nodes_;
+};
+
+std::optional<Digest> hash_file(const std::string &path) {
+    Fd fd = open_read(path);
+    if (fd.value < 0) {
+        return std::nullopt;
+    }
+    sha256::Hasher hasher;
+    if (!read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            hasher.update(data, n);
+        })) {
+        return std::nullopt;
+    }
+    return hasher.finish();
+}
+} // namespace
+
 std::set<std::string> observed_directories(const Manifest &manifest) {
     std::set<std::string> paths;
-    for (const auto &[path, signature] : manifest.dirs) {
-        auto fields = unpack(signature);
-        if (fields.size() == 2 && fields[1] != "missing") {
-            paths.insert(fields[1]);
+    for (const auto &d : manifest.dirs()) {
+        if (d.stat.exists && d.link != "missing") {
+            paths.insert(d.link);
         }
     }
     return paths;
 }
 
+bool Manifest::contains_file(const std::string &path) const {
+    return file_index_.contains(path);
+}
+
+const FileRecord *Manifest::find_file(const std::string &path) const {
+    auto found = file_index_.find(path);
+    return found == file_index_.end() ? nullptr : &files_[found->second];
+}
+
 std::string Manifest::serialize() const {
     Strings entries{std::string(format_version), pack(extra)};
-    std::set<std::string> seen;
-    for (const auto &f : files) {
-        auto entry = pack({"f", f.path, f.stat, f.link, f.digest});
-        if (seen.insert(entry).second) {
-            entries.push_back(std::move(entry));
-        }
+    entries.reserve(2 + files_.size() + dirs_.size());
+    for (const auto &f : files_) {
+        entries.push_back(
+            pack({"f", f.path, f.stat.encode(), f.link,
+                  std::string(reinterpret_cast<const char *>(f.digest.data()),
+                              f.digest.size())}));
     }
-
-    for (const auto &[p, s] : dirs) {
-        auto entry = pack({"d", p, s});
-        if (seen.insert(entry).second) {
-            entries.push_back(std::move(entry));
-        }
+    for (const auto &d : dirs_) {
+        entries.push_back(pack({"d", d.path, d.stat.encode(), d.link}));
     }
     return pack(entries);
 }
@@ -46,10 +189,14 @@ Manifest Manifest::parse(std::string_view data) {
     result.extra = unpack(entries[1]);
     for (std::size_t i = 2; i < entries.size(); ++i) {
         auto e = unpack(entries[i]);
-        if (e.size() == 5 && e[0] == "f") {
-            result.files.push_back({e[1], e[2], e[3], e[4]});
-        } else if (e.size() == 3 && e[0] == "d") {
-            result.dirs.emplace_back(e[1], e[2]);
+        if (e.size() == 5 && e[0] == "f" && e[4].size() == Digest{}.size()) {
+            FileRecord record{
+                std::move(e[1]), FileStat::decode(e[2]), std::move(e[3]), {}};
+            std::memcpy(record.digest.data(), e[4].data(), e[4].size());
+            result.add_record(record);
+        } else if (e.size() == 4 && e[0] == "d") {
+            result.add_record(DirRecord{std::move(e[1]), FileStat::decode(e[2]),
+                                        std::move(e[3])});
         } else {
             throw Error("invalid manifest entry");
         }
@@ -57,56 +204,64 @@ Manifest Manifest::parse(std::string_view data) {
     return result;
 }
 
-bool Manifest::valid(std::string &reason, bool &refreshed) {
+bool Manifest::valid(std::string &reason, bool &refreshed,
+                     const ExecutionPolicy &policy) {
     refreshed = false;
-
-    // Resolve each ancestor once per validation. Every leaf is still inspected;
-    // symlinks retain canonical-path validation, including their target chains.
-    std::unordered_map<std::string, std::string> resolved;
-    std::function<std::string(const fs::path &)> canonical =
-        [&](const fs::path &path) -> std::string {
-        auto name = path.string();
-        if (auto found = resolved.find(name); found != resolved.end()) {
-            return found->second;
-        }
-        if (path == path.root_path()) {
-            return name;
-        }
-        struct stat status{};
-        std::string result = "missing";
-        if (::lstat(path.c_str(), &status) == 0) {
-            if (S_ISLNK(status.st_mode)) {
-                result = link_fingerprint(path);
-            } else {
-                auto parent = canonical(path.parent_path());
-                if (parent != "missing") {
-                    result =
-                        path.filename().empty()
-                            ? parent
-                            : (fs::path(parent) / path.filename()).string();
-                }
-            }
-        }
-        resolved.emplace(name, result);
-        return result;
+    Resolver resolver;
+    const std::size_t total = dirs_.size() + files_.size();
+    auto path_of = [&](std::size_t i) -> const std::string & {
+        return i < dirs_.size() ? dirs_[i].path : files_[i - dirs_.size()].path;
     };
 
-    for (const auto &[path, signature] : dirs) {
-        if (pack({fingerprint(path), canonical(path)}) != signature) {
-            reason = "search directory changed: " + path;
+    // Batch phase: lstat every recorded path concurrently. Workers stop
+    // early once a directory is known to differ. Comparison and symlink
+    // resolution stay sequential below, so the reported reason is
+    // deterministic.
+    if (policy.max_workers > 1 && total >= kParallelValidationThreshold) {
+        std::vector<Lstat> results(total);
+        std::atomic<bool> stale{false};
+        const std::size_t chunks =
+            (total + kValidationChunk - 1) / kValidationChunk;
+        parallel_for(policy, chunks, [&](std::size_t chunk) {
+            const auto end = std::min(total, (chunk + 1) * kValidationChunk);
+            for (auto i = chunk * kValidationChunk; i < end; ++i) {
+                if (stale.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                auto &r = results[i];
+                r = probe(without_trailing_slashes(path_of(i)));
+                if (i < dirs_.size() &&
+                    !(r.exists && S_ISLNK(r.status.st_mode)) &&
+                    (r.exists ? to_file_stat(r.status) : FileStat{}) !=
+                        dirs_[i].stat) {
+                    stale.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        for (std::size_t i = 0; i < total; ++i) {
+            if (results[i].probed) {
+                resolver.seed(path_of(i), results[i]);
+            }
+        }
+    }
+
+    for (const auto &d : dirs_) {
+        if (resolver.stat(d.path) != d.stat ||
+            !resolver.canonical_equals(d.path, d.link)) {
+            reason = "search directory changed: " + d.path;
             return false;
         }
     }
 
-    for (auto &f : files) {
-        auto now = fingerprint(f.path);
-        if (now == "missing" || canonical(f.path) != f.link) {
+    for (auto &f : files_) {
+        auto now = resolver.stat(f.path);
+        if (!now.exists || !resolver.canonical_equals(f.path, f.link)) {
             reason = "dependency missing or symlink changed: " + f.path;
             return false;
         }
         if (now != f.stat) {
-            if (!fs::is_regular_file(f.path) || file_hash(f.path) != f.digest ||
-                fingerprint(f.path) != now) {
+            auto digest = now.regular() ? hash_file(f.path) : std::nullopt;
+            if (!digest || *digest != f.digest || file_stat(f.path) != now) {
                 reason = "dependency changed: " + f.path;
                 return false;
             }
@@ -117,39 +272,103 @@ bool Manifest::valid(std::string &reason, bool &refreshed) {
     return true;
 }
 
-void Manifest::add_file(const fs::path &path) {
+void Manifest::add_file(const fs::path &path, std::string *contents,
+                        const Manifest *known) {
     auto p = cxx::absolute(path).string();
-    if (std::ranges::any_of(files,
-                            [&](const auto &f) { return f.path == p; })) {
+    if (contains_file(p)) {
+        if (contents != nullptr) {
+            *contents = read_file(p);
+        }
         return;
     }
-    if (!fs::is_regular_file(p)) {
+
+    Fd fd = open_read(p);
+    struct stat before{};
+    if (fd.value < 0 || ::fstat(fd.value, &before) != 0 ||
+        !S_ISREG(before.st_mode)) {
         throw Error("untrackable dependency: " + p);
     }
+    const auto observed = to_file_stat(before);
 
-    auto before = fingerprint(p);
-    auto digest = file_hash(p);
-    if (fingerprint(p) != before) {
+    if (contents == nullptr && known != nullptr) {
+        // Identical metadata to an observation made (and validated) during
+        // this invocation: the same trust as Manifest::valid(), which does
+        // not reread unchanged files.
+        if (const auto *k = known->find_file(p);
+            k != nullptr && k->stat == observed) {
+            add_record(*k);
+            return;
+        }
+    }
+
+    sha256::Hasher hasher;
+    std::string text;
+    if (contents != nullptr) {
+        text.reserve(observed.size);
+    }
+    const bool read =
+        read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            hasher.update(data, n);
+            if (contents != nullptr) {
+                text.append(data, n);
+            }
+        });
+    struct stat after{};
+    // The descriptor detects writes during the read; the path detects a
+    // replacement (rename) of the file it names.
+    if (!read || ::fstat(fd.value, &after) != 0 ||
+        to_file_stat(after) != observed || file_stat(p) != observed) {
         throw Error("dependency changed while hashing: " + p);
     }
-    files.push_back({p, before, link_fingerprint(p), digest});
+
+    add_record(FileRecord{p, observed, link_fingerprint(p), hasher.finish()});
+    if (contents != nullptr) {
+        *contents = std::move(text);
+    }
+}
+
+void Manifest::add_record(const FileRecord &record) {
+    if (auto found = file_index_.find(record.path);
+        found != file_index_.end()) {
+        for (std::size_t i = found->second; i < files_.size(); ++i) {
+            if (files_[i] == record) {
+                return;
+            }
+        }
+    } else {
+        file_index_.emplace(record.path, files_.size());
+    }
+    files_.push_back(record);
+}
+
+void Manifest::add_record(const DirRecord &record) {
+    if (dir_paths_.insert(record.path).second) {
+        dirs_.push_back(record);
+    }
+}
+
+void Manifest::add_directory(const fs::path &path) {
+    auto p = cxx::absolute(path).string();
+    if (!dir_paths_.contains(p)) {
+        add_record(DirRecord{p, file_stat(p), link_fingerprint(p)});
+    }
+}
+
+void Manifest::clear_files() {
+    files_.clear();
+    file_index_.clear();
+}
+
+void Manifest::clear_dirs() {
+    dirs_.clear();
+    dir_paths_.clear();
 }
 
 void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
-    std::set<std::string> recorded;
     std::set<std::string> traversed;
-    for (const auto &[path, sig] : dirs) {
-        (void)sig;
-        recorded.insert(path);
-    }
-
     auto record = [&](const fs::path &p) {
-        auto path = cxx::absolute(p).string();
-        if (recorded.insert(path).second) {
-            dirs.emplace_back(
-                path, pack({fingerprint(path), link_fingerprint(path)}));
-        }
-        if (dirs.size() > 20000) {
+        add_directory(p);
+        if (dirs_.size() > kMaxSearchDirectories) {
             throw Error("include search exceeds 20000 directories; persistent "
                         "cache disabled");
         }

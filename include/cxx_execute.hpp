@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cxx {
@@ -17,7 +20,8 @@ namespace fs = std::filesystem;
 using Strings = std::vector<std::string>;
 using Clock = std::chrono::steady_clock;
 
-inline constexpr std::string_view format_version = "cxx_execute-cache-1";
+// Version 2: typed binary file metadata and raw digests in manifests.
+inline constexpr std::string_view format_version = "cxx_execute-cache-2";
 
 struct Error : std::runtime_error {
     int code;
@@ -50,8 +54,36 @@ std::string file_hash(const fs::path &path);
 std::string pack(const Strings &fields);
 Strings unpack(std::string_view data);
 
-std::string fingerprint(const fs::path &path);
+using Digest = std::array<std::uint8_t, 32>;
+
+// Metadata that identifies a file version: device, inode, size, permissions
+// and nanosecond mtime/ctime. Serialized explicitly (little endian, fixed
+// widths), never as a memory image.
+struct FileStat {
+    bool exists = false;
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::uint64_t size = 0;
+    std::uint32_t mode = 0;
+    std::int64_t mtime_sec = 0;
+    std::uint32_t mtime_nsec = 0;
+    std::int64_t ctime_sec = 0;
+    std::uint32_t ctime_nsec = 0;
+
+    bool operator==(const FileStat &) const = default;
+    bool regular() const;
+    bool directory() const;
+
+    std::string encode() const;
+    static FileStat decode(std::string_view data);
+};
+
+// stat() (following symlinks); exists == false when the path is missing.
+FileStat file_stat(const fs::path &path);
+// Canonical path with every symlink resolved, or "missing".
 std::string link_fingerprint(const fs::path &path);
+Digest digest_of(std::string_view data);
+std::string hex(const Digest &digest);
 
 std::string quote_cpp(std::string_view text);
 std::string trim(std::string_view text);
@@ -153,19 +185,68 @@ struct Log {
 };
 
 struct FileRecord {
-    std::string path, stat, link, digest;
+    std::string path;
+    FileStat stat;
+    std::string link;
+    Digest digest{};
+
+    bool operator==(const FileRecord &) const = default;
 };
 
-struct Manifest {
-    std::vector<FileRecord> files;
-    std::vector<std::pair<std::string, std::string>> dirs;
+struct DirRecord {
+    std::string path;
+    FileStat stat;
+    std::string link;
+
+    bool operator==(const DirRecord &) const = default;
+};
+
+// Observations of files (content digests) and directories (search
+// namespaces) whose stability makes a cached artifact reusable.
+class Manifest {
+  public:
     Strings extra;
+
+    const std::vector<FileRecord> &files() const { return files_; }
+    const std::vector<DirRecord> &dirs() const { return dirs_; }
+    bool contains_file(const std::string &path) const;
+    // First record for path, or nullptr.
+    const FileRecord *find_file(const std::string &path) const;
 
     std::string serialize() const;
     static Manifest parse(std::string_view data);
-    bool valid(std::string &reason, bool &refreshed);
-    void add_file(const fs::path &path);
+
+    // Checks every recorded observation. A file whose metadata changed but
+    // whose content digest did not is refreshed in place (refreshed = true).
+    // Large manifests are checked on policy.max_workers threads.
+    bool valid(std::string &reason, bool &refreshed,
+               const ExecutionPolicy &policy = {});
+
+    // Records a regular file. Its content is read once: hashed, optionally
+    // returned through contents, and checked for modification during the
+    // read. A record in known with identical metadata supplies the digest
+    // without rereading (only when contents is not requested).
+    void add_file(const fs::path &path, std::string *contents = nullptr,
+                  const Manifest *known = nullptr);
+    // Keeps an existing observation (e.g. the one used to build a PCH).
+    // Identical records are stored once; differing records for the same
+    // path are all kept, and all must hold.
+    void add_record(const FileRecord &record);
+    void add_record(const DirRecord &record);
+    // Records one directory without traversing it.
+    void add_directory(const fs::path &path);
+    // Records every directory below roots (bounded), excluding a subtree.
     void add_directories(const Strings &roots, const fs::path &excluded);
+
+    void clear_files();
+    void clear_dirs();
+
+  private:
+    std::vector<FileRecord> files_;
+    std::vector<DirRecord> dirs_;
+    // Path -> index of the first record for it.
+    std::unordered_map<std::string, std::size_t> file_index_;
+    std::unordered_set<std::string> dir_paths_;
 };
 
 Strings dependencies(std::string_view contents);

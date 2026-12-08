@@ -1,4 +1,4 @@
-#include "cxx_execute.hpp"
+#include "internal.hpp"
 #include "sha256.hpp"
 #include <array>
 #include <cerrno>
@@ -10,6 +10,7 @@
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
@@ -37,7 +38,6 @@ std::string env(std::string_view name) {
     return (p != nullptr) ? p : "";
 }
 
-namespace {
 // Descriptors are close-on-exec: a subprocess spawned concurrently by another
 // thread must not inherit them (std::ifstream does not set O_CLOEXEC).
 Fd open_read(const fs::path &path) {
@@ -48,8 +48,8 @@ Fd open_read(const fs::path &path) {
     return fd;
 }
 
-// Calls sink(data, size) for each chunk; false on a read error.
-template <typename Sink> bool read_chunks(int fd, Sink &&sink) {
+bool read_chunks(int fd,
+                 const std::function<void(const char *, std::size_t)> &sink) {
     std::array<char, 65536> buffer{};
     for (;;) {
         ssize_t n = ::read(fd, buffer.data(), buffer.size());
@@ -62,7 +62,6 @@ template <typename Sink> bool read_chunks(int fd, Sink &&sink) {
         }
     }
 }
-} // namespace
 
 std::string read_file(const fs::path &path) {
     Fd fd = open_read(path);
@@ -200,16 +199,95 @@ Strings unpack(std::string_view data) {
     return out;
 }
 
-std::string fingerprint(const fs::path &path) {
+namespace {
+template <typename T> void put(std::string &out, T value) {
+    using U = std::make_unsigned_t<T>;
+    auto bits = static_cast<U>(value);
+    for (unsigned i = 0; i < sizeof(T); ++i) {
+        out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFU));
+    }
+}
+
+template <typename T> T take(std::string_view &in) {
+    using U = std::make_unsigned_t<T>;
+    U bits = 0;
+    for (unsigned i = 0; i < sizeof(T); ++i) {
+        bits |= static_cast<U>(static_cast<unsigned char>(in[i])) << (8 * i);
+    }
+    in.remove_prefix(sizeof(T));
+    return static_cast<T>(bits);
+}
+
+constexpr std::size_t kEncodedStatSize = 1 + 8 + 8 + 8 + 4 + 8 + 4 + 8 + 4;
+} // namespace
+
+bool FileStat::regular() const { return exists && S_ISREG(mode); }
+bool FileStat::directory() const { return exists && S_ISDIR(mode); }
+
+std::string FileStat::encode() const {
+    std::string out;
+    out.reserve(kEncodedStatSize);
+    put<std::uint8_t>(out, exists ? 1 : 0);
+    put(out, device);
+    put(out, inode);
+    put(out, size);
+    put(out, mode);
+    put(out, mtime_sec);
+    put(out, mtime_nsec);
+    put(out, ctime_sec);
+    put(out, ctime_nsec);
+    return out;
+}
+
+FileStat FileStat::decode(std::string_view data) {
+    if (data.size() != kEncodedStatSize) {
+        throw Error("invalid file metadata record");
+    }
+    FileStat s;
+    const auto flag = take<std::uint8_t>(data);
+    if (flag > 1) {
+        throw Error("invalid file metadata record");
+    }
+    s.exists = flag == 1;
+    s.device = take<std::uint64_t>(data);
+    s.inode = take<std::uint64_t>(data);
+    s.size = take<std::uint64_t>(data);
+    s.mode = take<std::uint32_t>(data);
+    s.mtime_sec = take<std::int64_t>(data);
+    s.mtime_nsec = take<std::uint32_t>(data);
+    s.ctime_sec = take<std::int64_t>(data);
+    s.ctime_nsec = take<std::uint32_t>(data);
+    return s;
+}
+
+FileStat to_file_stat(const struct stat &s) {
+    FileStat out;
+    out.exists = true;
+    out.device = static_cast<std::uint64_t>(s.st_dev);
+    out.inode = static_cast<std::uint64_t>(s.st_ino);
+    out.size = static_cast<std::uint64_t>(s.st_size);
+    out.mode = static_cast<std::uint32_t>(s.st_mode);
+    out.mtime_sec = static_cast<std::int64_t>(s.st_mtim.tv_sec);
+    out.mtime_nsec = static_cast<std::uint32_t>(s.st_mtim.tv_nsec);
+    out.ctime_sec = static_cast<std::int64_t>(s.st_ctim.tv_sec);
+    out.ctime_nsec = static_cast<std::uint32_t>(s.st_ctim.tv_nsec);
+    return out;
+}
+
+FileStat file_stat(const fs::path &path) {
     struct stat s{};
     if (::stat(path.c_str(), &s) != 0) {
-        return "missing";
+        return {};
     }
-    return pack(
-        {std::to_string(s.st_dev), std::to_string(s.st_ino),
-         std::to_string(s.st_size), std::to_string(s.st_mode),
-         std::to_string(s.st_mtim.tv_sec), std::to_string(s.st_mtim.tv_nsec),
-         std::to_string(s.st_ctim.tv_sec), std::to_string(s.st_ctim.tv_nsec)});
+    return to_file_stat(s);
+}
+
+std::string hex(const Digest &digest) { return sha256::hex(digest); }
+
+Digest digest_of(std::string_view data) {
+    sha256::Hasher hasher;
+    hasher.update(data);
+    return hasher.finish();
 }
 
 std::string link_fingerprint(const fs::path &path) {

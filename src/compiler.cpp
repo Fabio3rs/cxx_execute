@@ -79,22 +79,11 @@ void bypass(Compiler &c, const std::string &reason) {
     }
 }
 
-void add_flat_dir(Manifest &manifest, const fs::path &path) {
-    auto p = cxx::absolute(path).string();
-    if (std::ranges::none_of(
-            manifest.dirs, [&](const auto &item) { return item.first == p; })) {
-        manifest.dirs.emplace_back(p,
-                                   pack({fingerprint(p), link_fingerprint(p)}));
-    }
-}
-
 void record_tool(Compiler &compiler, const std::string &path, bool link_only,
                  std::set<std::string> &link_tools) {
     auto record = [&](const std::string &file) {
-        bool existed = std::ranges::any_of(
-            compiler.toolchain.files, [&](const auto &entry) {
-                return entry.path == cxx::absolute(file).string();
-            });
+        bool existed =
+            compiler.toolchain.contains_file(cxx::absolute(file).string());
         compiler.toolchain.add_file(file);
         if (link_only && !existed) {
             link_tools.insert(cxx::absolute(file).string());
@@ -471,7 +460,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
             if (position != std::string::npos) {
                 auto directory =
                     trim(config_line.substr(position + marker.size()));
-                add_flat_dir(c.toolchain, directory);
+                c.toolchain.add_directory(directory);
                 std::error_code ec;
                 for (fs::directory_iterator it(directory, ec), end;
                      !ec && it != end; it.increment(ec)) {
@@ -566,16 +555,16 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
             c.library_roots = paths(line.substr(12));
         }
         if (line.starts_with("install: ")) {
-            add_flat_dir(c.toolchain, trim(line.substr(9)));
+            c.toolchain.add_directory(trim(line.substr(9)));
         }
     }
     for (const auto &p : paths(env("PATH"))) {
-        add_flat_dir(c.toolchain, p.empty() ? "." : p);
+        c.toolchain.add_directory(p.empty() ? "." : p);
     }
     for (const auto *variable : {"LD_LIBRARY_PATH", "COMPILER_PATH"}) {
         if (!env(variable).empty()) {
             for (const auto &directory : paths(env(variable))) {
-                add_flat_dir(c.toolchain, directory.empty() ? "." : directory);
+                c.toolchain.add_directory(directory.empty() ? "." : directory);
             }
         }
     }
@@ -586,11 +575,11 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
     // Detect newly installed GCC toolchains selected implicitly by Clang.
     for (const auto *p :
          {"/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"}) {
-        add_flat_dir(c.toolchain, p);
+        c.toolchain.add_directory(p);
         if (fs::is_directory(p)) {
             for (const auto &entry : fs::directory_iterator(p)) {
                 if (entry.is_directory()) {
-                    add_flat_dir(c.toolchain, entry.path());
+                    c.toolchain.add_directory(entry.path());
                 }
             }
         }
@@ -613,9 +602,9 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
 
     Strings identities{pack(c.command), version.output, target.output,
                        macros.output, environment};
-    for (const auto &f : c.toolchain.files) {
+    for (const auto &f : c.toolchain.files()) {
         if (!link_tools.contains(f.path)) {
-            append(identities, {f.path, f.link, f.digest});
+            append(identities, {f.path, f.link, hex(f.digest)});
         }
     }
     for (const auto &flag : c.compile_flags) {

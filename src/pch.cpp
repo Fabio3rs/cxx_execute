@@ -5,6 +5,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace cxx {
 Strings consuming_flags(const Compiler &compiler, const Pch &pch) {
@@ -63,7 +64,8 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
             pch.manifest = Manifest::parse(read_file(metadata));
             std::string reason;
             bool refreshed = false;
-            if (pch.manifest.valid(reason, refreshed)) {
+            if (pch.manifest.valid(reason, refreshed,
+                                   ExecutionPolicy::from_jobs(o.jobs))) {
                 if (refreshed) {
                     atomic_write(metadata, pch.manifest.serialize());
                 }
@@ -147,32 +149,44 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     try {
         auto deps = dependencies(read_file(depfile));
         const auto observed = observed_directories(pch.manifest);
+        std::unordered_map<std::string, std::string> parent_links;
+        std::string contents;
         for (const auto &path : deps) {
-            pch.manifest.add_file(path);
+            pch.manifest.add_file(path, &contents);
             if (!within(path, cache.root)) {
                 const auto parent = cxx::absolute(path).parent_path().string();
+                auto link = parent_links.find(parent);
+                if (link == parent_links.end()) {
+                    link =
+                        parent_links.emplace(parent, link_fingerprint(parent))
+                            .first;
+                }
                 if (o.validate_external_dependencies &&
-                    !observed.contains(link_fingerprint(parent))) {
+                    !observed.contains(link->second)) {
                     throw Error(
                         "PCH header outside observed search directories: " +
                         path);
                 }
 
-                struct stat input_stat{};
-                if (::stat(path.c_str(), &input_stat) != 0) {
-                    throw Error("PCH input disappeared during construction");
-                }
-                for (auto stamp : {input_stat.st_ctim, input_stat.st_mtim}) {
-                    if (stamp.tv_sec > construction_start.tv_sec ||
-                        (stamp.tv_sec == construction_start.tv_sec &&
-                         stamp.tv_nsec >= construction_start.tv_nsec)) {
-                        throw Error("PCH input changed during construction; "
-                                    "using textual prefix");
-                    }
+                // The recorded metadata was captured while hashing.
+                const auto *record =
+                    pch.manifest.find_file(cxx::absolute(path).string());
+                auto after_start = [&](std::int64_t sec, std::uint32_t nsec) {
+                    return sec > construction_start.tv_sec ||
+                           (sec == construction_start.tv_sec &&
+                            nsec >= construction_start.tv_nsec);
+                };
+                if (record == nullptr ||
+                    after_start(record->stat.ctime_sec,
+                                record->stat.ctime_nsec) ||
+                    after_start(record->stat.mtime_sec,
+                                record->stat.mtime_nsec)) {
+                    throw Error("PCH input changed during construction; "
+                                "using textual prefix");
                 }
 
                 bool system = system_header(compiler, path);
-                if (volatile_source(read_file(path), system)) {
+                if (volatile_source(contents, system)) {
                     compiler.cacheable = false;
                     compiler.bypass_reason =
                         "volatile input in PCH dependencies";

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S cxx_execute
+#!/ usr / bin / env - S cxx_execute
 #include <algorithm>
 
 #include "../tools/script_support.hpp"
@@ -602,6 +602,8 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
                           meta.parent_path() / "source.hpp", "-o", artifact});
                  chmod(artifact.c_str(), 0600);
 
+                 // Rewrite the artifact's record (cache format 2) so the
+                 // launcher accepts it and only the compiler can reject it.
                  auto data = unpack(read(meta));
                  for (size_t i = 2; i < data.size(); ++i) {
                      auto rec = unpack(data[i]);
@@ -609,16 +611,28 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
                          struct stat st{};
                          require(stat(artifact.c_str(), &st) == 0,
                                  "stat failed");
-                         Args stamp;
-                         for (auto v : std::vector<long long>{
-                                  (long long)st.st_dev, (long long)st.st_ino,
-                                  st.st_size, st.st_mode, st.st_mtim.tv_sec,
-                                  st.st_mtim.tv_nsec, st.st_ctim.tv_sec,
-                                  st.st_ctim.tv_nsec}) {
-                             stamp.push_back(std::to_string(v));
+                         std::string stamp(1, '\1');
+                         auto put = [&](uint64_t v, int bytes) {
+                             for (int b = 0; b < bytes; ++b) {
+                                 stamp.push_back(char((v >> (8 * b)) & 255));
+                             }
+                         };
+                         put(st.st_dev, 8);
+                         put(st.st_ino, 8);
+                         put(st.st_size, 8);
+                         put(st.st_mode, 4);
+                         put(st.st_mtim.tv_sec, 8);
+                         put(st.st_mtim.tv_nsec, 4);
+                         put(st.st_ctim.tv_sec, 8);
+                         put(st.st_ctim.tv_nsec, 4);
+                         rec[2] = stamp;
+                         std::string digest;
+                         auto hex = sha256(artifact);
+                         for (size_t h = 0; h < hex.size(); h += 2) {
+                             digest.push_back(char(
+                                 std::stoi(hex.substr(h, 2), nullptr, 16)));
                          }
-                         rec[2] = pack(stamp);
-                         rec[4] = sha256(artifact);
+                         rec[4] = digest;
                          data[i] = pack(rec);
                      }
                  }

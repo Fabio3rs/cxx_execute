@@ -100,10 +100,34 @@ int main() {
                     Strings{"a b.hpp", "c#d.hpp", "dollars$.hpp"},
                 "depfile escapes");
 
+        FileStat stat;
+        stat.exists = true;
+        stat.device = ~0ULL;
+        stat.inode = 1ULL << 40U;
+        stat.size = 12345;
+        stat.mode = 0100644;
+        stat.mtime_sec = -5;
+        stat.mtime_nsec = 999999999;
+        stat.ctime_sec = 1LL << 40U;
+        stat.ctime_nsec = 1;
+        require(FileStat::decode(stat.encode()) == stat, "stat round trip");
+        require(FileStat::decode(FileStat{}.encode()) == FileStat{},
+                "missing stat round trip");
+        for (auto bad : {stat.encode().substr(1), stat.encode() + "x",
+                         "\x02" + stat.encode().substr(1)}) {
+            failed = false;
+            try {
+                FileStat::decode(bad);
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed, "malformed stat rejected");
+        }
+
         Manifest manifest;
         manifest.extra = fields;
-        manifest.files.push_back({"file", "stat", "link", "digest"});
-        manifest.dirs.emplace_back("dir", "stat");
+        manifest.add_record(FileRecord{"file", stat, "link", digest_of("x")});
+        manifest.add_record(DirRecord{"dir", stat, "link"});
         require(Manifest::parse(manifest.serialize()).serialize() ==
                     manifest.serialize(),
                 "manifest round trip");
@@ -151,9 +175,78 @@ int main() {
         require(!file_only.valid(reason, refreshed),
                 "ancestor symlink checked even when file inode is unchanged");
 
-        manifest.files.push_back(manifest.files.front());
-        require(Manifest::parse(manifest.serialize()).files.size() == 1,
+        manifest.add_record(manifest.files().front());
+        manifest.add_record(manifest.dirs().front());
+        require(Manifest::parse(manifest.serialize()).files().size() == 1 &&
+                    manifest.dirs().size() == 1,
                 "identical manifest records deduplicated");
+        auto other = manifest.files().front();
+        other.digest = digest_of("y");
+        manifest.add_record(other);
+        require(Manifest::parse(manifest.serialize()).files().size() == 2,
+                "differing observations of one path are all kept");
+
+        {
+            // One read returns the content and records the same digest.
+            auto header = root / "first/content.hpp";
+            write_file(header, "#define X 1\n");
+            Manifest m;
+            std::string contents;
+            m.add_file(header, &contents);
+            require(contents == "#define X 1\n" &&
+                        m.files().front().digest == digest_of(contents),
+                    "add_file content and digest");
+            Manifest reuse;
+            reuse.add_file(header, nullptr, &m);
+            require(reuse.files() == m.files(), "known digest reused");
+        }
+
+        {
+            // More records than the parallel threshold: the parallel and
+            // sequential checks agree, including the reported reason.
+            auto tree = root / "tree";
+            for (int i = 0; i < 40; ++i) {
+                for (int j = 0; j < 16; ++j) {
+                    fs::create_directories(tree / std::to_string(i) /
+                                           std::to_string(j));
+                }
+            }
+            auto header = tree / "7/3/value.hpp";
+            write_file(header, "#define VALUE 1\n");
+            Manifest m;
+            m.add_directories({tree.string()}, root / "excluded");
+            m.add_file(header);
+            require(m.dirs().size() > 600, "large manifest");
+            auto parallel = ExecutionPolicy::from_jobs(4);
+            for (const auto &policy : {ExecutionPolicy{}, parallel}) {
+                auto copy = m;
+                require(copy.valid(reason, refreshed, policy) && !refreshed,
+                        "unchanged tree valid");
+            }
+
+            // Same content, new metadata: refreshed, not invalid.
+            fs::remove(header);
+            write_file(header, "#define VALUE 1\n");
+            auto refreshed_copy = m;
+            fs::create_directory(tree / "7/3/new");
+            fs::remove(tree / "7/3/new");
+            std::string sequential_reason;
+            std::string parallel_reason;
+            auto a = m;
+            auto b = m;
+            require(!a.valid(sequential_reason, refreshed, {}) &&
+                        !b.valid(parallel_reason, refreshed, parallel),
+                    "changed directory invalidates");
+            require(sequential_reason == parallel_reason &&
+                        sequential_reason.find("search directory changed") !=
+                            std::string::npos,
+                    "deterministic reason");
+
+            refreshed_copy.clear_dirs();
+            require(refreshed_copy.valid(reason, refreshed, parallel) &&
+                        refreshed,
+                    "same content after replacement refreshes metadata");
+        }
 
         {
             auto policy = ExecutionPolicy::from_jobs(4);

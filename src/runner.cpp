@@ -6,6 +6,7 @@
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace cxx {
 namespace {
@@ -22,34 +23,39 @@ std::string effective_source(const std::string &original,
 
 bool changed_since(const Manifest &manifest, const timespec &start,
                    const fs::path &excluded) {
-    for (const auto &f : manifest.files) {
+    auto at_or_after = [&](std::int64_t sec, std::uint32_t nsec) {
+        return sec > start.tv_sec ||
+               (sec == start.tv_sec && nsec >= start.tv_nsec);
+    };
+    for (const auto &f : manifest.files()) {
         if (within(f.path, excluded)) {
             continue;
         }
-        struct stat s{};
-        if (::stat(f.path.c_str(), &s) != 0) {
-            return true;
-        }
-        for (auto time : {s.st_mtim, s.st_ctim}) {
-            if (time.tv_sec > start.tv_sec || (time.tv_sec == start.tv_sec &&
-                                               time.tv_nsec >= start.tv_nsec)) {
-                return true;
-            }
-        }
-        if (fingerprint(f.path) != f.stat) {
+        auto now = file_stat(f.path);
+        if (!now.exists || at_or_after(now.mtime_sec, now.mtime_nsec) ||
+            at_or_after(now.ctime_sec, now.ctime_nsec) || now != f.stat) {
             return true;
         }
     }
     return false;
 }
 
-void add_flat_directory(Manifest &m, const fs::path &directory) {
-    auto p = cxx::absolute(directory).string();
-    if (std::ranges::none_of(m.dirs,
-                             [&](const auto &e) { return e.first == p; })) {
-        m.dirs.emplace_back(p, pack({fingerprint(p), link_fingerprint(p)}));
+// Canonical parent directory of each dependency, memoized: headers share
+// few parents.
+class ParentLinks {
+  public:
+    const std::string &operator()(const std::string &path) {
+        auto parent = cxx::absolute(path).parent_path().string();
+        auto found = links_.find(parent);
+        if (found == links_.end()) {
+            found = links_.emplace(parent, link_fingerprint(parent)).first;
+        }
+        return found->second;
     }
-}
+
+  private:
+    std::unordered_map<std::string, std::string> links_;
+};
 
 Fd executable_fd(const fs::path &path) {
     if (!safe_file(path)) {
@@ -98,9 +104,9 @@ int run(int argc, char **argv) {
     if (!fs::is_regular_file(script)) {
         throw Error("script is not a regular file: " + o.script);
     }
-    auto script_stamp = fingerprint(script);
+    auto script_stamp = file_stat(script);
     auto source = effective_source(read_file(script), o.script);
-    if (fingerprint(script) != script_stamp) {
+    if (file_stat(script) != script_stamp) {
         throw Error("script changed while being read; retry the invocation", 1);
     }
 
@@ -134,11 +140,11 @@ int run(int argc, char **argv) {
                 std::string reason;
                 bool refreshed = false;
                 if (receipt.extra == Strings{direct_key} &&
-                    receipt.files.size() == 1 && receipt.dirs.empty() &&
-                    fs::path(receipt.files[0].path).parent_path() ==
+                    receipt.files().size() == 1 && receipt.dirs().empty() &&
+                    fs::path(receipt.files()[0].path).parent_path() ==
                         cache.root / "binaries" &&
                     receipt.valid(reason, refreshed)) {
-                    auto fd = executable_fd(receipt.files[0].path);
+                    auto fd = executable_fd(receipt.files()[0].path);
                     if (refreshed) {
                         atomic_write(direct_metadata, receipt.serialize());
                     }
@@ -168,6 +174,8 @@ int run(int argc, char **argv) {
         }
     };
 
+    // Created after the direct hit, which needs no concurrency.
+    const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     auto begin = Clock::now();
     auto compiler = discover(o, cache, log);
     log.timing("Compiler identity", begin);
@@ -190,15 +198,12 @@ int run(int argc, char **argv) {
             auto manifest = Manifest::parse(read_file(metadata));
             std::string reason;
             bool refreshed = false;
-            bool has_binary =
-                std::ranges::any_of(manifest.files, [&](const auto &f) {
-                    return f.path == binary.string();
-                });
+            bool has_binary = manifest.contains_file(binary.string());
 
             if (manifest.extra == Strings{key, o.validate_external_dependencies
                                                    ? "external"
                                                    : "direct"} &&
-                has_binary && manifest.valid(reason, refreshed)) {
+                has_binary && manifest.valid(reason, refreshed, policy)) {
                 if (refreshed) {
                     atomic_write(metadata, manifest.serialize());
                 }
@@ -237,7 +242,7 @@ int run(int argc, char **argv) {
     auto pch = prepare_pch(o, compiler, cache, log, temp.path / "scratch");
     bool recovered = false;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        if (fingerprint(script) != script_stamp) {
+        if (file_stat(script) != script_stamp) {
             throw Error(
                 "script changed during compilation; retry the invocation", 1);
         }
@@ -254,7 +259,7 @@ int run(int argc, char **argv) {
             if (compiler.cacheable && o.validate_external_dependencies) {
                 manifest.add_directories(compiler.include_roots, cache.root);
                 for (const auto &dir : compiler.library_roots) {
-                    add_flat_directory(manifest, dir);
+                    manifest.add_directory(dir);
                 }
 
                 Strings link_flags = compiler.compile_flags;
@@ -262,9 +267,9 @@ int run(int argc, char **argv) {
                 append(link_flags, o.flags.libs);
                 for (std::size_t i = 0; i < link_flags.size(); ++i) {
                     if (link_flags[i] == "-L" && i + 1 < link_flags.size()) {
-                        add_flat_directory(manifest, link_flags[++i]);
+                        manifest.add_directory(link_flags[++i]);
                     } else if (link_flags[i].starts_with("-L")) {
-                        add_flat_directory(manifest, link_flags[i].substr(2));
+                        manifest.add_directory(link_flags[i].substr(2));
                     }
                 }
             }
@@ -337,23 +342,25 @@ int run(int argc, char **argv) {
         if (compiler.cacheable) {
             try {
                 const auto observed = observed_directories(manifest);
+                ParentLinks parent_link;
+                std::string contents;
                 for (const auto &path : dependencies(read_file(depfile))) {
                     if (within(path, cache.root)) {
                         continue;
                     }
 
-                    manifest.add_file(path);
-                    const auto parent =
-                        cxx::absolute(path).parent_path().string();
+                    // One read hashes the header and feeds the scan for
+                    // volatile tokens.
+                    manifest.add_file(path, &contents);
                     if (o.validate_external_dependencies &&
-                        !observed.contains(link_fingerprint(parent))) {
+                        !observed.contains(parent_link(path))) {
                         compiler.cacheable = false;
                         compiler.bypass_reason =
                             "header outside observed search directories: " +
                             path;
                     }
 
-                    if (volatile_source(read_file(path),
+                    if (volatile_source(contents,
                                         system_header(compiler, path))) {
                         compiler.cacheable = false;
                         compiler.bypass_reason =
@@ -366,32 +373,34 @@ int run(int argc, char **argv) {
                         continue;
                     }
 
-                    manifest.add_file(path);
+                    // Runtime libraries were usually hashed by toolchain
+                    // discovery; identical metadata reuses that digest.
+                    manifest.add_file(path, nullptr, &compiler.toolchain);
                 }
 
-                for (const auto &f : pch.manifest.files) {
+                for (const auto &f : pch.manifest.files()) {
                     if (!within(f.path, cache.root)) {
                         // Keep the digest actually used to construct the PCH.
-                        manifest.files.push_back(f);
+                        manifest.add_record(f);
                     }
                 }
 
-                for (const auto &f : compiler.toolchain.files) {
+                for (const auto &f : compiler.toolchain.files()) {
                     // Discovery already hashed and validated the toolchain.
                     // Retain those exact observations, as with PCH inputs.
-                    manifest.files.push_back(f);
+                    manifest.add_record(f);
                 }
 
                 // Preserve PCH namespace observations too; do not observe them
                 // afresh.
-                manifest.dirs.insert(manifest.dirs.end(),
-                                     pch.manifest.dirs.begin(),
-                                     pch.manifest.dirs.end());
+                for (const auto &d : pch.manifest.dirs()) {
+                    manifest.add_record(d);
+                }
 
                 std::string reason;
                 bool refreshed = false;
                 if (o.validate_external_dependencies &&
-                    (!manifest.valid(reason, refreshed) ||
+                    (!manifest.valid(reason, refreshed, policy) ||
                      changed_since(manifest, compile_start, cache.root))) {
                     if (attempt != 0U) {
                         throw Error(

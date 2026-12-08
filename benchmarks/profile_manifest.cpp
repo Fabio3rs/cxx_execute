@@ -17,16 +17,18 @@ int main(int argc, char **argv) {
         const auto original = cxx::Manifest::parse(data);
 
         std::cout << "phase,sample,ms\n";
-        for (const auto *phase : {"read_parse", "parse", "validate_all",
-                                  "validate_directories", "validate_files"}) {
+        const auto parallel = cxx::ExecutionPolicy::from_jobs(0);
+        for (const auto *phase :
+             {"read_parse", "parse", "validate_all", "validate_all_parallel",
+              "validate_directories", "validate_files"}) {
             for (int i = -3; i < 30; ++i) {
                 auto manifest = original;
                 const std::string mode(phase);
                 if (mode == "validate_directories") {
-                    manifest.files.clear();
+                    manifest.clear_files();
                 }
                 if (mode == "validate_files") {
-                    manifest.dirs.clear();
+                    manifest.clear_dirs();
                 }
 
                 bool refreshed = false;
@@ -36,12 +38,17 @@ int main(int argc, char **argv) {
                     manifest = cxx::Manifest::parse(cxx::read_file(argv[1]));
                 } else if (mode == "parse") {
                     manifest = cxx::Manifest::parse(data);
-                } else if (!manifest.valid(reason, refreshed) || refreshed) {
+                } else if (!manifest.valid(reason, refreshed,
+                                           mode == "validate_all_parallel"
+                                               ? parallel
+                                               : cxx::ExecutionPolicy{}) ||
+                           refreshed) {
                     throw cxx::Error("fixture changed: " + reason);
                 }
 
                 const auto ms = std::chrono::duration<double, std::milli>(
-                    cxx::Clock::now() - start).count();
+                                    cxx::Clock::now() - start)
+                                    .count();
                 if (i >= 0) {
                     std::cout << phase << ',' << i << ',' << ms << '\n';
                 }
