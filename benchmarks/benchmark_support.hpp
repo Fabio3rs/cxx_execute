@@ -54,6 +54,7 @@ struct Options {
                 scenarios =
                     "cold,no_pch,prepared_pch,hit,external_hit,discovery,"
                     "pch_build,source_change,header_change";
+    std::string jobs; // forwarded as --jobs when set
     bool external = false;
 
     Options(int argc, char **argv, bool profile = false) {
@@ -73,7 +74,7 @@ struct Options {
                                         "base,O2,pipe,lld] [--scenarios "
                                         "cold,no_pch,prepared_pch,hit,external_"
                                         "hit,discovery,pch_build,source_"
-                                        "change,header_change]")
+                                        "change,header_change] [--jobs N|auto]")
                           << '\n';
                 std::exit(0);
             }
@@ -102,6 +103,8 @@ struct Options {
                     profiles = value;
                 } else if (key == "--scenarios" && !profile) {
                     scenarios = value;
+                } else if (key == "--jobs" && !profile) {
+                    jobs = value;
                 } else {
                     throw std::runtime_error("Unknown option: " + key);
                 }

@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
             {"launcher_sha256", sha256(o.executable)},
             {"samples", o.samples},
             {"warmups", o.warmups},
+            {"jobs", o.jobs.empty() ? std::string("default") : o.jobs},
             {"results", Json::Array{}},
             {"skips", Json::Array{}},
             {"measurement", "Parent monotonic elapsed time from before "
@@ -86,6 +87,9 @@ int main(int argc, char **argv) {
                 env["XDG_CACHE_HOME"] = cache;
                 Args base = {o.executable, "--compiler", compiler, "--timings",
                              "--pch-default"};
+                if (!o.jobs.empty()) {
+                    base.push_back("--jobs=" + o.jobs);
+                }
                 base.insert(base.end(), profiles[profile].begin(),
                             profiles[profile].end());
                 for (auto &scenario : split(o.scenarios)) {
