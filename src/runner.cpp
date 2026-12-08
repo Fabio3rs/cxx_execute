@@ -111,6 +111,71 @@ int run(int argc, char **argv) {
     if (!fs::is_regular_file(script)) {
         throw Error("script is not a regular file: " + o.script);
     }
+    // --cache=exists: the receipt names the binary last built or used for
+    // this script path and these options; the source is not read. Keyed
+    // like the direct receipt, without the contents.
+    const auto exists_key = hash(pack(
+        {std::string(format_version), "exists-1", o.script, script.string(),
+         o.compiler, pack(o.compiler_args), o.standard,
+         o.standard_explicit ? "explicit" : "automatic", o.optimization,
+         pack(o.flags.ordered), pack(o.flags.ld), pack(o.flags.libs),
+         o.pch ? (o.pch_header.empty() ? "pch-default" : "pch:" + o.pch_header)
+               : "no-pch",
+         fs::current_path().string(), environment_identity()}));
+    const auto exists_metadata =
+        cache.root / "metadata" / ("exists-" + exists_key);
+    if (o.cache_mode == CacheMode::Exists && !o.rebuild &&
+        safe_file(exists_metadata)) {
+        auto lookup_start = Clock::now();
+        try {
+            auto receipt = Manifest::parse(read_file(exists_metadata));
+            std::string reason;
+            bool refreshed = false;
+            if (receipt.extra == Strings{exists_key} &&
+                receipt.files().size() == 1 && receipt.dirs().empty() &&
+                fs::path(receipt.files()[0].path).parent_path() ==
+                    cache.root / "binaries" &&
+                receipt.valid(reason, refreshed)) {
+                auto fd = executable_fd(receipt.files()[0].path);
+                log.message("Binary cache: HIT (exists: source not checked)");
+                log.timing("Cache lookup", lookup_start);
+                log.report();
+                Strings program{o.script};
+                append(program, o.program_args);
+                execute(fd.value, program);
+            }
+            log.message("Exists cache entry not usable" +
+                        (reason.empty() ? std::string() : " (" + reason + ")"));
+        } catch (const Error &e) {
+            if (e.code == 126) {
+                throw;
+            }
+            log.message("Exists cache entry ignored: " + std::string(e.what()));
+        }
+    }
+    // Points the receipt at a binary just built or validated.
+    auto publish_exists = [&](const fs::path &binary) {
+        try {
+            if (safe_file(exists_metadata)) {
+                auto current = Manifest::parse(read_file(exists_metadata));
+                std::string reason;
+                bool refreshed = false;
+                // Same path is not enough: a rebuild replaces the file.
+                if (current.extra == Strings{exists_key} &&
+                    current.files().size() == 1 &&
+                    current.files()[0].path == binary.string() &&
+                    current.valid(reason, refreshed) && !refreshed) {
+                    return;
+                }
+            }
+        } catch (const Error &) {
+        }
+        Manifest receipt;
+        receipt.extra = {exists_key};
+        receipt.add_file(binary);
+        atomic_write(exists_metadata, receipt.serialize());
+    };
+
     auto script_stamp = file_stat(script);
     auto source = effective_source(read_file(script), o.script);
     if (file_stat(script) != script_stamp) {
@@ -130,7 +195,8 @@ int run(int argc, char **argv) {
     fs::path direct_metadata;
     std::string direct_key;
     std::unique_ptr<Lock> direct_lock;
-    if (!o.validate_external_dependencies) {
+    if (o.cache_mode == CacheMode::Source ||
+        o.cache_mode == CacheMode::Exists) {
         direct_key = hash(pack(
             {std::string(format_version), "direct-1", source, o.script,
              script.string(), o.compiler, pack(o.compiler_args), o.standard,
@@ -155,6 +221,7 @@ int run(int argc, char **argv) {
                     if (refreshed) {
                         atomic_write(direct_metadata, receipt.serialize());
                     }
+                    publish_exists(receipt.files()[0].path);
                     log.message(
                         "Binary cache: HIT (external validation disabled)");
                     log.message("PCH: not loaded (binary HIT)");
@@ -173,6 +240,7 @@ int run(int argc, char **argv) {
     }
 
     auto publish_direct = [&](const fs::path &binary) {
+        publish_exists(binary);
         if (!direct_metadata.empty()) {
             Manifest receipt;
             receipt.extra = {direct_key};
@@ -186,9 +254,11 @@ int run(int argc, char **argv) {
     auto begin = Clock::now();
     auto compiler = discover(o, cache, log, policy);
     log.timing("Compiler identity", begin);
+    if (o.cache_mode == CacheMode::Off) {
+        compiler.bypass("binary cache disabled (--cache=off)");
+    }
     if (volatile_source(source, false)) {
-        compiler.cacheable = false;
-        compiler.bypass_reason = "volatile or opaque preprocessing in script";
+        compiler.bypass("volatile or opaque preprocessing in script");
     }
 
     auto key = hash(

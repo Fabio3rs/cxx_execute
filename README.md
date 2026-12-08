@@ -92,7 +92,7 @@ compiler = "g++"
 standard = "c++23"
 optimization = "0"
 pch = false
-validate_external_dependencies = false
+cache = "source"
 cache_size_mb = 2048
 cppflags = []
 cxxflags = ["-pipe"]
@@ -117,22 +117,27 @@ As regras de conflitos continuam sendo as do compilador; não há deduplicação
 `standard` e `optimization` selecionam os padrões iniciais; opções `-std` e `-O`
 nas listas de flags, no ambiente ou na CLI são posteriores a esses padrões.
 
-Por padrão, um script com o mesmo conteúdo e as mesmas opções reutiliza o
-executável diretamente, sem consultar headers, bibliotecas ou o compilador.
-Após alterar essas dependências externas, use `--rebuild` (ou `--rebuild-pch`
-para forçar também a regeneração da PCH).
+A reutilização do executável é escolhida com `--cache=MODO` ou com a chave
+`cache = "MODO"` (global ou em `hello.cpp.cxx.conf`; a CLI prevalece sobre a
+configuração do script, que prevalece sobre a global):
 
-Para detectar alterações externas automaticamente, configure:
+| Modo | Reutiliza quando | Verifica no hit |
+| --- | --- | --- |
+| `off` | nunca: compila a cada execução, sem publicar o binário | — |
+| `exists` | existe o último binário construído ou usado para este caminho de script e estas opções | só o binário; **o fonte não é lido** |
+| `source` (padrão) | o conteúdo do script e as opções são os mesmos | só o binário |
+| `strict` | além disso, headers, bibliotecas e toolchain não mudaram | todas as dependências observadas |
 
-```text
-validate_external_dependencies = true
-```
-
-Essa opção pode estar na configuração global ou em `hello.cpp.cxx.conf`; a
-configuração do script prevalece, inclusive com `false`. O modo completo valida
-as dependências a cada execução e tem custo maior. Mudanças no conteúdo do script,
-flags, seleção de compilador/PCH, cwd e ambiente relevante à compilação continuam
-alterando a chave nos dois modos. Argumentos do programa não alteram essa chave.
+Em `source` e `exists`, alterações em headers, bibliotecas ou no compilador não
+são vistas: use `--rebuild` (ou `--rebuild-pch` para regenerar também a PCH),
+ou o modo `strict`. `exists` também ignora edições do próprio script; serve para
+execuções repetidas de um script estável. Sem binário válido, comporta-se como
+`source`. `strict` valida as dependências a cada execução e custa mais (≈7 ms
+contra ≈2 ms por hit nas medições deste projeto). A antiga chave
+`validate_external_dependencies = true|false` equivale a `cache = "strict"` ou
+`"source"`. Mudanças nas flags, na seleção de compilador/PCH, no cwd e no
+ambiente relevante à compilação alteram a chave em todos os modos. Argumentos
+do programa não alteram essa chave.
 
 | Variável | Uso |
 | --- | --- |
@@ -239,7 +244,7 @@ as verificações de permissões, symlinks e integridade do binário; não carre
 manifest de dependências externas nem exige que o compilador continue instalado.
 Um cache antigo sem esse registro passa uma vez pelo lookup completo para criá-lo.
 
-Com `validate_external_dependencies = true`, aplica-se a validação completa:
+No modo `strict`, aplica-se a validação completa:
 Metadados incluem dispositivo, inode, tamanho, permissões, mtime e ctime em
 nanossegundos, caminho resolvido e hash. Arquivos inalterados não são relidos.
 Um timestamp alterado com conteúdo igual permite atualizar os metadados sem
@@ -270,7 +275,7 @@ não possa ser inspecionada. `--config`, LTO e plugins também usam BYPASS.
 
 Na compilação, os filtros conservadores de flags e conteúdo continuam aplicáveis
 aos dois modos. A varredura recursiva dos diretórios de includes e a validação
-dos diretórios de busca só ocorrem com `validate_external_dependencies = true`,
+dos diretórios de busca só ocorrem no modo `strict`,
 inclusive na construção da PCH. Uma PCH reutilizada durante uma compilação
 continua validando os arquivos de que depende para evitar usar headers obsoletos.
 

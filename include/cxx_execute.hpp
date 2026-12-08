@@ -158,6 +158,10 @@ struct Flags {
     Strings cpp, cxx, ld, libs, ordered;
 };
 
+enum class CacheMode : std::uint8_t { Off, Exists, Source, Strict };
+CacheMode parse_cache_mode(std::string_view value);
+std::string_view cache_mode_name(CacheMode mode);
+
 struct Options {
     std::string action = "run", script, compiler, standard = "c++23",
                 optimization = "0", pch_header;
@@ -166,6 +170,14 @@ struct Options {
     bool pch = false, rebuild = false, rebuild_pch = false, verbose = false,
          timings = false;
     bool standard_explicit = false;
+    // How a cached binary is reused (--cache, config "cache"):
+    //   off     never reused or stored: every run compiles
+    //   exists  the last binary built for this script path and options
+    //           runs without reading the source; otherwise as "source"
+    //   source  the default: same main source contents and options
+    //   strict  also every dependency and the toolchain are revalidated
+    CacheMode cache_mode = CacheMode::Source;
+    // cache_mode == Strict (the former configuration key's name).
     bool validate_external_dependencies = false;
     unsigned jobs = 0;     // 0 = automatic
     std::string workspace; // empty: the script's directory

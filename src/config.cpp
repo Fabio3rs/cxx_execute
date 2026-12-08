@@ -97,6 +97,39 @@ Strings array(std::string_view text) {
     }
 }
 
+} // namespace
+
+CacheMode parse_cache_mode(std::string_view value) {
+    if (value == "off") {
+        return CacheMode::Off;
+    }
+    if (value == "exists") {
+        return CacheMode::Exists;
+    }
+    if (value == "source") {
+        return CacheMode::Source;
+    }
+    if (value == "strict") {
+        return CacheMode::Strict;
+    }
+    throw Error("cache must be off, exists, source or strict");
+}
+
+std::string_view cache_mode_name(CacheMode mode) {
+    switch (mode) {
+    case CacheMode::Off:
+        return "off";
+    case CacheMode::Exists:
+        return "exists";
+    case CacheMode::Source:
+        return "source";
+    case CacheMode::Strict:
+        return "strict";
+    }
+    return "source";
+}
+
+namespace {
 // "auto" (0) or 1..256.
 unsigned parse_jobs(std::string_view value) {
     if (value == "auto") {
@@ -198,8 +231,14 @@ void config(const fs::path &path, Options &out, bool local) {
                 if (key == "pch") {
                     out.pch = value == "true";
                 } else {
-                    out.validate_external_dependencies = value == "true";
+                    // Former name of cache = strict | source.
+                    out.cache_mode =
+                        value == "true" ? CacheMode::Strict : CacheMode::Source;
                 }
+            } else if (key == "cache") {
+                value = trim(value.substr(0, value.find('#')));
+                out.cache_mode = parse_cache_mode(
+                    value.starts_with('"') ? scalar(value) : value);
             } else if (key == "jobs") {
                 value = trim(value.substr(0, value.find('#')));
                 out.jobs =
@@ -237,6 +276,7 @@ Options options(int argc, char **argv) {
     Flags flags;
     std::optional<bool> pch;
     std::optional<unsigned> cli_jobs;
+    std::optional<CacheMode> cli_cache;
     std::string scan_option;
     bool default_pch = false;
     bool ended = false;
@@ -275,6 +315,8 @@ Options options(int argc, char **argv) {
                 flags.ordered.push_back(v);
             } else if (name == "--jobs") {
                 cli_jobs = parse_jobs(value());
+            } else if (name == "--cache") {
+                cli_cache = parse_cache_mode(value());
             } else if (name == "--workspace") {
                 auto directory = value();
                 if (directory.empty()) {
@@ -435,6 +477,10 @@ Options options(int argc, char **argv) {
     if (cli_jobs) {
         out.jobs = *cli_jobs;
     }
+    if (cli_cache) {
+        out.cache_mode = *cli_cache;
+    }
+    out.validate_external_dependencies = out.cache_mode == CacheMode::Strict;
     if (!cli.workspace.empty()) {
         out.workspace = cli.workspace;
     }
@@ -479,6 +525,10 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
   --pch HEADER          Use a custom prefix header
   --pch-default         Enable the built-in prefix header
   --no-pch              Disable the prefix header (default)
+  --cache MODE          Binary reuse: off (always compile), exists (run the
+                        last build of this script without checking it),
+                        source (default: same source and options), strict
+                        (also revalidate headers, libraries, toolchain)
   --rebuild             Force script compilation
   --rebuild-pch         Enable and rebuild PCH, then compile the script
   --jobs N|auto         Concurrency for discovery, hashing and validation
@@ -505,8 +555,9 @@ Use --cxxflag=-O2 for arguments beginning with '-'. All arguments following
 the script belong to the program. No shell expansion is performed.
 Config: $XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...)
 Script config: script.cpp.cxx.conf. Cache: $XDG_CACHE_HOME/cxx_execute.
-Config validate_external_dependencies = true enables dependency checks on hits
-(default: false). Use --rebuild after external changes when checks are disabled.
+Config cache = off|exists|source|strict sets the same policy (the former
+validate_external_dependencies = true is strict). Use --rebuild after external
+changes unless the mode is strict.
 Shebang: #!/usr/bin/env -S cxx_execute
 )";
 }

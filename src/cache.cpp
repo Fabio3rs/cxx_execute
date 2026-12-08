@@ -125,7 +125,8 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
                               // binary lock.
                 }
                 if (!key.starts_with("bin-") && !key.starts_with("compiler-") &&
-                    !key.starts_with("direct-")) {
+                    !key.starts_with("direct-") &&
+                    !key.starts_with("exists-")) {
                     continue;
                 }
                 lock_name = key;

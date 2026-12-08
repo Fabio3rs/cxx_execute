@@ -1040,6 +1040,80 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"cache_modes",
+         [](Fixture &f) {
+             auto h = f.scripts / "value.hpp";
+             auto p = f.source("#include \"value.hpp\"\nint main(){return "
+                               "VALUE+BASE;}\n");
+             auto &c = compilers[0];
+             auto bins = [&] {
+                 return files(f.root / "cache/cxx_execute/binaries", ".bin")
+                     .size();
+             };
+             auto mode = [](const char *m) {
+                 return Args{"--no-pch", "--verbose",
+                             std::string("--cache=") + m};
+             };
+             write(h, "#define VALUE 1\n#define BASE 0\n");
+
+             // off: always compiles, never stores or reuses.
+             contains(f.invoke(c, p, 1, mode("off")).err,
+                      "BYPASS (binary cache disabled");
+             contains(f.invoke(c, p, 1, mode("off")).err,
+                      "BYPASS (binary cache disabled");
+             require(bins() == 0, "--cache=off stored a binary");
+
+             // exists without a previous build compiles like source.
+             contains(f.invoke(c, p, 1, mode("exists")).err,
+                      "Binary cache: MISS");
+             // ... then runs that build without reading the source, even
+             // after the source changed (the documented trade-off).
+             write(p, "#include \"value.hpp\"\nint main(){return "
+                      "VALUE+BASE+1;}\n");
+             contains(f.invoke(c, p, 1, mode("exists")).err,
+                      "HIT (exists: source not checked)");
+             // source notices the edit; exists then follows the new build.
+             contains(f.invoke(c, p, 2, mode("source")).err,
+                      "Binary cache: MISS");
+             f.invoke(c, p, 2, mode("exists"));
+             // A hit in another mode also moves the receipt.
+             write(p, "#include \"value.hpp\"\nint main(){return "
+                      "VALUE+BASE;}\n");
+             contains(f.invoke(c, p, 1, mode("source")).err,
+                      "external validation disabled");
+             f.invoke(c, p, 1, mode("exists"));
+             // A missing binary is never executed: exists rebuilds.
+             for (auto &b :
+                  files(f.root / "cache/cxx_execute/binaries", ".bin")) {
+                 fs::remove(b);
+             }
+             contains(f.invoke(c, p, 1, mode("exists")).err,
+                      "Binary cache: MISS");
+             // --rebuild bypasses exists too.
+             contains(f.invoke(c, p, 1,
+                               {"--no-pch", "--verbose", "--cache=exists",
+                                "--rebuild"})
+                          .err,
+                      "Binary cache: MISS");
+
+             // source misses a header edit; strict (CLI or config) sees it.
+             write(h, "#define VALUE 5\n#define BASE 0\n");
+             f.invoke(c, p, 1, mode("source"));
+             f.invoke(c, p, 5, mode("strict"));
+             write(h, "#define VALUE 6\n#define BASE 0\n");
+             write(f.root / "config/cxx_execute/config.conf",
+                   "cache = \"strict\"\n");
+             f.invoke(c, p, 6);
+             // The command line overrides the configuration.
+             write(h, "#define VALUE 7\n#define BASE 0\n");
+             contains(f.invoke(c, p, 6, mode("exists")).err,
+                      "source not checked");
+             f.invoke(c, p, 2, mode("bogus"));
+             write(f.root / "config/cxx_execute/config.conf",
+                   "cache = sometimes\n");
+             f.invoke(c, p, 2);
+         }},
+
         {"compilation_interruption_does_not_publish", [](Fixture &f) {
              auto wrapper = f.root / "compiler-wrapper";
              auto marker = f.root / "started";
