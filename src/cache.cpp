@@ -130,6 +130,18 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             bool binary = std::string_view(category) == "binaries";
             std::string lock_name;
             if (std::string_view(category) == "metadata") {
+                // atomic_write() temporaries ("<key>.tmp-XXXXXX") belong to
+                // the writer, which holds <key>'s lock until publication:
+                // collect them under that lock, so only abandoned ones go.
+                if (auto suffix = key.find(".tmp-");
+                    suffix != std::string::npos) {
+                    lock_name = key.substr(0, suffix);
+                    entries.push_back({entry.path(), key, size,
+                                       entry.last_write_time(), false,
+                                       lock_name});
+                    total += size;
+                    continue;
+                }
                 if (key.starts_with("bin-") &&
                     fs::exists(root / "binaries" / (key.substr(4) + ".bin"))) {
                     total += size;

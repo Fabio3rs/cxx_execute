@@ -324,6 +324,25 @@ int main() {
             require(calls == 10, "sequential policy");
         }
 
+        {
+            // Collection never removes a metadata temporary whose writer
+            // still holds the key's lock; abandoned ones are removed.
+            TempDir home(fs::temp_directory_path());
+            ::setenv("XDG_CACHE_HOME", home.path.c_str(), 1);
+            Cache cache;
+            Log log;
+            auto pending = cache.root / "metadata" / "compiler-abc.tmp-123456";
+            write_file(pending, "partial");
+            {
+                Lock writer(cache.lock_path("compiler-abc"));
+                cache.clean(0, true, log);
+                require(fs::exists(pending), "in-flight temporary removed");
+            }
+            cache.clean(0, true, log);
+            require(!fs::exists(pending), "abandoned temporary retained");
+            ::unsetenv("XDG_CACHE_HOME");
+        }
+
         std::cout << "unit tests passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

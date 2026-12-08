@@ -77,8 +77,14 @@ int main() {
             auto elapsed_ms =
                 std::chrono::duration<double, std::milli>(Clock::now() - start)
                     .count();
-            require(elapsed_ms < 3000.0,
-                    "coordinated cancellation took too long");
+            if (elapsed_ms >= 3000.0) {
+                throw std::runtime_error(
+                    "coordinated cancellation took too long: " +
+                    std::to_string(elapsed_ms) + " ms, codes " +
+                    std::to_string(results[0].code) + "/" +
+                    std::to_string(results[1].code) + "/" +
+                    std::to_string(results[2].code));
+            }
             require(results[1].code == 7, "failing child exit code preserved");
             require(results[0].canceled && results[2].canceled,
                     "sibling children should be marked canceled");
