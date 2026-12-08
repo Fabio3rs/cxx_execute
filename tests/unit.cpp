@@ -1,4 +1,6 @@
 #include "cxx_execute.hpp"
+#include "sha256.hpp"
+#include <algorithm>
 #include <iostream>
 
 namespace {
@@ -19,6 +21,53 @@ int main() {
         require(hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9"
                                "cb410ff61f20015ad",
                 "SHA256 abc");
+
+        {
+            using sha256::Backend;
+            using sha256::Hasher;
+            const std::pair<std::string, std::string> vectors[] = {
+                {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db"
+                 "06c1"},
+                {std::string(1000000, 'a'),
+                 "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc711"
+                 "2cd0"}};
+            std::vector<Backend> backends{Backend::Portable};
+            if (Hasher::supported(Backend::ShaNi)) {
+                backends.push_back(Backend::ShaNi);
+            }
+            for (auto backend : backends) {
+                for (const auto &[input, expected] : vectors) {
+                    Hasher h(backend);
+                    h.update(input);
+                    require(sha256::hex(h.finish()) == expected,
+                            "SHA-256 reference vector");
+                }
+            }
+
+            // Every length around block and padding boundaries, fed in
+            // irregular chunks, gives the same digest on every backend.
+            std::string data;
+            for (unsigned i = 0; i < 700; ++i) {
+                data.push_back(static_cast<char>((i * 131U) ^ (i >> 3U)));
+            }
+            for (std::size_t length = 0; length <= data.size(); ++length) {
+                std::string expected;
+                for (auto backend : backends) {
+                    Hasher h(backend);
+                    for (std::size_t at = 0, step = 1; at < length;
+                         at += step, step = (step * 7) % 67 + 1) {
+                        h.update(data.data() + at, std::min(step, length - at));
+                    }
+                    auto digest = sha256::hex(h.finish());
+                    require(expected.empty() || digest == expected,
+                            "SHA-256 backends disagree");
+                    expected = digest;
+                }
+                require(expected == hash(std::string_view(data.data(), length)),
+                        "chunked and one-shot SHA-256 differ");
+            }
+        }
 
         Strings fields{"a\nb", "", std::string("a\0b", 3), "ação"};
         require(unpack(pack(fields)) == fields, "binary serialization");
@@ -79,6 +128,8 @@ int main() {
                 "symlink before dot-dot");
 
         write_file(root / "first/sub/header.hpp", "same contents");
+        require(file_hash(root / "first/sub/header.hpp") == hash("same contents"),
+                "file and memory digests match");
         fs::create_hard_link(root / "first/sub/header.hpp",
                              root / "second/sub/header.hpp");
         Manifest links;

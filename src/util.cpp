@@ -1,5 +1,5 @@
 #include "cxx_execute.hpp"
-#include "picosha2.h"
+#include "sha256.hpp"
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -143,7 +143,9 @@ void atomic_write(const fs::path &path, std::string_view contents) {
 }
 
 std::string hash(std::string_view data) {
-    return picosha2::hash256_hex_string(data.begin(), data.end());
+    sha256::Hasher hasher;
+    hasher.update(data);
+    return sha256::hex(hasher.finish());
 }
 
 std::string file_hash(const fs::path &path) {
@@ -152,14 +154,13 @@ std::string file_hash(const fs::path &path) {
         throw Error("cannot hash " + path.string());
     }
 
-    picosha2::hash256_one_by_one hasher;
+    sha256::Hasher hasher;
     if (!read_chunks(fd.value, [&](const char *data, std::size_t n) {
-            hasher.process(data, data + n);
+            hasher.update(data, n);
         })) {
         throw Error("cannot hash " + path.string());
     }
-    hasher.finish();
-    return picosha2::get_hash_hex_string(hasher);
+    return sha256::hex(hasher.finish());
 }
 
 std::string pack(const Strings &fields) {

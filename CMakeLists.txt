@@ -16,10 +16,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS resources/default
 configure_file(src/default_pch.hpp.in generated/default_pch.hpp @ONLY)
 
 add_library(cxx_execute_lib STATIC
-  src/util.cpp src/process.cpp src/config.cpp src/dependency.cpp
-  src/cache.cpp src/compiler.cpp src/pch.cpp src/runner.cpp)
+  src/util.cpp src/sha256.cpp src/process.cpp
+  src/config.cpp src/dependency.cpp src/cache.cpp src/compiler.cpp src/pch.cpp
+  src/runner.cpp)
 target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
-  third_party/picosha2 "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(cxx_execute_lib PRIVATE -Wall -Wextra -Wpedantic)
 
 set(sanitizers "${CXX_EXECUTE_SANITIZERS}")
@@ -37,13 +38,13 @@ target_link_libraries(cxx_execute PRIVATE cxx_execute_lib)
 include(GNUInstallDirs)
 install(TARGETS cxx_execute RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
-install(FILES third_party/picosha2/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party/picosha2)
 
 if(ENABLE_TESTS)
   enable_testing()
 
   add_executable(unit_tests tests/unit.cpp)
   target_link_libraries(unit_tests PRIVATE cxx_execute_lib)
+  target_include_directories(unit_tests PRIVATE src)
   add_test(NAME unit COMMAND unit_tests)
 
   add_executable(process_tests tests/process_test.cpp)

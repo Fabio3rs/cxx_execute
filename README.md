@@ -8,9 +8,11 @@ compilado. Não há daemon, interpretador, shell de compilação ou runtime pró
 
 Requisitos: Linux, compilador C++23, CMake 3.20+ e um gerador de build.
 Testes de integração e benchmarks são scripts C++ executados pelo próprio
-`cxx_execute`, sem Python. O SHA-256
-PicoSHA2 está incorporado, com revisão e licença em `third_party/picosha2`;
-o build não baixa dependências.
+`cxx_execute`, sem Python. O launcher implementa SHA-256 próprio
+(`src/sha256.cpp`), com instruções SHA-NI selecionadas em tempo de execução
+e fallback portátil; o build não baixa dependências nem usa bibliotecas
+criptográficas externas. Os scripts de teste e benchmark usam o PicoSHA2
+incorporado em `third_party/picosha2`, com revisão e licença.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
