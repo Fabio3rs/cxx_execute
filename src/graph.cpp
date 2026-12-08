@@ -158,8 +158,17 @@ std::vector<GraphProblem> DependencyGraph::problems() const {
                 continue;
             }
             if (!provided.contains(r.name)) {
-                out.push_back({GraphProblemKind::MissingProvider,
-                               u.source + " imports " + r.name});
+                // The standard library modules are built from the
+                // toolchain's sources, which nothing here provides.
+                const bool standard = r.name == "std" || r.name == "std.compat";
+                out.push_back(
+                    {GraphProblemKind::MissingProvider,
+                     u.source + " imports " + r.name +
+                         (standard ? " (the standard library module must be "
+                                     "built from the toolchain's sources: "
+                                     "libc++ std.cppm, or GCC 15 "
+                                     "--compile-std-module)"
+                                   : "")});
             }
             // A partition belongs to its module: only units of that module
             // may import it. Units that provide nothing are not judged (an

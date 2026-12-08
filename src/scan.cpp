@@ -71,6 +71,25 @@ bool is_interface_unit(std::string_view text) {
     return false;
 }
 
+// A unit with a module declaration ("module;", "module m;", "export
+// module m;"): nothing may be injected before it.
+bool is_module_unit(std::string_view text) {
+    std::istringstream lines{std::string(text)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        auto t = trim(line);
+        if (t.starts_with("export ")) {
+            t = trim(t.substr(7));
+        }
+        if (t.starts_with("module") &&
+            (t.size() == 6 ||
+             std::string_view(" \t;").find(t[6]) != std::string_view::npos)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string failure_text(const Result &r) {
     auto text = r.output + r.stderr_output;
     return trim(text.size() > 4000 ? text.substr(0, 4000) + "..." : text);
@@ -554,7 +573,13 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
 
     // The PCH stands for a prefix included before the source.
     std::string builtin_prefix;
-    if (options_.pch) {
+    if (options_.pch && is_module_unit(text)) {
+        // A forced include would precede the module declaration, which
+        // must come first (GCC 14 also ignores PCH files under
+        // -fmodules-ts, and rejects those built without it).
+        result.diagnostics.push_back(
+            "the PCH prefix is not applied to module units");
+    } else if (options_.pch) {
         auto prefix = options_.pch_header;
         if (prefix.empty()) {
             prefix = (temp.path / "default-prefix.hpp").string();
@@ -733,6 +758,14 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
             if (result.status == ScanStatus::Complete) {
                 result.status = ScanStatus::Inconclusive;
             }
+        }
+        // -fmodules-ts defines __cpp_modules, which an ordinary GCC
+        // compilation does not: code testing it preprocesses differently.
+        if (backend == ScanBackend::Gcc && !system &&
+            contents.find("__cpp_modules") != std::string::npos) {
+            result.diagnostics.push_back(
+                "scanned with -fmodules-ts, which defines __cpp_modules: " +
+                f.path + " tests it");
         }
         // GCC identifies "#pragma once" files by contents, size and mtime:
         // a second header identical to one already read is skipped and

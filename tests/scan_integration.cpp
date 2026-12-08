@@ -476,6 +476,23 @@ int main(){}
                              mixed.out);
                      fs::remove(broken);
                  }
+                 // A PCH prefix cannot precede a module declaration: module
+                 // units are scanned without it, importers with it.
+                 auto prefix = f.file("prefix.hpp", "#include <vector>\n");
+                 auto pch = f.scan(c,
+                                   {"--format=json", "--no-scan-cache", "--pch",
+                                    prefix, main, app, part, dep},
+                                   0);
+                 contains(pch.out,
+                          "the PCH prefix is not applied to module units");
+                 contains(pch.out, "{\"path\":" + q(prefix.string()) +
+                                       ",\"role\":\"pch\"");
+                 // The standard library module has no provider here.
+                 auto std_user =
+                     f.file("std_user.cpp", "import std;\nint main(){}\n");
+                 contains(f.scan(c, {std_user}, 1).out,
+                          "the standard library module must be built");
+                 fs::remove(std_user);
                  // Requested explicitly, the conventional backend cannot
                  // see modules and says so.
                  contains(f.scan(c, {"--backend=legacy", app}, 1).out,
@@ -527,6 +544,11 @@ int main(){}
              if (!gcc_modules.empty()) {
                  contains(f.scan(gcc_modules, {"--backend=gcc", plain}, 0).out,
                           "backend: gcc-p1689");
+                 // -fmodules-ts defines __cpp_modules: said when tested.
+                 auto probe = f.file("probe.cpp", "#ifdef __cpp_modules\n"
+                                                  "#endif\nint main(){}\n");
+                 contains(f.scan(gcc_modules, {"--backend=gcc", probe}, 0).out,
+                          "which defines __cpp_modules");
              }
              // A backend the compiler cannot provide is refused, not faked.
              if (!clang_compiler.empty() && !gcc_modules.empty()) {
