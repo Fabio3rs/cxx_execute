@@ -46,7 +46,7 @@ void restore_signals() {
     for (unsigned i = 0; i < kForwardedCount; ++i) {
         ::sigaction(kForwarded[i], &original_actions[i], nullptr);
     }
-    ::sigprocmask(SIG_SETMASK, &original_mask, nullptr);
+    ::pthread_sigmask(SIG_SETMASK, &original_mask, nullptr);
 }
 
 void register_pgid(pid_t pid) {
@@ -357,7 +357,7 @@ void check_interrupted() {
 
 void install_signals() {
     ::sigemptyset(&forwarded_mask);
-    ::sigprocmask(SIG_SETMASK, nullptr, &original_mask);
+    ::pthread_sigmask(SIG_SETMASK, nullptr, &original_mask);
     for (unsigned i = 0; i < kForwardedCount; ++i) {
         ::sigaddset(&forwarded_mask, kForwarded[i]);
         struct sigaction action{};
