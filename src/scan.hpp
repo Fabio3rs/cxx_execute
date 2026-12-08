@@ -5,6 +5,8 @@
 // scanner observed, and never invents relations those tools do not report:
 // a depfile is the transitive set of files read, not the include edges.
 #include "cxx_execute.hpp"
+#include "json.hpp"
+#include <map>
 #include <mutex>
 
 namespace cxx {
@@ -103,6 +105,14 @@ bool declares_modules(std::string_view source);
 
 // Parses P1689 (r5, both GCC's and clang-scan-deps' spelling) for one rule.
 void parse_p1689(std::string_view json, DependencyScanResult &out);
+// One rule of a P1689 document (several when scanning a database).
+void parse_p1689_rule(const json::Value &rule, DependencyScanResult &out);
+
+// A unit's output from a clang-scan-deps compilation-database run.
+struct ClangBatchEntry {
+    json::Value rule;
+    std::string depfile;
+};
 
 // Fills result.files from a depfile, classifying each entry; entries that
 // do not exist are missing (-MG reports them as generated).
@@ -134,12 +144,31 @@ class Scanner {
     std::optional<std::optional<std::string>> clang_scanner_;
     std::mutex probe_mutex_; // lazy probes, from concurrent scans
 
+    // A request between cache lookup and scan.
+    struct Pending {
+        std::string text;
+        ScanBackend backend = ScanBackend::Legacy;
+        std::string identity;
+        bool cacheable = false;
+    };
+    std::optional<DependencyScanResult> lookup(const ScanRequest &request,
+                                               Pending &pending);
+    // Downgrades for opaque toolchains, then stores complete results.
+    DependencyScanResult complete(const ScanRequest &request,
+                                  const Pending &pending,
+                                  DependencyScanResult result);
+    std::map<std::size_t, ClangBatchEntry>
+    clang_batch(const std::vector<ScanRequest> &requests,
+                const std::vector<Pending> &pending,
+                const std::vector<std::size_t> &units);
+
     Strings flags_for(const ScanRequest &request) const;
     ScanBackend select(const ScanRequest &request, std::string_view text);
     std::string cache_identity(const ScanRequest &request,
-                               ScanBackend backend) const;
+                               ScanBackend backend);
     DependencyScanResult run(const ScanRequest &request, ScanBackend backend,
-                             const std::string &text);
+                             const std::string &text,
+                             const ClangBatchEntry *prefetched = nullptr);
 };
 
 // ---------------------------------------------------------------------------

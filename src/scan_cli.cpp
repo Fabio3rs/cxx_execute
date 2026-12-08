@@ -44,7 +44,7 @@ int scan_command(const Options &o) {
     auto requests = [&] {
         std::vector<ScanRequest> out;
         for (const auto &input : o.inputs) {
-            out.push_back({input, backend, extra, o.scan_cache});
+            out.push_back({cxx::absolute(input), backend, extra, o.scan_cache});
         }
         return out;
     };

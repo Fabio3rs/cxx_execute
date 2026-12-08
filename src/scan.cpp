@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include <algorithm>
 #include <array>
+#include <map>
 #include <sstream>
 #include <unordered_set>
 
@@ -237,7 +238,13 @@ void parse_p1689(std::string_view text, DependencyScanResult &out) {
     if (rules == nullptr || !rules->is_array() || rules->array().size() != 1) {
         throw Error("P1689 output must contain exactly one rule");
     }
-    const auto &rule = rules->array().front();
+    parse_p1689_rule(rules->array().front(), out);
+}
+
+void parse_p1689_rule(const json::Value &rule, DependencyScanResult &out) {
+    if (!rule.is_object()) {
+        throw Error("P1689 rule is not an object");
+    }
     auto reference = [](const json::Value &v) {
         ModuleReference m;
         m.name = v.find("logical-name") != nullptr
@@ -418,43 +425,66 @@ ScanBackend Scanner::select(const ScanRequest &request, std::string_view text) {
 }
 
 std::string Scanner::cache_identity(const ScanRequest &request,
-                                    ScanBackend backend) const {
-    return hash(pack(
-        {std::string(format_version), std::string(kScanFormat), byte(backend),
-         cxx::absolute(request.source).string(), pack(flags_for(request)),
-         options_.pch
-             ? (options_.pch_header.empty() ? "pch:" + hash(default_pch)
-                                            : "pch:" + options_.pch_header)
-             : "no-pch",
-         environment_identity(), fs::current_path().string()}));
+                                    ScanBackend backend) {
+    // The scanner's own identity (path and version) for clang-scan-deps;
+    // GCC's is the compiler's.
+    std::string scanner;
+    if (backend == ScanBackend::Clang) {
+        scanner = clang_scanner().value_or("none");
+    }
+    return hash(
+        pack({std::string(format_version), std::string(kScanFormat),
+              byte(backend), scanner, cxx::absolute(request.source).string(),
+              pack(flags_for(request)),
+              options_.pch
+                  ? (options_.pch_header.empty() ? "pch:" + hash(default_pch)
+                                                 : "pch:" + options_.pch_header)
+                  : "no-pch",
+              environment_identity(), fs::current_path().string()}));
 }
 
 DependencyScanResult Scanner::scan(const ScanRequest &request) {
-    auto text = read_file(request.source);
-    auto backend = select(request, text);
+    Pending pending;
+    if (auto hit = lookup(request, pending)) {
+        return std::move(*hit);
+    }
+    return complete(request, pending,
+                    run(request, pending.backend, pending.text));
+}
 
-    const bool cacheable = request.use_cache && compiler_.cacheable;
+std::optional<DependencyScanResult> Scanner::lookup(const ScanRequest &request,
+                                                    Pending &pending) {
+    pending.text = read_file(request.source);
+    pending.backend = select(request, pending.text);
+    pending.cacheable = request.use_cache && compiler_.cacheable;
+    if (!pending.cacheable) {
+        return std::nullopt;
+    }
+    pending.identity = artifact_identity(
+        ArtifactKind::DependencyScan, compiler_.identity, {},
+        cache_identity(request, pending.backend), {hash(pending.text)});
     auto store = ArtifactStore::global(cache_);
-    std::string identity;
-    if (cacheable) {
-        identity = artifact_identity(
-            ArtifactKind::DependencyScan, compiler_.identity, {},
-            cache_identity(request, backend), {hash(text)});
-        if (auto found = store.lookup(ArtifactKind::DependencyScan,
-                                      compiler_.identity, identity, policy_)) {
-            try {
-                auto result =
-                    DependencyScanResult::parse(read_file(found->path));
-                result.cached = true;
-                log_.message("Scan cache: HIT " + request.source.string());
-                return result;
-            } catch (const Error &e) {
-                log_.message("Scan cache ignored: " + std::string(e.what()));
-            }
+    if (auto found =
+            store.lookup(ArtifactKind::DependencyScan, compiler_.identity,
+                         pending.identity, policy_)) {
+        try {
+            auto result = DependencyScanResult::parse(read_file(found->path));
+            result.cached = true;
+            log_.message("Scan cache: HIT " + request.source.string());
+            return result;
+        } catch (const Error &e) {
+            log_.message("Scan cache ignored: " + std::string(e.what()));
         }
     }
+    return std::nullopt;
+}
 
-    auto result = run(request, backend, text);
+DependencyScanResult Scanner::complete(const ScanRequest &request,
+                                       const Pending &pending,
+                                       DependencyScanResult result) {
+    const bool cacheable = pending.cacheable;
+    const auto &identity = pending.identity;
+    auto store = ArtifactStore::global(cache_);
     if (!compiler_.cacheable && result.status == ScanStatus::Complete) {
         result.status = ScanStatus::Inconclusive;
         result.diagnostics.push_back("opaque compilation: " +
@@ -511,8 +541,8 @@ DependencyScanResult Scanner::scan(const ScanRequest &request) {
 }
 
 DependencyScanResult Scanner::run(const ScanRequest &request,
-                                  ScanBackend backend,
-                                  const std::string &text) {
+                                  ScanBackend backend, const std::string &text,
+                                  const ClangBatchEntry *prefetched) {
     DependencyScanResult result;
     result.source = cxx::absolute(request.source).string();
     TempDir temp(cache_.root / "temporary");
@@ -630,6 +660,20 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
             return result;
         }
         result.scanner = *scanner;
+        if (prefetched != nullptr) {
+            // Scanned with the other units of one compilation database.
+            result.scanner += " (compilation database)";
+            try {
+                parse_p1689_rule(prefetched->rule, result);
+            } catch (const std::exception &e) {
+                result.diagnostics.push_back("invalid P1689 output: " +
+                                             std::string(e.what()));
+                return result;
+            }
+            apply_depfile(prefetched->depfile, compiler_, flags, request.source,
+                          result);
+            break;
+        }
         Strings args{scanner->substr(0, scanner->find(" (")), "-format=p1689",
                      "--"};
         append(args, compiler_.command);
@@ -712,13 +756,127 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
 std::vector<DependencyScanResult>
 Scanner::scan_all(const std::vector<ScanRequest> &requests) {
     std::vector<DependencyScanResult> results(requests.size());
+    std::vector<Pending> pending(requests.size());
+    std::vector<char> hit(requests.size(), 0);
     // Each scan blocks on one child process: workers bound both.
     auto policy = policy_;
     policy.max_workers =
         std::max(1U, std::min(policy.max_workers, policy.max_subprocesses));
-    parallel_for(policy, requests.size(),
-                 [&](std::size_t i) { results[i] = scan(requests[i]); });
+    parallel_for(policy, requests.size(), [&](std::size_t i) {
+        if (auto found = lookup(requests[i], pending[i])) {
+            results[i] = std::move(*found);
+            hit[i] = 1;
+        }
+    });
+
+    // Units for clang-scan-deps go through one compilation database: one
+    // process shares its file and directive caches across units (3x less
+    // work than a process per unit for 17 small module units here).
+    std::vector<std::size_t> clang;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (hit[i] == 0 && pending[i].backend == ScanBackend::Clang) {
+            clang.push_back(i);
+        }
+    }
+    std::map<std::size_t, ClangBatchEntry> batch;
+    if (clang.size() > 1 && !options_.pch && compiler_.family == "clang") {
+        batch = clang_batch(requests, pending, clang);
+    }
+
+    parallel_for(policy, requests.size(), [&](std::size_t i) {
+        if (hit[i] != 0) {
+            return;
+        }
+        auto entry = batch.find(i);
+        results[i] =
+            complete(requests[i], pending[i],
+                     run(requests[i], pending[i].backend, pending[i].text,
+                         entry != batch.end() ? &entry->second : nullptr));
+    });
     return results;
+}
+
+std::map<std::size_t, ClangBatchEntry>
+Scanner::clang_batch(const std::vector<ScanRequest> &requests,
+                     const std::vector<Pending> &pending,
+                     const std::vector<std::size_t> &units) {
+    std::map<std::size_t, ClangBatchEntry> out;
+    auto scanner = clang_scanner();
+    if (!scanner) {
+        return out;
+    }
+    auto begin = Clock::now();
+    TempDir temp(cache_.root / "temporary");
+    const auto scratch = temp.path / "scratch";
+    private_dir(scratch);
+    std::string database = "[";
+    std::map<std::string, std::size_t> by_output;
+    for (std::size_t n = 0; n < units.size(); ++n) {
+        const auto i = units[n];
+        const auto stem = temp.path / ("unit-" + std::to_string(n));
+        const auto target = stem.string() + ".o";
+        Strings args = compiler_.command;
+        append(args, flags_for(requests[i]));
+        append(args,
+               {"-x", is_interface_unit(pending[i].text) ? "c++-module" : "c++",
+                "-c", requests[i].source.string(), "-o", target, "-MD", "-MF",
+                stem.string() + ".d", "-MT", target});
+        std::string arguments = "[";
+        for (std::size_t a = 0; a < args.size(); ++a) {
+            arguments += (a != 0 ? "," : "") + json::quote(args[a]);
+        }
+        database += std::string(n != 0 ? "," : "") + "{\"directory\":" +
+                    json::quote(fs::current_path().string()) +
+                    ",\"file\":" + json::quote(requests[i].source.string()) +
+                    ",\"output\":" + json::quote(target) +
+                    ",\"arguments\":" + arguments + "]}";
+        by_output.emplace(target, i);
+    }
+    database += "]";
+    const auto database_path = temp.path / "compile_commands.json";
+    write_file(database_path, database);
+
+    auto jobs = std::max(1U, policy_.max_subprocesses);
+    auto r =
+        process(ProcessSpec{{scanner->substr(0, scanner->find(" (")),
+                             "-compilation-database=" + database_path.string(),
+                             "-format=p1689", "-j", std::to_string(jobs)},
+                            scratch,
+                            false});
+    // Any failure: every unit is scanned on its own, which reports (and
+    // recovers from) the failing ones individually.
+    if (r.code != 0) {
+        log_.message("clang-scan-deps compilation database failed; scanning "
+                     "units separately");
+        return {};
+    }
+    try {
+        auto document = json::parse(r.output);
+        const auto *rules = document.find("rules");
+        if (rules == nullptr || !rules->is_array() ||
+            rules->array().size() != units.size()) {
+            throw Error("unexpected number of rules");
+        }
+        for (const auto &rule : rules->array()) {
+            const auto *output = rule.find("primary-output");
+            if (output == nullptr || !output->is_string()) {
+                throw Error("rule without primary-output");
+            }
+            auto unit = by_output.find(output->string());
+            if (unit == by_output.end() || out.contains(unit->second)) {
+                throw Error("unknown or repeated primary-output");
+            }
+            auto depfile = fs::path(output->string()).replace_extension(".d");
+            out.emplace(unit->second,
+                        ClangBatchEntry{rule, read_file(depfile)});
+        }
+    } catch (const Error &e) {
+        log_.message("clang-scan-deps compilation database output not used: " +
+                     std::string(e.what()));
+        return {};
+    }
+    log_.timing("Clang batch scan", begin);
+    return out;
 }
 
 } // namespace cxx

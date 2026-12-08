@@ -453,6 +453,29 @@ int main(){}
                  contains(
                      f.scan(c, {"--format=dot", main, app, part, dep}, 0).out,
                      "\"module:app\"");
+                 if (c == clang_compiler) {
+                     // Several Clang units: one compilation-database run,
+                     // which also names each import's provider.
+                     contains(r.out, "(compilation database)");
+                     contains(r.out, "{\"name\":\"app\",\"kind\":\"named\","
+                                     "\"interface\":false,\"source-path\":" +
+                                         q(app.string()));
+                     // A unit that fails sends all units to separate
+                     // scans: the others are still complete.
+                     auto broken = f.file("broken.cppm",
+                                          "export module broken;\n#include "
+                                          "\"absent.hpp\"\n");
+                     auto mixed = f.scan(c,
+                                         {"--format=json", "--no-scan-cache",
+                                          main, app, part, dep, broken},
+                                         1);
+                     excludes(mixed.out, "(compilation database)");
+                     contains(mixed.out, "\"spelling\":\"absent.hpp\"");
+                     require(mixed.out.find("\"status\":\"complete\"") !=
+                                 std::string::npos,
+                             mixed.out);
+                     fs::remove(broken);
+                 }
                  // Requested explicitly, the conventional backend cannot
                  // see modules and says so.
                  contains(f.scan(c, {"--backend=legacy", app}, 1).out,
