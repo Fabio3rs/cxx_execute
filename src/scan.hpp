@@ -1,0 +1,185 @@
+#pragma once
+// Dependency discovery independent of compilation (GOAL 2). The launcher's
+// normal run does not use it: it keeps reading the depfiles written while
+// compiling. Scanning reports what the compiler's own preprocessor or
+// scanner observed, and never invents relations those tools do not report:
+// a depfile is the transitive set of files read, not the include edges.
+#include "cxx_execute.hpp"
+#include <mutex>
+
+namespace cxx {
+
+enum class ScanStatus : std::uint8_t {
+    Complete,     // every dependency was observed
+    Partial,      // some dependencies are missing (unresolved includes)
+    Inconclusive, // observed set may be incomplete (opaque constructs)
+    Unsupported,  // the backend cannot scan this unit with this toolchain
+    Invalid,      // the scan failed (preprocessing error, bad output)
+};
+
+// Observed: reported by the compiler or scanner. Inferred: added by the
+// launcher (inputs it passes itself, package metadata, search directories).
+enum class Evidence : std::uint8_t { Observed, Inferred };
+
+enum class FileRole : std::uint8_t {
+    Source,
+    LocalHeader,       // read by the preprocessor, outside system locations
+    SystemHeader,      // read by the preprocessor, in system locations
+    ToolchainResource, // compiler-provided headers (GCC/Clang include dirs)
+    ForcedInclude,     // -include
+    MacroFile,         // -imacros
+    Pch,               // the prefix header standing for the PCH
+    Library,
+    Object,
+    PackageMetadata, // .pc files, package manager records
+    SearchPath,      // directory whose contents decided a lookup
+};
+
+struct FileDependency {
+    std::string path;
+    FileRole role = FileRole::LocalHeader;
+    Evidence evidence = Evidence::Observed;
+
+    bool operator==(const FileDependency &) const = default;
+};
+
+enum class ModuleKind : std::uint8_t { Named, Partition, HeaderUnit };
+
+struct ModuleReference {
+    std::string name; // logical name; "m:part" for partitions
+    ModuleKind kind = ModuleKind::Named;
+    bool interface = false;  // provides: an interface unit
+    std::string source_path; // header units, and providers when reported
+    std::string lookup;      // header units: include-quote/include-angle
+    Evidence evidence = Evidence::Observed;
+
+    // "m" for "m:part" and "m".
+    std::string primary() const;
+    bool operator==(const ModuleReference &) const = default;
+};
+
+struct MissingDependency {
+    std::string spelling; // as reported (relative for -MG entries)
+    std::string reason;
+
+    bool operator==(const MissingDependency &) const = default;
+};
+
+struct DependencyScanResult {
+    std::string source;
+    std::string backend; // legacy, gcc-p1689, clang-scan-deps
+    std::string scanner; // tool identity (path and version)
+    std::vector<FileDependency> files;
+    std::vector<ModuleReference> provides;
+    std::vector<ModuleReference> requires_modules;
+    std::vector<MissingDependency> missing;
+    ScanStatus status = ScanStatus::Invalid;
+    Strings diagnostics;
+    bool cached = false;
+
+    std::string serialize() const;
+    static DependencyScanResult parse(std::string_view data);
+};
+
+std::string_view status_name(ScanStatus status);
+std::string_view role_name(FileRole role);
+
+enum class ScanBackend : std::uint8_t { Auto, Legacy, Gcc, Clang };
+ScanBackend parse_backend(std::string_view name);
+
+struct ScanRequest {
+    fs::path source;
+    ScanBackend backend = ScanBackend::Auto;
+    // Additional preprocessing flags (e.g. from package resolution),
+    // appended after the configured flags.
+    Strings extra_flags;
+    bool use_cache = true;
+};
+
+// Lexical hint only, used to select a module-aware backend: a line starting
+// with "module", "export module", "import" or "export import". Never taken
+// as a dependency fact.
+bool declares_modules(std::string_view source);
+
+// Parses P1689 (r5, both GCC's and clang-scan-deps' spelling) for one rule.
+void parse_p1689(std::string_view json, DependencyScanResult &out);
+
+// Fills result.files from a depfile, classifying each entry; entries that
+// do not exist are missing (-MG reports them as generated).
+void apply_depfile(std::string_view depfile, const Compiler &compiler,
+                   const Strings &flags, const fs::path &source,
+                   DependencyScanResult &out);
+
+class Scanner {
+  public:
+    Scanner(const Options &options, Compiler &compiler, Cache &cache, Log &log,
+            ExecutionPolicy policy);
+
+    DependencyScanResult scan(const ScanRequest &request);
+    // Independent units scanned concurrently (bounded by the policy);
+    // results in request order.
+    std::vector<DependencyScanResult>
+    scan_all(const std::vector<ScanRequest> &requests);
+
+    // The clang-scan-deps matching the selected Clang, if any.
+    std::optional<std::string> clang_scanner();
+    bool gcc_p1689();
+
+  private:
+    const Options &options_;
+    Compiler &compiler_;
+    Cache &cache_;
+    Log &log_;
+    ExecutionPolicy policy_;
+    std::optional<std::optional<std::string>> clang_scanner_;
+    std::mutex probe_mutex_; // lazy probes, from concurrent scans
+
+    Strings flags_for(const ScanRequest &request) const;
+    ScanBackend select(const ScanRequest &request, std::string_view text);
+    std::string cache_identity(const ScanRequest &request,
+                               ScanBackend backend) const;
+    DependencyScanResult run(const ScanRequest &request, ScanBackend backend,
+                             const std::string &text);
+};
+
+// ---------------------------------------------------------------------------
+// Graph of observed dependencies between explicitly given units. It is not
+// a build graph: include cycles guarded by include guards are normal and are
+// not represented as edges (depfiles carry no edges). Module requirements
+// are edges between units and must be acyclic.
+
+enum class GraphProblemKind : std::uint8_t {
+    MissingProvider,
+    DuplicateProvider,
+    ModuleCycle,
+    PartitionMismatch,
+    UnresolvedDependency,
+    ToolchainMismatch,
+    IncompleteScan,
+};
+
+struct GraphProblem {
+    GraphProblemKind kind;
+    std::string detail;
+};
+
+std::string_view problem_name(GraphProblemKind kind);
+
+struct DependencyGraph {
+    std::vector<DependencyScanResult> units;
+    std::vector<std::string> toolchains; // per unit
+
+    std::vector<GraphProblem> problems() const;
+    // Units in an order where every module provider precedes its users;
+    // empty if the module requirements contain a cycle.
+    std::vector<std::size_t> module_order() const;
+
+    std::string json() const;
+    std::string dot() const;
+    std::string text() const;
+};
+
+int scan_command(const Options &options);
+int packages_command(const Options &options);
+
+} // namespace cxx

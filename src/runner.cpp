@@ -1,5 +1,6 @@
 #include "cxx_execute.hpp"
 #include "default_pch.hpp"
+#include "scan.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -82,6 +83,12 @@ int run(int argc, char **argv) {
     if (o.action == "version") {
         std::cout << "cxx_execute 0.1.0\n";
         return 0;
+    }
+    if (o.action == "scan") {
+        return scan_command(o);
+    }
+    if (o.action == "packages") {
+        return packages_command(o);
     }
 
     Log log;

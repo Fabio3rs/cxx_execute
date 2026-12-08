@@ -237,6 +237,7 @@ Options options(int argc, char **argv) {
     Flags flags;
     std::optional<bool> pch;
     std::optional<unsigned> cli_jobs;
+    std::string scan_option;
     bool default_pch = false;
     bool ended = false;
 
@@ -280,6 +281,15 @@ Options options(int argc, char **argv) {
                     throw Error("--workspace requires a directory");
                 }
                 cli.workspace = cxx::absolute(directory).string();
+            } else if (name == "--format") {
+                cli.format = value();
+                scan_option = name;
+            } else if (name == "--backend") {
+                cli.backend = value();
+                scan_option = name;
+            } else if (name == "--package") {
+                cli.packages.push_back(value());
+                scan_option = name;
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -301,6 +311,15 @@ Options options(int argc, char **argv) {
                     if (!pch.has_value()) {
                         pch = true;
                     }
+                } else if (name == "--resolve") {
+                    cli.resolve_packages = true;
+                    scan_option = name;
+                } else if (name == "--static") {
+                    cli.static_link = true;
+                    scan_option = name;
+                } else if (name == "--no-scan-cache") {
+                    cli.scan_cache = false;
+                    scan_option = name;
                 } else if (name == "--verbose") {
                     cli.verbose = true;
                 } else if (name == "--timings") {
@@ -316,6 +335,18 @@ Options options(int argc, char **argv) {
                 }
             }
         } else {
+            const bool subcommand =
+                cli.action == "scan" || cli.action == "packages";
+            if (subcommand) {
+                cli.inputs.push_back(arg);
+                continue;
+            }
+            // Subcommands only as the first positional argument: a script
+            // named "scan" still runs as "cxx_execute -- scan".
+            if (!ended && (arg == "scan" || arg == "packages")) {
+                cli.action = arg;
+                continue;
+            }
             if (!ended && arg == "cache") {
                 if (++i >= argc || (std::string(argv[i]) != "stats" &&
                                     std::string(argv[i]) != "clean")) {
@@ -337,6 +368,24 @@ Options options(int argc, char **argv) {
 
     if (cli.script.empty() && cli.action == "run") {
         throw Error("a script is required; use --help");
+    }
+    if (!scan_option.empty() && cli.action != "scan" &&
+        cli.action != "packages") {
+        throw Error(scan_option + " is only valid with scan or packages");
+    }
+    if (cli.action == "scan") {
+        if (cli.inputs.empty()) {
+            throw Error("scan requires at least one source file");
+        }
+        if (cli.format != "text" && cli.format != "json" &&
+            cli.format != "dot") {
+            throw Error("format must be text, json or dot");
+        }
+        // Configuration and the quote search path come from the first unit.
+        cli.script = cli.inputs.front();
+    }
+    if (cli.action == "packages" && cli.inputs.empty()) {
+        throw Error("packages requires find, resolve or refresh");
     }
 
     Options out;
@@ -397,6 +446,13 @@ Options options(int argc, char **argv) {
     out.timings = cli.timings;
     out.rebuild = cli.rebuild;
     out.rebuild_pch = cli.rebuild_pch;
+    out.inputs = cli.inputs;
+    out.format = cli.format;
+    out.backend = cli.backend;
+    out.packages = cli.packages;
+    out.resolve_packages = cli.resolve_packages;
+    out.static_link = cli.static_link;
+    out.scan_cache = cli.scan_cache;
 
     if (out.rebuild_pch && !out.pch) {
         throw Error("--rebuild-pch conflicts with disabled PCH");
@@ -412,6 +468,8 @@ std::string help() {
     return R"(cxx_execute 0.1.0 — execute C++ scripts on Linux
 Usage: cxx_execute [options] [--] script.cpp [program arguments...]
        cxx_execute cache stats|clean
+       cxx_execute scan [options] source.cpp...
+       cxx_execute packages find HEADER... | resolve MODULE... | refresh
 
   --compiler PATH       C++ compiler (otherwise CXX, config, or PATH)
   --cppflag ARG         Append a preprocessing argument (repeatable)
@@ -429,6 +487,17 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
                         (default: the script's directory; .cxxexecute/ is
                         created there only when an artifact needs it)
   --verbose             Explain decisions on stderr
+
+Dependency inspection (never runs the program):
+  scan                  Report the dependencies of the given units
+  --format text|json|dot
+  --backend auto|legacy|gcc|clang
+                        auto: preprocessor (-M -MG) unless the unit declares
+                        or imports modules, then GCC P1689 or clang-scan-deps
+  --package MODULE      Add a pkg-config module's flags (repeatable)
+  --resolve             Map missing includes to installed packages
+  --static              Use static-linking package metadata
+  --no-scan-cache       Ignore and do not store cached scan results
   --timings             Report measured launcher stages on stderr
   --help, --version
 

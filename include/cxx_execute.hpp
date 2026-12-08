@@ -169,6 +169,11 @@ struct Options {
     bool validate_external_dependencies = false;
     unsigned jobs = 0;     // 0 = automatic
     std::string workspace; // empty: the script's directory
+    // scan: translation units; packages: operation and its arguments.
+    Strings inputs;
+    std::string format = "text", backend = "auto";
+    Strings packages; // --package, in order
+    bool resolve_packages = false, static_link = false, scan_cache = true;
     std::uint64_t cache_limit = 2048ULL * 1024 * 1024;
 };
 

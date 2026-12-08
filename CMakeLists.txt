@@ -18,7 +18,7 @@ configure_file(src/default_pch.hpp.in generated/default_pch.hpp @ONLY)
 add_library(cxx_execute_lib STATIC
   src/util.cpp src/sha256.cpp src/execution.cpp src/process.cpp
   src/config.cpp src/dependency.cpp src/cache.cpp src/artifact_store.cpp src/flags.cpp src/toolchain.cpp src/pch.cpp
-  src/runner.cpp)
+  src/runner.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp)
 target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(cxx_execute_lib PRIVATE -Wall -Wextra -Wpedantic)
@@ -46,6 +46,10 @@ if(ENABLE_TESTS)
   target_link_libraries(unit_tests PRIVATE cxx_execute_lib)
   target_include_directories(unit_tests PRIVATE src)
   add_test(NAME unit COMMAND unit_tests)
+  add_executable(scan_tests tests/scan_test.cpp)
+  target_link_libraries(scan_tests PRIVATE cxx_execute_lib)
+  target_include_directories(scan_tests PRIVATE src)
+  add_test(NAME scan COMMAND scan_tests)
 
   add_executable(process_tests tests/process_test.cpp)
   target_link_libraries(process_tests PRIVATE cxx_execute_lib)
@@ -57,5 +61,12 @@ if(ENABLE_TESTS)
     $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.cpp $<TARGET_FILE:cxx_execute>)
   set_tests_properties(integration PROPERTIES TIMEOUT 600
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME scan_integration COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/scan_integration.cpp $<TARGET_FILE:cxx_execute>)
+  set_tests_properties(scan_integration PROPERTIES TIMEOUT 600
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
