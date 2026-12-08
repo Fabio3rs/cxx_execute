@@ -52,7 +52,8 @@ struct Options {
     int samples = 20, warmups = 3;
     std::string compilers = "g++,clang++", profiles = "base,O2,pipe,lld",
                 scenarios =
-                    "cold,no_pch,prepared_pch,hit,source_change,header_change";
+                    "cold,no_pch,prepared_pch,hit,external_hit,discovery,"
+                    "pch_build,source_change,header_change";
     bool external = false;
 
     Options(int argc, char **argv, bool profile = false) {
@@ -70,7 +71,8 @@ struct Options {
                           << (profile ? " [--validate-external]"
                                       : " [--warmups N] [--profiles "
                                         "base,O2,pipe,lld] [--scenarios "
-                                        "cold,no_pch,prepared_pch,hit,source_"
+                                        "cold,no_pch,prepared_pch,hit,external_"
+                                        "hit,discovery,pch_build,source_"
                                         "change,header_change]")
                           << '\n';
                 std::exit(0);

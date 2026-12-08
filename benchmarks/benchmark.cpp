@@ -1,4 +1,4 @@
-#!/usr/bin/env -S cxx_execute
+#!/ usr / bin / env - S cxx_execute
 #include <algorithm>
 
 #include "benchmark_support.hpp"
@@ -18,7 +18,8 @@ int main(int argc, char **argv) {
         }
         for (auto &s : split(o.scenarios)) {
             require(s == "cold" || s == "no_pch" || s == "prepared_pch" ||
-                        s == "hit" || s == "source_change" ||
+                        s == "hit" || s == "external_hit" || s == "discovery" ||
+                        s == "pch_build" || s == "source_change" ||
                         s == "header_change",
                     "Unknown scenario: " + s);
         }
@@ -88,11 +89,19 @@ int main(int argc, char **argv) {
                 base.insert(base.end(), profiles[profile].begin(),
                             profiles[profile].end());
                 for (auto &scenario : split(o.scenarios)) {
-                    if (scenario == "cold" && profile != "base") {
+                    if ((scenario == "cold" || scenario == "discovery" ||
+                         scenario == "external_hit") &&
+                        profile != "base") {
                         continue;
                     }
                     write(script, source);
                     write(header, "#define VALUE 1\n");
+                    auto config = root / "config/cxx_execute/config.conf";
+                    fs::remove(config);
+                    if (scenario == "external_hit") {
+                        write(config,
+                              "validate_external_dependencies = true\n");
+                    }
                     auto initial = base;
                     initial.push_back(script);
                     if (scenario != "cold") {
@@ -111,6 +120,20 @@ int main(int argc, char **argv) {
                             cmd.emplace_back("--rebuild");
                         } else if (scenario == "prepared_pch") {
                             cmd.emplace_back("--rebuild");
+                        } else if (scenario == "pch_build") {
+                            cmd.emplace_back("--rebuild-pch");
+                        } else if (scenario == "discovery") {
+                            // Forces toolchain discovery; PCH is excluded so
+                            // the stage is not mixed with PCH construction.
+                            for (auto &p :
+                                 files(cache / "cxx_execute/metadata")) {
+                                if (p.filename().string().starts_with(
+                                        "compiler-")) {
+                                    fs::remove(p);
+                                }
+                            }
+                            cmd.emplace_back("--no-pch");
+                            cmd.emplace_back("--rebuild");
                         } else if (scenario == "source_change") {
                             write(script, source + "\n// revision " +
                                               std::to_string(i) + "\n");
@@ -128,6 +151,7 @@ int main(int argc, char **argv) {
                         }
                     }
 
+                    fs::remove(config);
                     auto cache_root = cache / "cxx_execute";
                     uintmax_t artifact_bytes = 0;
                     uintmax_t executable_bytes = 0;
