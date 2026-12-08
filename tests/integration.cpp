@@ -1,4 +1,4 @@
-#!/ usr / bin / env - S cxx_execute
+#!/usr/bin/env -S cxx_execute
 #include <algorithm>
 
 #include "../tools/script_support.hpp"

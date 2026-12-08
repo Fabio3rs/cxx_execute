@@ -1,4 +1,4 @@
-#!/ usr / bin / env - S cxx_execute
+#!/usr/bin/env -S cxx_execute
 #include <algorithm>
 
 #include "benchmark_support.hpp"
