@@ -97,6 +97,21 @@ Strings array(std::string_view text) {
     }
 }
 
+// "auto" (0) or 1..256.
+unsigned parse_jobs(std::string_view value) {
+    if (value == "auto") {
+        return 0;
+    }
+    unsigned n = 0;
+    auto [end, err] =
+        std::from_chars(value.data(), value.data() + value.size(), n);
+    if (err != std::errc{} || end != value.data() + value.size() || n == 0 ||
+        n > 256) {
+        throw Error("jobs must be auto or an integer from 1 to 256");
+    }
+    return n;
+}
+
 void merge(Flags &a, const Flags &b) {
     append(a.cpp, b.cpp);
     append(a.cxx, b.cxx);
@@ -174,6 +189,10 @@ void config(const fs::path &path, Options &out, bool local) {
                 } else {
                     out.validate_external_dependencies = value == "true";
                 }
+            } else if (key == "jobs") {
+                value = trim(value.substr(0, value.find('#')));
+                out.jobs =
+                    parse_jobs(value.starts_with('"') ? scalar(value) : value);
             } else if (key == "cache_size_mb") {
                 if (local) {
                     throw Error("cache_size_mb is only allowed in global "
@@ -206,6 +225,7 @@ Options options(int argc, char **argv) {
     Options cli;
     Flags flags;
     std::optional<bool> pch;
+    std::optional<unsigned> cli_jobs;
     bool default_pch = false;
     bool ended = false;
 
@@ -241,6 +261,8 @@ Options options(int argc, char **argv) {
                 auto v = value();
                 flags.cxx.push_back(v);
                 flags.ordered.push_back(v);
+            } else if (name == "--jobs") {
+                cli_jobs = parse_jobs(value());
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -344,6 +366,9 @@ Options options(int argc, char **argv) {
     if (pch) {
         out.pch = *pch;
     }
+    if (cli_jobs) {
+        out.jobs = *cli_jobs;
+    }
 
     out.action = cli.action;
     out.script = cli.script;
@@ -378,6 +403,8 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
   --no-pch              Disable the prefix header (default)
   --rebuild             Force script compilation
   --rebuild-pch         Enable and rebuild PCH, then compile the script
+  --jobs N|auto         Concurrency for discovery, hashing and validation
+                        (default: auto)
   --verbose             Explain decisions on stderr
   --timings             Report measured launcher stages on stderr
   --help, --version

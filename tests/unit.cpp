@@ -1,6 +1,7 @@
 #include "cxx_execute.hpp"
 #include "sha256.hpp"
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 
 namespace {
@@ -128,7 +129,8 @@ int main() {
                 "symlink before dot-dot");
 
         write_file(root / "first/sub/header.hpp", "same contents");
-        require(file_hash(root / "first/sub/header.hpp") == hash("same contents"),
+        require(file_hash(root / "first/sub/header.hpp") ==
+                    hash("same contents"),
                 "file and memory digests match");
         fs::create_hard_link(root / "first/sub/header.hpp",
                              root / "second/sub/header.hpp");
@@ -152,6 +154,59 @@ int main() {
         manifest.files.push_back(manifest.files.front());
         require(Manifest::parse(manifest.serialize()).files.size() == 1,
                 "identical manifest records deduplicated");
+
+        {
+            auto policy = ExecutionPolicy::from_jobs(4);
+            require(policy.max_workers == 4 && policy.max_subprocesses == 4,
+                    "explicit jobs");
+            auto automatic = ExecutionPolicy::from_jobs(0);
+            require(automatic.max_workers >= 1 &&
+                        automatic.max_workers <=
+                            ExecutionPolicy::kAutoJobsLimit,
+                    "automatic jobs bounded");
+
+            std::vector<int> seen(1000, 0);
+            std::atomic<int> active{0};
+            std::atomic<int> peak{0};
+            parallel_for(policy, seen.size(), [&](std::size_t i) {
+                int now = ++active;
+                int old = peak.load();
+                while (now > old && !peak.compare_exchange_weak(old, now)) {
+                }
+                // Nested calls run inline on the worker.
+                parallel_for(policy, 8, [&](std::size_t) {
+                    int nested = active.load();
+                    int previous = peak.load();
+                    while (nested > previous &&
+                           !peak.compare_exchange_weak(previous, nested)) {
+                    }
+                });
+                ++seen[i];
+                --active;
+            });
+            require(std::ranges::all_of(seen, [](int n) { return n == 1; }),
+                    "every index runs exactly once");
+            require(peak <= 4, "concurrency bounded by max_workers");
+
+            for (int round = 0; round < 50; ++round) {
+                std::string message;
+                try {
+                    parallel_for(policy, 64, [](std::size_t i) {
+                        if (i == 5 || i == 40) {
+                            throw Error("index " + std::to_string(i));
+                        }
+                    });
+                } catch (const Error &e) {
+                    message = e.what();
+                }
+                require(message == "index 5", "lowest failing index reported");
+            }
+
+            std::atomic<int> calls{0};
+            parallel_for(ExecutionPolicy::from_jobs(1), 10,
+                         [&](std::size_t) { ++calls; });
+            require(calls == 10, "sequential policy");
+        }
 
         std::cout << "unit tests passed\n";
     } catch (const std::exception &e) {

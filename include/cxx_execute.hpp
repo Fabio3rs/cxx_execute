@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -78,6 +79,27 @@ struct Lock {
     Lock(const fs::path &path, bool exclusive = true, bool wait = true);
 };
 
+// Concurrency budget for one launcher invocation. Workers and subprocesses
+// are only created by operations that have independent work to distribute;
+// a direct cache hit creates neither.
+struct ExecutionPolicy {
+    static constexpr unsigned kAutoJobsLimit = 8;
+
+    unsigned max_workers = 1;
+    unsigned max_subprocesses = 1;
+
+    // jobs == 0 selects automatically from the available CPUs.
+    static ExecutionPolicy from_jobs(unsigned jobs);
+};
+
+// Calls work(i) for every i in [0, count) using at most policy.max_workers
+// threads, the caller included. Threads exist only during the call, and
+// nested calls from worker threads run sequentially. If work throws, later
+// indices are skipped and the exception of the lowest failing index is
+// rethrown, as a sequential loop would.
+void parallel_for(const ExecutionPolicy &policy, std::size_t count,
+                  const std::function<void(std::size_t)> &work);
+
 struct ProcessSpec {
     Strings args;
     fs::path scratch;
@@ -113,6 +135,7 @@ struct Options {
          timings = false;
     bool standard_explicit = false;
     bool validate_external_dependencies = false;
+    unsigned jobs = 0; // 0 = automatic
     std::uint64_t cache_limit = 2048ULL * 1024 * 1024;
 };
 
