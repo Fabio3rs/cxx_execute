@@ -213,24 +213,56 @@ std::string Manifest::serialize() const {
     return pack(entries);
 }
 
+namespace {
+// unpack() without copies: views into data.
+std::vector<std::string_view> fields(std::string_view data) {
+    std::vector<std::string_view> out;
+    while (!data.empty()) {
+        if (data.size() < 8) {
+            throw Error("invalid metadata");
+        }
+        std::uint64_t n = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            n |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[i]))
+                 << (i * 8);
+        }
+        data.remove_prefix(8);
+        if (n > data.size()) {
+            throw Error("truncated metadata");
+        }
+        out.push_back(data.substr(0, n));
+        data.remove_prefix(n);
+    }
+    return out;
+}
+} // namespace
+
 Manifest Manifest::parse(std::string_view data) {
-    auto entries = unpack(data);
+    if (data.size() > 64ULL * 1024 * 1024) {
+        throw Error("metadata too large");
+    }
+    auto entries = fields(data);
     if (entries.size() < 2 || entries[0] != format_version) {
         throw Error("unknown cache format");
     }
 
     Manifest result;
     result.extra = unpack(entries[1]);
+    result.dirs_indexed_ = false;
     for (std::size_t i = 2; i < entries.size(); ++i) {
-        auto e = unpack(entries[i]);
+        auto e = fields(entries[i]);
         if (e.size() == 5 && e[0] == "f" && e[4].size() == Digest{}.size()) {
-            FileRecord record{
-                std::move(e[1]), FileStat::decode(e[2]), std::move(e[3]), {}};
+            FileRecord record{std::string(e[1]),
+                              FileStat::decode(e[2]),
+                              std::string(e[3]),
+                              {}};
             std::memcpy(record.digest.data(), e[4].data(), e[4].size());
             result.add_record(record);
         } else if (e.size() == 4 && e[0] == "d") {
-            result.add_record(DirRecord{std::move(e[1]), FileStat::decode(e[2]),
-                                        std::move(e[3])});
+            // Serialized manifests hold unique directories; the index is
+            // only built if another directory is added later.
+            result.dirs_.push_back(DirRecord{
+                std::string(e[1]), FileStat::decode(e[2]), std::string(e[3])});
         } else {
             throw Error("invalid manifest entry");
         }
@@ -343,13 +375,24 @@ void Manifest::add_record(const FileRecord &record) {
     files_.push_back(record);
 }
 
+void Manifest::index_dirs() {
+    if (!dirs_indexed_) {
+        for (const auto &d : dirs_) {
+            dir_paths_.insert(d.path);
+        }
+        dirs_indexed_ = true;
+    }
+}
+
 void Manifest::add_record(const DirRecord &record) {
+    index_dirs();
     if (dir_paths_.insert(record.path).second) {
         dirs_.push_back(record);
     }
 }
 
 void Manifest::add_directory(const fs::path &path) {
+    index_dirs();
     auto p = cxx::absolute(path).string();
     if (!dir_paths_.contains(p)) {
         add_record(DirRecord{p, file_stat(p), link_fingerprint(p)});
@@ -364,6 +407,7 @@ void Manifest::clear_files() {
 void Manifest::clear_dirs() {
     dirs_.clear();
     dir_paths_.clear();
+    dirs_indexed_ = true;
 }
 
 void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {

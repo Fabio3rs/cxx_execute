@@ -247,6 +247,10 @@ class Manifest {
     // Path -> index of the first record for it.
     std::unordered_map<std::string, std::size_t> file_index_;
     std::unordered_set<std::string> dir_paths_;
+    // False after parse(): built on the first directory addition.
+    bool dirs_indexed_ = true;
+
+    void index_dirs();
 };
 
 Strings dependencies(std::string_view contents);
