@@ -8,7 +8,8 @@ namespace cxx {
 FileStat to_file_stat(const struct stat &status);
 
 // Opens for reading with O_CLOEXEC; value < 0 on failure (errno set).
-Fd open_read(const fs::path &path);
+// flags: added to O_RDONLY | O_CLOEXEC | O_NOCTTY.
+Fd open_read(const fs::path &path, int flags = 0);
 
 // Calls sink(data, size) for each chunk read from fd; false on a read error.
 bool read_chunks(int fd,

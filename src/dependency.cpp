@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fcntl.h>
 #include <optional>
 #include <sstream>
 #include <sys/stat.h>
@@ -146,7 +147,9 @@ std::optional<Digest> hash_file(const std::string &path) {
 } // namespace
 
 FileRecord inspect_file(const std::string &path, std::string *contents) {
-    Fd fd = open_read(path);
+    // O_NONBLOCK: a FIFO is rejected below instead of blocking the open
+    // until some writer appears. It does not affect regular files.
+    Fd fd = open_read(path, O_NONBLOCK);
     struct stat before{};
     if (fd.value < 0 || ::fstat(fd.value, &before) != 0 ||
         !S_ISREG(before.st_mode)) {

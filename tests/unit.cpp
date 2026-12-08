@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <iostream>
+#include <sys/stat.h>
 
 namespace {
 void require(bool condition, const char *message) {
@@ -199,6 +200,20 @@ int main() {
             Manifest reuse;
             reuse.add_file(header, nullptr, &m);
             require(reuse.files() == m.files(), "known digest reused");
+        }
+
+        {
+            // A FIFO dependency (no writer) is rejected, not waited on.
+            auto fifo = root / "first/fifo.hpp";
+            require(::mkfifo(fifo.c_str(), 0600) == 0, "mkfifo");
+            Manifest m;
+            failed = false;
+            try {
+                m.add_file(fifo);
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed, "FIFO dependency accepted");
         }
 
         {

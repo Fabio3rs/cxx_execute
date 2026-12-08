@@ -40,10 +40,10 @@ std::string env(std::string_view name) {
 
 // Descriptors are close-on-exec: a subprocess spawned concurrently by another
 // thread must not inherit them (std::ifstream does not set O_CLOEXEC).
-Fd open_read(const fs::path &path) {
+Fd open_read(const fs::path &path, int flags) {
     Fd fd;
     do {
-        fd = Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY));
+        fd = Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | flags));
     } while (fd.value < 0 && errno == EINTR);
     return fd;
 }
