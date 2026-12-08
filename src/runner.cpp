@@ -438,8 +438,10 @@ int run(int argc, char **argv) {
 
         log.timing("Dependency validation + publication", begin);
         pch.lease.reset();
+        begin = Clock::now();
         fs::remove_all(temp.path); // exec does not run C++ destructors.
         cache.clean(o.cache_limit, false, log);
+        log.timing("Cache cleanup", begin);
         log.message("Executing...");
         log.report();
         execute(fd.value, program);
