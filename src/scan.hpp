@@ -164,8 +164,7 @@ class Scanner {
 
     Strings flags_for(const ScanRequest &request) const;
     ScanBackend select(const ScanRequest &request, std::string_view text);
-    std::string cache_identity(const ScanRequest &request,
-                               ScanBackend backend);
+    std::string cache_identity(const ScanRequest &request, ScanBackend backend);
     DependencyScanResult run(const ScanRequest &request, ScanBackend backend,
                              const std::string &text,
                              const ClangBatchEntry *prefetched = nullptr);

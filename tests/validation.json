@@ -9,20 +9,24 @@
   "ctest": {
     "command": "ctest --test-dir build-gxx14 && ctest --test-dir build-clang23",
     "unit": "passed",
+    "scan": "passed",
     "process": "passed",
-    "integration_cases": 35,
+    "integration_cases": 36,
     "integration": "passed on both builds",
-    "skipped": 0,
-    "elapsed_seconds": 65
+    "scan_integration_cases": 12,
+    "scan_integration": "passed on both builds; 1 skip: GLM not installed (no pkg-config module), the other 7 installed libraries resolved, compiled and ran",
+    "skipped": 1,
+    "elapsed_seconds": 71
   },
   "ptrace": "strace integration passed via NativeLab: one launcher execve and one binary execveat, no compiler execution on cache hit",
-  "sanitizers": "unit and process tests passed under TSan and ASan+UBSan; integration (35 cases) passed under ASan+UBSan (262 s)",
-  "format": "clang-format --dry-run --Werror passes except the shebang line of benchmarks/profile_cache.cpp (clang-format cannot express it)",
+  "sanitizers": "all five suites (unit, scan, process, integration 36 cases, scan_integration 12 cases) passed under ASan+UBSan (300 s) and under TSan (270 s); 6 concurrent dpkg index builds left an index passing integrity_check without duplicates",
+  "format": "clang-format --dry-run --Werror passes on src/, include/ and the unit tests; the C++ scripts differ only in their shebang line (clang-format cannot express it)",
   "tidy": "clang-analyzer, bugprone, performance and concurrency checks over src/: one actionable finding (sigprocmask in a multithreaded process) fixed; remaining are intentional (empty catch with comments, MT-safe strerror on glibc >= 2.32, signed bitwise on mode masks)",
   "benchmarks": [
     "benchmarks/results.json",
     "benchmarks/flags-results.json",
     "benchmarks/goal1-before.json",
-    "benchmarks/goal1-after.json"
+    "benchmarks/goal1-after.json",
+    "benchmarks/goal2-results.json"
   ]
 }
