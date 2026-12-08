@@ -1,4 +1,5 @@
 #include "packages.hpp"
+#include "dpkg_index.hpp"
 #include "internal.hpp"
 #include "json.hpp"
 #include <algorithm>
@@ -40,8 +41,8 @@ std::string join(const Strings &list, std::string_view separator = " ") {
 
 class DpkgBackend final : public PackageOwnerBackend {
   public:
-    DpkgBackend(Log &log, ExecutionPolicy policy)
-        : log_(log), policy_(policy) {}
+    DpkgBackend(fs::path cache_root, Log &log, ExecutionPolicy policy)
+        : cache_root_(std::move(cache_root)), log_(log), policy_(policy) {}
 
     std::string_view name() const override { return "dpkg"; }
 
@@ -50,10 +51,36 @@ class DpkgBackend final : public PackageOwnerBackend {
         return fs::is_directory(info_, ec) && fs::exists(status_, ec);
     }
 
+    // Through the SQLite index of the file lists when it is available
+    // (brought up to date first); otherwise the lists are searched.
+    std::vector<OwnedFile> owners(std::string_view suffix) override {
+        if (auto *index = this->index()) {
+            std::vector<OwnedFile> out;
+            for (auto &f : index->owners(suffix)) {
+                out.push_back({std::move(f.package), std::move(f.path)});
+            }
+            return out;
+        }
+        return scan_lists(suffix);
+    }
+
+    std::string refresh() override {
+        auto *index = this->index();
+        if (index == nullptr) {
+            return "dpkg: no index (file lists are searched directly)";
+        }
+        last_refresh_ = index->refresh(true);
+        return "dpkg index: " + std::to_string(last_refresh_.lists) +
+               " package lists, " + std::to_string(last_refresh_.read) +
+               " read, " + std::to_string(last_refresh_.removed) +
+               " removed, " + std::to_string(last_refresh_.rows) +
+               " paths added";
+    }
+
     // The file lists dpkg-query -S reads, searched directly: dpkg-query
     // matches its glob against every line of every list (1.1-1.8 s per
     // query here), while a substring search takes a fraction of that.
-    std::vector<OwnedFile> owners(std::string_view suffix) override {
+    std::vector<OwnedFile> scan_lists(std::string_view suffix) {
         std::vector<fs::path> lists;
         std::error_code ec;
         for (fs::directory_iterator it(info_, ec), end; !ec && it != end;
@@ -114,10 +141,36 @@ class DpkgBackend final : public PackageOwnerBackend {
     }
 
   private:
+    fs::path cache_root_;
     Log &log_;
     ExecutionPolicy policy_;
+    bool index_opened_ = false;
+    std::unique_ptr<DpkgIndex> index_;
+    DpkgIndex::Refresh last_refresh_;
     fs::path info_ = dpkg_admindir() / "info";
     fs::path status_ = dpkg_admindir() / "status";
+
+    // Opened and refreshed once per process. CXX_EXECUTE_DPKG_INDEX=0
+    // selects the direct search (diagnostics and benchmarks).
+    DpkgIndex *index() {
+        if (!index_opened_) {
+            index_opened_ = true;
+            if (env("CXX_EXECUTE_DPKG_INDEX") != "0") {
+                index_ = DpkgIndex::open(cache_root_, info_.parent_path(), log_,
+                                         policy_);
+            }
+            if (index_) {
+                try {
+                    last_refresh_ = index_->refresh();
+                } catch (const Error &e) {
+                    log_.message("dpkg index not usable: " +
+                                 std::string(e.what()));
+                    index_.reset();
+                }
+            }
+        }
+        return index_.get();
+    }
 
     static bool safe_list(const fs::path &path) {
         std::error_code ec;
@@ -163,9 +216,9 @@ class UnavailableBackend final : public PackageOwnerBackend {
 };
 } // namespace
 
-std::unique_ptr<PackageOwnerBackend> dpkg_backend(Cache & /*cache*/, Log &log,
+std::unique_ptr<PackageOwnerBackend> dpkg_backend(Cache &cache, Log &log,
                                                   ExecutionPolicy policy) {
-    return std::make_unique<DpkgBackend>(log, policy);
+    return std::make_unique<DpkgBackend>(cache.root, log, policy);
 }
 
 std::unique_ptr<PackageOwnerBackend> rpm_backend() {
@@ -708,8 +761,9 @@ PackageResolver::MissingOutcome PackageResolver::resolve_missing(
     return outcome;
 }
 
-void PackageResolver::refresh() {
+std::string PackageResolver::refresh() {
     ArtifactStore::global(cache_).remove_kind(ArtifactKind::PackageResolution);
+    return owners_->available() ? owners_->refresh() : std::string();
 }
 
 int packages_command(const Options &o) {
@@ -746,8 +800,11 @@ int packages_command(const Options &o) {
         if (!arguments.empty()) {
             throw Error("packages refresh takes no arguments", 2);
         }
-        resolver.refresh();
+        auto summary = resolver.refresh();
         std::cout << "package resolutions cleared\n";
+        if (!summary.empty()) {
+            std::cout << summary << "\n";
+        }
         return 0;
     } else {
         throw Error("packages: expected find, resolve or refresh", 2);

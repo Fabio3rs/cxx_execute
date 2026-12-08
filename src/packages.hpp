@@ -56,6 +56,8 @@ class PackageOwnerBackend {
     virtual Strings files(const std::string &package) = 0;
     // Files and directories whose change invalidates answers.
     virtual Strings database_files() const = 0;
+    // Brings any index the backend keeps up to date; a summary line.
+    virtual std::string refresh() { return {}; }
     // The database records describing one package (its file list).
     virtual Strings package_records(const std::string &package) const = 0;
 };
@@ -92,7 +94,7 @@ class PackageResolver {
             &rescan);
 
     // Drops cached resolutions and refreshes package indexes.
-    void refresh();
+    std::string refresh();
     PackageOwnerBackend *owner_backend();
 
   private:

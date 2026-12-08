@@ -112,13 +112,19 @@ struct Packages {
         return p;
     }
 
+    // Like dpkg: the list is replaced and the status file rewritten.
     void owns(const std::string &package, const Args &files) {
         std::string list;
         for (const auto &f : files) {
             list += f + "\n";
         }
-        write(admin / "info" / (package + ".list"), list);
+        auto path = admin / "info" / (package + ".list");
+        write(path.string() + "-new", list);
+        fs::rename(path.string() + "-new", path);
+        write(admin / "status", "Package: " + package + "\n" +
+                                    std::to_string(++operations) + "\n");
     }
+    unsigned operations = 0;
 
     void library(const std::string &compiler, const std::string &name,
                  const std::string &code, bool shared, Args flags = {}) {
@@ -632,6 +638,27 @@ int main(){}
                        p.env)
                      .out,
                  "\"confidence\":\"inconclusive\"");
+
+             // The SQLite index and the direct search of the lists agree.
+             auto direct = p.env;
+             direct["CXX_EXECUTE_DPKG_INDEX"] = "0";
+             for (const auto *h : {"two/two.h", "three/three.h"}) {
+                 auto indexed = f.cli(
+                     {"packages", "find", "--no-scan-cache", h}, 1, p.env);
+                 auto searched = f.cli(
+                     {"packages", "find", "--no-scan-cache", h}, 1, direct);
+                 require(indexed.out == searched.out,
+                         indexed.out + "\nvs\n" + searched.out);
+             }
+             // A package installed later is found (incremental refresh).
+             auto late = p.header("include/late/late/late.h", "\n");
+             auto late_pc =
+                 p.module("cxxlate", "Cflags: -I${includedir}/late\n");
+             p.owns("liblate-dev", {late.string(), late_pc.string()});
+             contains(f.cli({"packages", "find", "late/late.h"}, 0, p.env).out,
+                      "module: cxxlate 1.2.3");
+             auto refreshed = f.cli({"packages", "refresh"}, 0, p.env);
+             contains(refreshed.out, "dpkg index: 6 package lists, 0 read");
 
              // Missing includes: resolved, then re-scanned until stable.
              auto main = f.file("use.cpp", "#include <foo/foo.h>\n#include "
