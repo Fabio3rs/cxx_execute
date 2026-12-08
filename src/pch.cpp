@@ -172,12 +172,15 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
 
     auto temporary = directory / ("artifact-" + std::to_string(::getpid()));
     auto depfile = directory / ("deps-" + std::to_string(::getpid()));
-    auto args = compiler.command;
-    append(args, compiler.compile_flags);
-    append(args, backend.build_flags);
-    append(args, {"-x", "c++-header", pch.header.string(), "-MD", "-MF",
-                  depfile.string(), "-MT", "cxx_execute_pch", "-o",
-                  temporary.string()});
+    CompilerInvocation invocation{
+        compiler.command,
+        compiler.compile_flags,
+        {"-x", "c++-header", pch.header.string()},
+        DependencyScanner::compile_arguments(depfile, "cxx_execute_pch"),
+        {},
+        temporary};
+    append(invocation.flags, backend.build_flags);
+    const auto args = invocation.arguments();
 
     timespec construction_start{};
     ::clock_gettime(CLOCK_REALTIME, &construction_start);
@@ -193,7 +196,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     }
 
     try {
-        auto deps = dependencies(read_file(depfile));
+        auto deps = DependencyScanner::read(depfile);
         const auto observed = observed_directories(pch.manifest);
         std::unordered_map<std::string, std::string> parent_links;
         std::string contents;

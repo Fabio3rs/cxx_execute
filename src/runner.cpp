@@ -280,18 +280,23 @@ int run(int argc, char **argv) {
 
         timespec compile_start{};
         ::clock_gettime(CLOCK_REALTIME, &compile_start);
-        auto args = compiler.command;
-        append(args, consuming_flags(compiler, pch));
-        append(args, pch.use_flags);
-        append(args, {input.string(), "-MD", "-MF", depfile.string(), "-MT",
-                      "cxx_execute_object"});
-        append(args, o.flags.ld);
-        append(args, o.flags.libs);
-        if (compiler.link_dependencies()) {
-            append(args,
-                   {"-Xlinker", "--dependency-file=" + linkdeps.string()});
-        }
-        append(args, {"-o", output.string()});
+        // Only the PCH arguments change if the PCH is rebuilt below.
+        auto invocation = [&] {
+            CompilerInvocation out{compiler.command,
+                                   consuming_flags(compiler, pch),
+                                   {input.string()},
+                                   DependencyScanner::compile_arguments(
+                                       depfile, "cxx_execute_object"),
+                                   o.flags.ld,
+                                   output};
+            append(out.flags, pch.use_flags);
+            append(out.link, o.flags.libs);
+            if (compiler.link_dependencies()) {
+                append(out.link, DependencyScanner::link_arguments(linkdeps));
+            }
+            return out.arguments();
+        };
+        auto args = invocation();
 
         log.message("Compiling...");
         begin = Clock::now();
@@ -309,19 +314,7 @@ int run(int argc, char **argv) {
                 pch = prepare_pch(o, compiler, cache, log,
                                   temp.path / "scratch", true);
                 recovered = true;
-                // Replace only the PCH arguments, preserving all flag ordering.
-                args = compiler.command;
-                append(args, consuming_flags(compiler, pch));
-                append(args, pch.use_flags);
-                append(args, {input.string(), "-MD", "-MF", depfile.string(),
-                              "-MT", "cxx_execute_object"});
-                append(args, o.flags.ld);
-                append(args, o.flags.libs);
-                if (compiler.link_dependencies()) {
-                    append(args, {"-Xlinker",
-                                  "--dependency-file=" + linkdeps.string()});
-                }
-                append(args, {"-o", output.string()});
+                args = invocation();
                 begin = Clock::now();
                 result = process(args, temp.path / "scratch");
                 log.timing("Compilation retry", begin);
@@ -344,7 +337,7 @@ int run(int argc, char **argv) {
                 const auto observed = observed_directories(manifest);
                 ParentLinks parent_link;
                 std::string contents;
-                for (const auto &path : dependencies(read_file(depfile))) {
+                for (const auto &path : DependencyScanner::read(depfile)) {
                     if (within(path, cache.root)) {
                         continue;
                     }
@@ -368,7 +361,7 @@ int run(int argc, char **argv) {
                     }
                 }
 
-                for (const auto &path : dependencies(read_file(linkdeps))) {
+                for (const auto &path : DependencyScanner::read(linkdeps)) {
                     if (within(path, temp.path)) {
                         continue;
                     }

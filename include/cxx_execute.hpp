@@ -328,6 +328,35 @@ Compiler discover(const Options &options, Cache &cache, Log &log,
 std::string environment_identity();
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
+// Discovers the files a compilation and a link read. This implementation
+// costs no extra process: the compiler and the linker write dependency files
+// while they run (-MD, --dependency-file). A scanning step that must run
+// before compilation (P1689 / clang-scan-deps, to order module builds) is a
+// separate implementation of the same role; nothing requires one today.
+struct DependencyScanner {
+    // Arguments that make the compilation write its dependencies.
+    static Strings compile_arguments(const fs::path &depfile,
+                                     std::string_view target);
+    // Arguments that make the link write its dependencies (GNU ld, lld).
+    static Strings link_arguments(const fs::path &depfile);
+    // The dependencies recorded in a depfile written by either.
+    static Strings read(const fs::path &depfile);
+};
+
+// One compiler command, assembled from its parts in a fixed order:
+// driver, compilation flags, inputs, dependency reporting, link flags,
+// output.
+struct CompilerInvocation {
+    Strings driver;
+    Strings flags;
+    Strings inputs;
+    Strings dependencies;
+    Strings link;
+    fs::path output;
+
+    Strings arguments() const;
+};
+
 // Every kind of artifact the launcher builds or will build. Only
 // PrecompiledHeader and Executable are produced today; the others fix their
 // storage location and identity rules ahead of object/module builds.

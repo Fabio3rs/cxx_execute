@@ -589,4 +589,29 @@ bool volatile_source(std::string_view contents, bool system) {
     return false;
 }
 
+Strings DependencyScanner::compile_arguments(const fs::path &depfile,
+                                             std::string_view target) {
+    return {"-MD", "-MF", depfile.string(), "-MT", std::string(target)};
+}
+
+Strings DependencyScanner::link_arguments(const fs::path &depfile) {
+    return {"-Xlinker", "--dependency-file=" + depfile.string()};
+}
+
+Strings DependencyScanner::read(const fs::path &depfile) {
+    return dependencies(read_file(depfile));
+}
+
+Strings CompilerInvocation::arguments() const {
+    Strings out = driver;
+    append(out, flags);
+    append(out, inputs);
+    append(out, dependencies);
+    append(out, link);
+    if (!output.empty()) {
+        append(out, {"-o", output.string()});
+    }
+    return out;
+}
+
 } // namespace cxx
