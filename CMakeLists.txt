@@ -40,6 +40,10 @@ if(ENABLE_TESTS)
   target_link_libraries(unit_tests PRIVATE cxx_execute_lib)
   add_test(NAME unit COMMAND unit_tests)
 
+  add_executable(process_tests tests/process_test.cpp)
+  target_link_libraries(process_tests PRIVATE cxx_execute_lib)
+  add_test(NAME process COMMAND process_tests)
+
   add_test(NAME integration COMMAND ${CMAKE_COMMAND} -E env
     "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
     "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"

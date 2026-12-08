@@ -78,12 +78,24 @@ struct Lock {
     Lock(const fs::path &path, bool exclusive = true, bool wait = true);
 };
 
+struct ProcessSpec {
+    Strings args;
+    fs::path scratch;
+    bool merge_output = true;
+};
+
 struct Result {
     int code = 0;
     std::string output;
+    std::string stderr_output;
+    bool canceled = false;
 };
 
 Result process(const Strings &args, const fs::path &scratch = {});
+Result process(const ProcessSpec &spec);
+std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
+                                  unsigned max_concurrent = 0,
+                                  bool stop_on_failure = false);
 [[noreturn]] void execute(int fd, const Strings &args);
 void install_signals();
 void check_interrupted();
