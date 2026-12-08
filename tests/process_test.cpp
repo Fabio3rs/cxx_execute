@@ -1,9 +1,11 @@
 #include "cxx_execute.hpp"
+#include <atomic>
 #include <csignal>
 #include <fcntl.h>
 #include <iostream>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -19,10 +21,10 @@ int main() {
     try {
         // 1. Separate stdout and stderr capture.
         {
-            auto r = process(ProcessSpec{
-                {"/bin/sh", "-c", "echo out_msg; echo err_msg >&2"},
-                {},
-                false});
+            auto r = process(
+                ProcessSpec{{"/bin/sh", "-c", "echo out_msg; echo err_msg >&2"},
+                            {},
+                            false});
             require(r.code == 0, "separate streams exit code");
             require(r.output == "out_msg\n", "stdout mismatch");
             require(r.stderr_output == "err_msg\n", "stderr mismatch");
@@ -49,8 +51,8 @@ int main() {
             for (int i = 0; i < 6; ++i) {
                 specs.push_back(
                     ProcessSpec{{"/bin/sh", "-c",
-                                 "echo item_" + std::to_string(i) +
-                                     "; exit " + std::to_string(i % 3)},
+                                 "echo item_" + std::to_string(i) + "; exit " +
+                                     std::to_string(i % 3)},
                                 {},
                                 true});
             }
@@ -58,8 +60,7 @@ int main() {
             require(results.size() == 6, "concurrent result count");
             for (int i = 0; i < 6; ++i) {
                 require(results[i].code == (i % 3), "concurrent exit code");
-                require(results[i].output ==
-                            "item_" + std::to_string(i) + "\n",
+                require(results[i].output == "item_" + std::to_string(i) + "\n",
                         "concurrent output");
             }
         }
@@ -101,9 +102,9 @@ int main() {
         {
             mode_t orig = ::umask(0022);
             TempDir scratch(fs::temp_directory_path());
-            auto r = process(
-                {"/bin/sh", "-c", "umask; printf '%s' \"$TMPDIR\""},
-                scratch.path);
+            auto r =
+                process({"/bin/sh", "-c", "umask; printf '%s' \"$TMPDIR\""},
+                        scratch.path);
             mode_t after = ::umask(orig);
             require(after == 0022, "parent umask must be preserved");
             require(r.code == 0, "umask/tmpdir child exit code");
@@ -152,10 +153,9 @@ int main() {
                     ::_exit(0);
                 }
                 try {
-                    run_processes(
-                        {{{"/bin/sh", "-c", "sleep 10"}, {}, true},
-                         {{"/bin/sh", "-c", "sleep 10"}, {}, true}},
-                        2, false);
+                    run_processes({{{"/bin/sh", "-c", "sleep 10"}, {}, true},
+                                   {{"/bin/sh", "-c", "sleep 10"}, {}, true}},
+                                  2, false);
                 } catch (const Error &e) {
                     int kstat = 0;
                     ::waitpid(killer, &kstat, 0);
@@ -167,6 +167,176 @@ int main() {
             require(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
                         WEXITSTATUS(status) == 0,
                     "signal forwarding test failed");
+        }
+
+        // 9. Independent callers on several threads share the process table,
+        // the signal registry and the umask critical section.
+        {
+            std::vector<std::thread> threads;
+            std::atomic<int> failures{0};
+            for (int t = 0; t < 8; ++t) {
+                threads.emplace_back([t, &failures] {
+                    for (int round = 0; round < 5; ++round) {
+                        std::vector<ProcessSpec> specs;
+                        for (int i = 0; i < 4; ++i) {
+                            specs.push_back(
+                                {{"/bin/sh", "-c",
+                                  "echo " + std::to_string(t) + "-" +
+                                      std::to_string(i) + "; exit " +
+                                      std::to_string(i)},
+                                 {},
+                                 true});
+                        }
+                        auto results = run_processes(specs, 2, false);
+                        for (int i = 0; i < 4; ++i) {
+                            if (results[i].code != i ||
+                                results[i].output != std::to_string(t) + "-" +
+                                                         std::to_string(i) +
+                                                         "\n") {
+                                ++failures;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto &thread : threads) {
+                thread.join();
+            }
+            require(failures == 0, "concurrent callers mixed results");
+        }
+
+        // 10. Children inherit only stdin/stdout/stderr, even while another
+        // thread keeps opening launcher files.
+        {
+            TempDir scratch(fs::temp_directory_path());
+            write_file(scratch.path / "data", std::string(4096, 'x'));
+            Lock lock(scratch.path / "held.lock");
+            // Simulates a descriptor inherited from whatever started the
+            // launcher; compilers must not receive it either.
+            Fd inherited(::open("/dev/null", O_RDONLY));
+            require(inherited.value > STDERR_FILENO, "inherited descriptor");
+            std::atomic<bool> stop{false};
+            std::thread reader([&] {
+                while (!stop) {
+                    (void)read_file(scratch.path / "data");
+                    (void)file_hash(scratch.path / "data");
+                }
+            });
+            bool isolated = true;
+            for (int i = 0; i < 100 && isolated; ++i) {
+                auto r = process({"/bin/sh", "-c", "ls /proc/$$/fd"});
+                isolated = r.code == 0 && r.output == "0\n1\n2\n";
+            }
+            stop = true;
+            reader.join();
+            require(isolated, "launcher descriptor leaked into a child");
+        }
+
+        // 11. A child that closes its streams and keeps running must not stall
+        // the draining of a sibling producing large output.
+        {
+            auto start = Clock::now();
+            auto results = run_processes(
+                {{{"/bin/sh", "-c", "exec >&- 2>&-; sleep 1; exit 3"},
+                  {},
+                  true},
+                 {{"/bin/sh", "-c",
+                   "i=0; while [ $i -lt 20000 ]; do echo "
+                   "'0123456789012345678901234567890123456789'; i=$((i+1)); "
+                   "done"},
+                  {},
+                  true}},
+                2, false);
+            auto elapsed_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - start)
+                    .count();
+            require(results[0].code == 3, "closed-stream child status");
+            require(results[1].code == 0 && results[1].output.size() == 820000,
+                    "sibling output incomplete");
+            require(elapsed_ms < 5000.0, "closed-stream child stalled others");
+        }
+
+        // 12. A spawn failure after other children started kills and reaps
+        // them before the exception propagates.
+        {
+            auto start = Clock::now();
+            bool threw = false;
+            try {
+                // A single argument above MAX_ARG_STRLEN fails with E2BIG.
+                run_processes(
+                    {{{"/bin/sh", "-c", "sleep 10"}, {}, true},
+                     {{"/bin/echo", std::string(200000, 'a')}, {}, true}},
+                    2, false);
+            } catch (const Error &) {
+                threw = true;
+            }
+            auto elapsed_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - start)
+                    .count();
+            require(threw, "spawn failure must throw");
+            require(elapsed_ms < 3000.0, "running sibling not killed");
+            errno = 0;
+            require(::waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD,
+                    "sibling left unreaped after spawn failure");
+        }
+
+        // 13. Exit statuses and terminating signals are preserved.
+        {
+            auto results =
+                run_processes({{{"/bin/sh", "-c", "exit 255"}, {}, true},
+                               {{"/bin/sh", "-c", "kill -TERM $$"}, {}, true},
+                               {{"/bin/sh", "-c", "kill -KILL $$"}, {}, true}},
+                              0, false);
+            require(results[0].code == 255, "exit status 255");
+            require(results[1].code == 128 + SIGTERM, "SIGTERM status");
+            require(results[2].code == 128 + SIGKILL, "SIGKILL status");
+            require(!results[1].canceled, "self-signal is not a cancellation");
+        }
+
+        // 14. An interrupt reaches every child's process group, including
+        // grandchildren, and stops queued work.
+        {
+            pid_t pid = ::fork();
+            require(pid >= 0, "fork for group cancellation test");
+            if (pid == 0) {
+                install_signals();
+                pid_t self = ::getpid();
+                pid_t killer = ::fork();
+                if (killer == 0) {
+                    ::usleep(200000);
+                    // Not SIGINT: POSIX shells start background jobs with
+                    // SIGINT ignored, so forwarding it would not end them.
+                    ::kill(self, SIGTERM);
+                    ::_exit(0);
+                }
+                auto start = Clock::now();
+                std::vector<ProcessSpec> specs;
+                for (int i = 0; i < 6; ++i) {
+                    specs.push_back(
+                        {{"/bin/sh", "-c", "sleep 10 & sleep 10; wait"},
+                         {},
+                         true});
+                }
+                int code = 1;
+                try {
+                    run_processes(specs, 4, false);
+                } catch (const Error &e) {
+                    auto ms = std::chrono::duration<double, std::milli>(
+                                  Clock::now() - start)
+                                  .count();
+                    code = (e.code == 128 + SIGTERM && ms < 3000.0) ? 0 : 2;
+                }
+                ::waitpid(killer, nullptr, 0);
+                errno = 0;
+                if (::waitpid(-1, nullptr, WNOHANG) >= 0 || errno != ECHILD) {
+                    code = 3;
+                }
+                ::_exit(code);
+            }
+            int status = 0;
+            require(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                        WEXITSTATUS(status) == 0,
+                    "group cancellation test failed");
         }
 
         std::cout << "All process tests passed.\n";

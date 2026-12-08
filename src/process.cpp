@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -125,8 +126,70 @@ struct ActiveChild {
     pid_t pid = -1;
     Fd stdout_fd;
     Fd stderr_fd;
+    // Readable once the child exits (Linux 5.3+). Without it, exited children
+    // are detected by WNOHANG polling; a blocking waitpid() would stop the
+    // draining of the other children's pipes.
+    Fd pidfd;
     bool merge_output = true;
     bool signal_sent = false;
+    bool exited = false;
+    int status = 0;
+
+    bool streams_open() const {
+        return stdout_fd.value >= 0 || stderr_fd.value >= 0;
+    }
+};
+
+Fd open_pidfd(pid_t pid) {
+#ifdef SYS_pidfd_open
+    // The child is not reaped yet, so its PID cannot have been reused.
+    return Fd(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U)));
+#else
+    (void)pid;
+    return Fd();
+#endif
+}
+
+// Returns true once the child has been reaped.
+bool reap(ActiveChild &child, bool block) {
+    if (child.exited) {
+        return true;
+    }
+    for (;;) {
+        pid_t r = ::waitpid(child.pid, &child.status, block ? 0 : WNOHANG);
+        if (r == child.pid) {
+            child.exited = true;
+            child.pidfd = Fd();
+            {
+                std::lock_guard<std::mutex> lock(spawn_mutex);
+                unregister_pgid(child.pid);
+            }
+            return true;
+        }
+        if (r == 0) {
+            return false;
+        }
+        if (errno != EINTR) {
+            throw Error("waitpid failed");
+        }
+    }
+}
+
+// Kills and reaps children that would otherwise outlive an exception.
+struct ChildReaper {
+    std::vector<ActiveChild> &active;
+
+    ~ChildReaper() {
+        for (auto &child : active) {
+            if (!child.exited && child.pid > 0) {
+                ::kill(-child.pid, SIGKILL);
+                try {
+                    reap(child, true);
+                } catch (...) {
+                }
+            }
+        }
+    }
 };
 
 bool drain_fd(int fd, std::string &target) {
@@ -153,8 +216,8 @@ bool drain_fd(int fd, std::string &target) {
 // Spawn a single child process safely using posix_spawnp (no fork/unsafe calls
 // in multithreaded contexts). Temporarily sets umask(0077) under spawn_mutex so
 // compiler outputs remain private while preserving the caller's umask.
-bool spawn_child(const ProcessSpec &spec, std::size_t index,
-                 ActiveChild &child, Result &immediate_result) {
+bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
+                 Result &immediate_result) {
     if (spec.args.empty()) {
         throw Error("empty subprocess command");
     }
@@ -176,12 +239,21 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index,
                                            "/dev/null", O_RDONLY, 0) != 0 ||
         ::posix_spawn_file_actions_adddup2(&actions.actions, out_write.value,
                                            STDOUT_FILENO) != 0 ||
-        ::posix_spawn_file_actions_adddup2(
-            &actions.actions,
-            spec.merge_output ? out_write.value : err_write.value,
-            STDERR_FILENO) != 0) {
+        ::posix_spawn_file_actions_adddup2(&actions.actions,
+                                           spec.merge_output ? out_write.value
+                                                             : err_write.value,
+                                           STDERR_FILENO) != 0) {
         throw Error("cannot configure subprocess descriptors");
     }
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
+    // Compilers receive only stdin/stdout/stderr: descriptors inherited by
+    // the launcher (e.g. from a build tool) are not part of their inputs.
+    // The final program, started by execute(), keeps them.
+    if (::posix_spawn_file_actions_addclosefrom_np(&actions.actions,
+                                                   STDERR_FILENO + 1) != 0) {
+        throw Error("cannot configure subprocess descriptors");
+    }
+#endif
 
     short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
     if (signals_installed) {
@@ -249,8 +321,7 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index,
 
     if (rc != 0) {
         if (rc == ENOENT || rc == ENOTDIR || rc == EACCES || rc == ENOEXEC) {
-            immediate_result.code =
-                (rc == ENOENT || rc == ENOTDIR) ? 127 : 126;
+            immediate_result.code = (rc == ENOENT || rc == ENOTDIR) ? 127 : 126;
             const std::string msg =
                 "cxx_execute: cannot execute compiler or helper\n";
             if (spec.merge_output) {
@@ -271,6 +342,7 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index,
     child.pid = pid;
     child.stdout_fd = std::move(out_read);
     child.stderr_fd = std::move(err_read);
+    child.pidfd = open_pidfd(pid);
     child.merge_output = spec.merge_output;
     return true;
 }
@@ -313,19 +385,23 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
 
     std::vector<ActiveChild> active;
     active.reserve(std::min(limit, specs.size()));
+    ChildReaper reaper{active};
     std::size_t next_index = 0;
     std::size_t completed = 0;
     bool cancel_all = false;
 
     auto terminate_active = [&](int sig) {
         for (auto &child : active) {
-            if (!child.signal_sent && child.pid > 0) {
+            if (!child.signal_sent && !child.exited && child.pid > 0) {
                 ::kill(-child.pid, sig);
                 child.signal_sent = true;
             }
         }
     };
 
+    std::vector<pollfd> pfds;
+    // {active index, 0 = stdout, 1 = stderr, 2 = pidfd}
+    std::vector<std::pair<std::size_t, int>> pfd_map;
     while (completed < specs.size()) {
         while (active.size() < limit && next_index < specs.size() &&
                !cancel_all && interrupted == 0) {
@@ -341,12 +417,13 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
             }
         }
 
-        if (interrupted != 0) {
-            terminate_active(interrupted);
-        } else if (cancel_all) {
-            terminate_active(SIGTERM);
+        if (interrupted != 0 || cancel_all) {
+            const int sig = interrupted != 0 ? interrupted : SIGTERM;
+            terminate_active(sig);
+            // Queued work never starts; counting it as complete is required
+            // for the loop to finish once the active children are reaped.
             while (next_index < specs.size()) {
-                results[next_index].code = 128 + SIGTERM;
+                results[next_index].code = 128 + sig;
                 results[next_index].canceled = true;
                 ++next_index;
                 ++completed;
@@ -357,70 +434,67 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
             continue;
         }
 
-        std::vector<pollfd> pfds;
-        std::vector<std::pair<std::size_t, bool>> pfd_map; // {active_idx, is_err}
-        pfds.reserve(active.size() * 2);
-        pfd_map.reserve(active.size() * 2);
-
+        pfds.clear();
+        pfd_map.clear();
+        bool needs_polling = false;
         for (std::size_t i = 0; i < active.size(); ++i) {
-            if (active[i].stdout_fd.value >= 0) {
-                pfds.push_back({active[i].stdout_fd.value, POLLIN, 0});
-                pfd_map.emplace_back(i, false);
+            auto &child = active[i];
+            if (child.stdout_fd.value >= 0) {
+                pfds.push_back({child.stdout_fd.value, POLLIN, 0});
+                pfd_map.emplace_back(i, 0);
             }
-            if (active[i].stderr_fd.value >= 0) {
-                pfds.push_back({active[i].stderr_fd.value, POLLIN, 0});
-                pfd_map.emplace_back(i, true);
+            if (child.stderr_fd.value >= 0) {
+                pfds.push_back({child.stderr_fd.value, POLLIN, 0});
+                pfd_map.emplace_back(i, 1);
+            }
+            if (!child.exited && child.pidfd.value >= 0) {
+                pfds.push_back({child.pidfd.value, POLLIN, 0});
+                pfd_map.emplace_back(i, 2);
+            } else if (!child.exited && !child.streams_open()) {
+                needs_polling = true;
             }
         }
 
-        if (!pfds.empty()) {
-            int ready = ::poll(pfds.data(), pfds.size(), 100);
-            if (ready < 0 && errno != EINTR) {
-                throw Error("poll failed on subprocess pipes");
+        // The timeout bounds the latency of signals handled by other threads
+        // and of exit detection without pidfd.
+        int ready = ::poll(pfds.data(), pfds.size(), needs_polling ? 5 : 100);
+        if (ready < 0 && errno != EINTR) {
+            throw Error("poll failed on subprocess pipes");
+        }
+        for (std::size_t i = 0; ready > 0 && i < pfds.size(); ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
             }
-            if (ready > 0) {
-                for (std::size_t i = 0; i < pfds.size(); ++i) {
-                    if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
-                        continue;
-                    }
-                    auto [a_idx, is_err] = pfd_map[i];
-                    auto &child = active[a_idx];
-                    auto &res = results[child.index];
-                    if (!is_err) {
-                        if (!drain_fd(child.stdout_fd.value, res.output)) {
-                            child.stdout_fd = Fd();
-                        }
-                    } else {
-                        if (!drain_fd(child.stderr_fd.value,
-                                      res.stderr_output)) {
-                            child.stderr_fd = Fd();
-                        }
-                    }
+            auto [a_idx, stream] = pfd_map[i];
+            auto &child = active[a_idx];
+            auto &res = results[child.index];
+            if (stream == 0) {
+                if (!drain_fd(child.stdout_fd.value, res.output)) {
+                    child.stdout_fd = Fd();
                 }
+            } else if (stream == 1) {
+                if (!drain_fd(child.stderr_fd.value, res.stderr_output)) {
+                    child.stderr_fd = Fd();
+                }
+            } else {
+                reap(child, false);
             }
         }
 
         for (std::size_t i = 0; i < active.size();) {
             auto &child = active[i];
-            if (child.stdout_fd.value >= 0 || child.stderr_fd.value >= 0) {
+            if (child.pidfd.value < 0 && !child.streams_open()) {
+                reap(child, false);
+            }
+            // Output is complete only at EOF, which may follow the exit.
+            if (!child.exited || child.streams_open()) {
                 ++i;
                 continue;
             }
 
-            int status = 0;
-            while (::waitpid(child.pid, &status, 0) < 0) {
-                if (errno != EINTR) {
-                    throw Error("waitpid failed");
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lock(spawn_mutex);
-                unregister_pgid(child.pid);
-            }
-
             auto &res = results[child.index];
-            res.code = WIFEXITED(status) ? WEXITSTATUS(status)
-                                         : 128 + WTERMSIG(status);
+            res.code = WIFEXITED(child.status) ? WEXITSTATUS(child.status)
+                                               : 128 + WTERMSIG(child.status);
             if (child.signal_sent) {
                 res.canceled = true;
             }

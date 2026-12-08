@@ -8,6 +8,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(ENABLE_TESTS "Build and run tests" ON)
 option(ENABLE_SANITIZERS "Enable address and undefined behavior sanitizers" OFF)
+set(CXX_EXECUTE_SANITIZERS "" CACHE STRING
+  "Explicit -fsanitize= list (e.g. thread); overrides ENABLE_SANITIZERS")
 
 file(READ resources/default_pch.hpp DEFAULT_PCH)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS resources/default_pch.hpp)
@@ -20,9 +22,13 @@ target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
   third_party/picosha2 "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(cxx_execute_lib PRIVATE -Wall -Wextra -Wpedantic)
 
-if(ENABLE_SANITIZERS)
-  target_compile_options(cxx_execute_lib PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(cxx_execute_lib PUBLIC -fsanitize=address,undefined)
+set(sanitizers "${CXX_EXECUTE_SANITIZERS}")
+if(sanitizers STREQUAL "" AND ENABLE_SANITIZERS)
+  set(sanitizers "address,undefined")
+endif()
+if(NOT sanitizers STREQUAL "")
+  target_compile_options(cxx_execute_lib PUBLIC -fsanitize=${sanitizers} -fno-omit-frame-pointer)
+  target_link_options(cxx_execute_lib PUBLIC -fsanitize=${sanitizers})
 endif()
 
 add_executable(cxx_execute src/main.cpp)

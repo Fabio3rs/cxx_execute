@@ -37,19 +37,51 @@ std::string env(std::string_view name) {
     return (p != nullptr) ? p : "";
 }
 
+namespace {
+// Descriptors are close-on-exec: a subprocess spawned concurrently by another
+// thread must not inherit them (std::ifstream does not set O_CLOEXEC).
+Fd open_read(const fs::path &path) {
+    Fd fd;
+    do {
+        fd = Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY));
+    } while (fd.value < 0 && errno == EINTR);
+    return fd;
+}
+
+// Calls sink(data, size) for each chunk; false on a read error.
+template <typename Sink> bool read_chunks(int fd, Sink &&sink) {
+    std::array<char, 65536> buffer{};
+    for (;;) {
+        ssize_t n = ::read(fd, buffer.data(), buffer.size());
+        if (n > 0) {
+            sink(buffer.data(), static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            return true;
+        } else if (errno != EINTR) {
+            return false;
+        }
+    }
+}
+} // namespace
+
 std::string read_file(const fs::path &path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
+    Fd fd = open_read(path);
+    if (fd.value < 0) {
         throw Error("cannot read " + path.string() + ": " +
                     std::strerror(errno));
     }
 
-    std::ostringstream out;
-    out << input.rdbuf();
-    if (input.bad()) {
+    std::string out;
+    struct stat s{};
+    if (::fstat(fd.value, &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 0) {
+        out.reserve(static_cast<std::size_t>(s.st_size));
+    }
+    if (!read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            out.append(data, n);
+        })) {
         throw Error("read failed: " + path.string());
     }
-    return out.str();
+    return out;
 }
 
 void write_file(const fs::path &path, std::string_view contents,
@@ -115,21 +147,17 @@ std::string hash(std::string_view data) {
 }
 
 std::string file_hash(const fs::path &path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
+    Fd fd = open_read(path);
+    if (fd.value < 0) {
         throw Error("cannot hash " + path.string());
     }
 
     picosha2::hash256_one_by_one hasher;
-    std::array<char, 65536> buffer{};
-    while (input) {
-        input.read(buffer.data(), buffer.size());
-        hasher.process(buffer.begin(), buffer.begin() + input.gcount());
-    }
-    if (input.bad()) {
+    if (!read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            hasher.process(data, data + n);
+        })) {
         throw Error("cannot hash " + path.string());
     }
-
     hasher.finish();
     return picosha2::get_hash_hex_string(hasher);
 }
