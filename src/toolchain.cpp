@@ -255,6 +255,8 @@ CompilerCapabilities CompilerCapabilities::decode(std::string_view data) {
     return out;
 }
 
+std::string find_executable(const std::string &name) { return resolve(name); }
+
 Compiler discover(const Options &o, Cache &cache, Log &log,
                   const ExecutionPolicy &policy) {
     Compiler c;

@@ -435,6 +435,8 @@ class ArtifactStore {
                                    const ExecutionPolicy &policy = {}) const;
     // Removes temporaries abandoned by interrupted publications.
     void collect_temporaries() const;
+    // Removes every stored artifact of one kind (not locked by a writer).
+    void remove_kind(ArtifactKind kind) const;
     // Removes a workspace store entirely, only if it is a store.
     void remove() const;
 

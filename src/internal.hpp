@@ -13,6 +13,9 @@ FileStat to_file_stat(const struct stat &status);
 // without the sticky bit: nobody else can replace entries beneath it.
 void require_safe_ancestors(const fs::path &directory);
 
+// An executable by path, or searched in PATH; throws Error (127).
+std::string find_executable(const std::string &name);
+
 // flags: added to O_RDONLY | O_CLOEXEC | O_NOCTTY.
 Fd open_read(const fs::path &path, int flags = 0);
 

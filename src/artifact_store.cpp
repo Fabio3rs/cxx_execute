@@ -336,6 +336,41 @@ void ArtifactStore::collect_temporaries() const {
     }
 }
 
+void ArtifactStore::remove_kind(ArtifactKind kind) const {
+    if (!exists()) {
+        return;
+    }
+    const auto prefix = std::string(artifact_kind_name(kind)) + "-";
+    std::error_code ec;
+    for (fs::directory_iterator toolchains(root_ / "metadata", ec), end;
+         !ec && toolchains != end; toolchains.increment(ec)) {
+        if (toolchains->is_symlink(ec) || !toolchains->is_directory(ec)) {
+            continue;
+        }
+        std::error_code inner;
+        for (fs::directory_iterator it(toolchains->path(), inner), stop;
+             !inner && it != stop; it.increment(inner)) {
+            auto name = it->path().filename().string();
+            if (!name.starts_with(prefix) ||
+                name.find(".tmp-") != std::string::npos) {
+                continue;
+            }
+            Lock lock(root_ / "locks" / (name + ".lock"), true, false);
+            if (!lock.acquired) {
+                continue;
+            }
+            try {
+                auto artifact = Artifact::parse(read_file(it->path()));
+                if (artifact.path == path_of(artifact)) {
+                    fs::remove(artifact.path, inner);
+                }
+            } catch (const Error &) {
+            }
+            fs::remove(it->path(), inner);
+        }
+    }
+}
+
 void ArtifactStore::remove() const {
     if (global_) {
         throw Error("the global store is cleaned with 'cache clean'");
