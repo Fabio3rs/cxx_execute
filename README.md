@@ -179,7 +179,30 @@ Os headers do agregador também ficam implicitamente disponíveis. Para validar
 que o programa declara todos os seus includes, compile com `--no-pch`.
 
 GCC usa `.gch` com header sentinela para impedir fallback silencioso. Clang usa
-`-include-pch`. As flags de compilação fazem parte da chave da PCH; flags de
+`-include-pch`.
+
+A validade de uma PCH é decidida pelo launcher, não pelo compilador. O manifest
+da PCH registra todas as entradas do depfile (inclusive headers de sistema e
+transitivos) com metadados em nanossegundos, alvo de symlink e SHA-256; no modo
+de validação completa, também os diretórios de busca. As verificações dos
+compiladores são só uma segunda barreira, e insuficientes isoladamente
+(verificado com GCC 13/14 e Clang 18–23):
+
+| Situação | GCC | Clang | Launcher |
+|---|---|---|---|
+| Conteúdo de header alterado | aceita a PCH obsoleta | rejeita se tamanho ou mtime (em segundos) mudou | MISS por metadados + hash |
+| Mesmo tamanho e mesmo mtime | aceita | aceita | MISS (ctime/inode + hash) |
+| Header transitivo removido | aceita | rejeita | MISS |
+| `touch` com conteúdo idêntico | aceita | rejeitaria sem `-fpch-validate-input-files-content` | HIT, metadados atualizados |
+| Novo header que sombreia outro | aceita | aceita | MISS no modo completo |
+
+No Clang, `-fpch-validate-input-files-content` é usado na construção e no uso
+quando a sonda de capacidades o aceita: um mtime diferente é resolvido pelo
+conteúdo, e uma PCH com headers apenas tocados (checkout, restauração) continua
+válida. Uma entrada alterada após ser lida durante a construção da PCH (mtime
+ou ctime posterior ao início) impede a publicação: a compilação usa o prefixo
+textual. Se o compilador rejeitar uma PCH que o launcher considerou válida, ela
+é reconstruída no máximo uma vez por execução. As flags de compilação fazem parte da chave da PCH; flags de
 exclusivamente de link não são aplicadas à sua construção. Opções de efeito
 duplo, como `-pthread` em `LDLIBS`, também configuram a PCH. Flags de compilação
 em categorias de link fora desse conjunto desativam o cache conservadoramente. Uma compilação com PCH que falha é

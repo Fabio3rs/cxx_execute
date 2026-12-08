@@ -2,6 +2,7 @@
 #include "default_pch.hpp"
 #include <fcntl.h>
 #include <iostream>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,6 +26,51 @@ Strings consuming_flags(const Compiler &compiler, const Pch &pch) {
     return flags;
 }
 
+namespace {
+// How one compiler family builds and consumes a precompiled header. The
+// compiler's own checks are a second line of defence only: whether a PCH is
+// still valid is decided by the launcher's manifest (content digests of every
+// input, including system headers), because neither compiler's check is
+// sufficient on its own (docs/pch.md).
+struct PchBackend {
+    fs::path artifact;
+    // An #error sentinel the compiler reads only if it rejects the artifact.
+    std::optional<fs::path> sentinel;
+    Strings build_flags;
+    Strings use_flags;
+};
+
+// GCC looks for "<prefix>.gch" when "<prefix>" is included and silently falls
+// back to the textual file if the .gch is unusable (flags differ, corrupt):
+// the textual file is an #error sentinel, so a rejection fails the
+// compilation, and -Werror=invalid-pch reports why. GCC never checks the
+// inputs of a .gch: it accepts one whose headers changed or were removed.
+PchBackend gcc_backend(const fs::path &directory) {
+    auto prefix = directory / "prefix.hpp";
+    auto artifact = fs::path(prefix.string() + ".gch");
+    return {artifact,
+            prefix,
+            {},
+            {"-include", prefix.string(), "-Werror=invalid-pch"}};
+}
+
+// Clang records each input's size and mtime (one-second resolution) and
+// rejects the PCH when they differ; a same-size edit within the same second
+// goes unnoticed. With -fpch-validate-input-files-content at build and use,
+// an mtime difference is resolved by content, so a touched but identical
+// header (checkout, restore) does not force a rebuild.
+PchBackend clang_backend(const fs::path &directory,
+                         const CompilerCapabilities &capabilities) {
+    auto artifact = directory / "header.pch";
+    PchBackend out{artifact, std::nullopt, {}, {"-include-pch", artifact}};
+    if (capabilities.pch_content_validation == Capability::Available) {
+        out.build_flags.emplace_back("-fpch-validate-input-files-content");
+        out.use_flags.emplace_back("-fpch-validate-input-files-content");
+    }
+    return out;
+}
+} // namespace
+
 Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                 const fs::path &scratch, bool force) {
     Pch pch;
@@ -39,24 +85,23 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                         : "#include " +
                               quote_cpp(cxx::absolute(o.pch_header).string()) +
                               "\n";
-    pch.identity =
-        hash(pack({std::string(format_version), compiler.identity,
-                   pack(compiler.compile_flags), contents,
-                   o.validate_external_dependencies ? "external" : "direct",
-                   fs::current_path().string()}));
+    pch.identity = hash(
+        pack({std::string(format_version), compiler.identity,
+              pack(compiler.compile_flags), contents,
+              o.validate_external_dependencies ? "external" : "direct",
+              // Selects the backend's build flags (content hashes).
+              compiler.capabilities.encode(), fs::current_path().string()}));
 
     auto directory = cache.root / "pch" / pch.identity;
     pch.lease = std::make_unique<Lock>(cache.lock_path("pch-" + pch.identity));
     private_dir(directory);
     pch.header = directory / "source.hpp";
-    auto prefix = directory / "prefix.hpp";
-    pch.artifact = compiler.family == "gcc" ? fs::path(prefix.string() + ".gch")
-                                            : directory / "header.pch";
+    const auto backend = compiler.family == "gcc"
+                             ? gcc_backend(directory)
+                             : clang_backend(directory, compiler.capabilities);
+    pch.artifact = backend.artifact;
     auto metadata = directory / "manifest";
-    pch.use_flags =
-        compiler.family == "gcc"
-            ? Strings{"-include", prefix.string(), "-Werror=invalid-pch"}
-            : Strings{"-include-pch", pch.artifact.string()};
+    pch.use_flags = backend.use_flags;
 
     if (compiler.cacheable && !force && !o.rebuild_pch && safe_file(metadata) &&
         safe_file(pch.artifact)) {
@@ -103,8 +148,8 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         return pch;
     }
 
-    if (compiler.family == "gcc") {
-        atomic_write(prefix, "#error CXX_EXECUTE_PCH_REQUIRED\n");
+    if (backend.sentinel) {
+        atomic_write(*backend.sentinel, "#error CXX_EXECUTE_PCH_REQUIRED\n");
     }
 
     pch.manifest = {};
@@ -129,6 +174,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     auto depfile = directory / ("deps-" + std::to_string(::getpid()));
     auto args = compiler.command;
     append(args, compiler.compile_flags);
+    append(args, backend.build_flags);
     append(args, {"-x", "c++-header", pch.header.string(), "-MD", "-MF",
                   depfile.string(), "-MT", "cxx_execute_pch", "-o",
                   temporary.string()});
@@ -216,8 +262,8 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     fs::rename(temporary, pch.artifact);
     fs::remove(depfile);
     pch.manifest.add_file(pch.artifact);
-    if (compiler.family == "gcc") {
-        pch.manifest.add_file(prefix);
+    if (backend.sentinel) {
+        pch.manifest.add_file(*backend.sentinel);
     }
     if (compiler.cacheable) {
         pch.compiled = true;

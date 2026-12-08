@@ -286,6 +286,164 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"pch_input_validation_matrix",
+         [](Fixture &f) {
+             // Launcher validation of PCH inputs, independent of what each
+             // compiler checks: GCC never checks the inputs of a .gch;
+             // Clang compares size and second-resolution mtime.
+             f.external();
+             auto dir = f.scripts / "pchdeps";
+             auto prefix = dir / "prefix.hpp";
+             auto first = dir / "first.hpp"; // transitive: via middle.hpp
+             auto link = dir / "value.hpp";  // symlink selecting the value
+             auto p = f.source("int main(){return VALUE;}\n");
+             auto set_time = [](const fs::path &file, fs::file_time_type t) {
+                 fs::last_write_time(file, t);
+             };
+             for (auto &c : compilers) {
+                 fs::remove_all(dir);
+                 write(prefix, "#include \"middle.hpp\"\n");
+                 write(dir / "middle.hpp", "#include \"value.hpp\"\n");
+                 write(first, "#define VALUE 1\n");
+                 write(dir / "second.hpp", "#define VALUE 9\n");
+                 fs::create_symlink("first.hpp", link);
+                 Args flags = {"--verbose", "--pch", prefix};
+                 Args rebuild = {"--verbose", "--rebuild", "--pch", prefix};
+                 contains(f.invoke(c, p, 1, flags).err, "PCH: MISS");
+                 contains(f.invoke(c, p, 1, rebuild).err, "PCH: HIT");
+
+                 // Identical content after touch (checkout, restore): the
+                 // metadata is refreshed and neither the launcher nor the
+                 // compiler discards the PCH.
+                 set_time(first, fs::last_write_time(first) + 3s);
+                 auto r = f.invoke(c, p, 1, rebuild);
+                 contains(r.err, "PCH: HIT");
+                 excludes(r.err, "PCH rejected");
+
+                 // Different content, same size and same mtime: invisible
+                 // to both compilers' own checks.
+                 auto stamp = fs::last_write_time(first);
+                 write(first, "#define VALUE 2\n");
+                 set_time(first, stamp);
+                 contains(f.invoke(c, p, 2, flags).err, "PCH: MISS");
+
+                 // Timestamp moved back.
+                 write(first, "#define VALUE 3\n");
+                 set_time(first, stamp - 1h);
+                 contains(f.invoke(c, p, 3, flags).err, "PCH: MISS");
+
+                 // Replaced by rename with different content.
+                 write(dir / "next.hpp", "#define VALUE 4\n");
+                 fs::rename(dir / "next.hpp", first);
+                 contains(f.invoke(c, p, 4, flags).err, "PCH: MISS");
+
+                 // Symlink retargeted to a file with the same metadata age.
+                 fs::remove(link);
+                 fs::create_symlink("second.hpp", link);
+                 contains(f.invoke(c, p, 9, flags).err, "PCH: MISS");
+
+                 // Transitive header removed: never a stale PCH hit.
+                 fs::remove(dir / "second.hpp");
+                 r = f.invoke(c, p, 1, flags);
+                 excludes(r.err, "PCH: HIT");
+                 write(dir / "second.hpp", "#define VALUE 8\n");
+                 contains(f.invoke(c, p, 8, flags).err, "PCH: MISS");
+
+                 // Replaced by rename with identical content (new inode).
+                 // The directory changed too, which external validation
+                 // treats as a miss; direct mode validates only the PCH's
+                 // inputs and keeps it.
+                 write(f.root / "config/cxx_execute/config.conf",
+                       "validate_external_dependencies = false\n");
+                 f.invoke(c, p, 8, rebuild);
+                 write(dir / "next.hpp", "#define VALUE 8\n");
+                 fs::rename(dir / "next.hpp", dir / "second.hpp");
+                 r = f.invoke(c, p, 8, rebuild);
+                 contains(r.err, "PCH: HIT");
+                 excludes(r.err, "PCH rejected");
+                 f.external();
+             }
+         }},
+
+        {"pch_search_directory_shadowing",
+         [](Fixture &f) {
+             // A header created earlier in the search path changes what the
+             // PCH would include, even though no recorded input changed.
+             f.external();
+             auto a = f.scripts / "first";
+             auto b = f.scripts / "second";
+             fs::create_directories(a);
+             auto prefix = f.scripts / "prefix.hpp";
+             write(prefix, "#include <select.hpp>\n");
+             write(b / "select.hpp", "#define VALUE 1\n");
+             auto p = f.source("int main(){return VALUE;}\n");
+             Args flags = {"--verbose", "--pch", prefix,
+                           "--cppflag=-I" + a.string(),
+                           "--cppflag=-I" + b.string()};
+             for (auto &c : compilers) {
+                 fs::remove(a / "select.hpp");
+                 f.invoke(c, p, 1, flags);
+                 write(a / "select.hpp", "#define VALUE 2\n");
+                 contains(f.invoke(c, p, 2, flags).err, "PCH: MISS");
+             }
+         }},
+
+        {"pch_input_changed_during_construction",
+         [](Fixture &f) {
+             // A native wrapper runs the real compiler for the PCH and then
+             // rewrites a header it read, before the launcher inspects the
+             // result: the PCH holds VALUE 1 while the file says VALUE 2.
+             auto dep = f.scripts / "dep.hpp";
+             auto prefix = f.scripts / "prefix.hpp";
+             write(prefix, "#include \"dep.hpp\"\n");
+             auto p = f.source("int main(){return VALUE;}\n");
+             for (std::size_t i = 0; i < compilers.size(); ++i) {
+                 const auto &c = compilers[i];
+                 auto done = f.root / ("rewritten-" + std::to_string(i));
+                 auto wrapper = f.root / ("wrapper-" + std::to_string(i));
+                 auto source = f.source(
+                     "#include <cstring>\n#include <fstream>\n"
+                     "#include <sys/wait.h>\n#include <unistd.h>\n"
+                     "int main(int argc, char **argv) {\n"
+                     "  bool header = false;\n"
+                     "  for (int i = 1; i < argc; ++i)\n"
+                     "    header |= std::strcmp(argv[i], \"c++-header\") == "
+                     "0;\n"
+                     "  argv[0] = const_cast<char *>(" +
+                         Json::quote(c) +
+                         ");\n"
+                         "  if (!header || access(" +
+                         Json::quote(done.string()) +
+                         ", F_OK) == 0) { execv(argv[0], argv); return 127; }\n"
+                         "  pid_t pid = fork();\n"
+                         "  if (pid == 0) { execv(argv[0], argv); _exit(127); "
+                         "}\n"
+                         "  int status = 0;\n"
+                         "  waitpid(pid, &status, 0);\n"
+                         "  std::ofstream(" +
+                         Json::quote(dep.string()) +
+                         ") << \"#define VALUE 2\\n\";\n"
+                         "  std::ofstream(" +
+                         Json::quote(done.string()) +
+                         ") << 1;\n"
+                         "  return WIFEXITED(status) ? WEXITSTATUS(status) : "
+                         "1;\n"
+                         "}\n",
+                     "wrapper.cpp");
+                 checked({compilers[0], source, "-o", wrapper});
+                 fs::remove(source);
+                 write(dep, "#define VALUE 1\n");
+
+                 Args flags = {"--verbose", "--pch", prefix};
+                 auto r = f.invoke(wrapper, p, 2, flags);
+                 contains(r.err, "changed during construction");
+                 require(fs::exists(done), "wrapper did not rewrite");
+                 contains(f.invoke(wrapper, p, 2, flags).err, "PCH: MISS");
+                 Args rebuild = {"--verbose", "--rebuild", "--pch", prefix};
+                 contains(f.invoke(wrapper, p, 2, rebuild).err, "PCH: HIT");
+             }
+         }},
+
         {"search_order_and_locations",
          [](Fixture &f) {
              write(f.root / "local.hpp", "#define VALUE 90\n");

@@ -290,6 +290,9 @@ struct CompilerCapabilities {
     Capability reduced_bmi = Capability::Unknown;
     Capability compile_std_module = Capability::Unknown;
     Capability pch_with_modules = Capability::Unknown;
+    // Clang: -fpch-validate-input-files-content (an mtime difference is
+    // resolved by comparing the input's content).
+    Capability pch_content_validation = Capability::Unknown;
 
     bool operator==(const CompilerCapabilities &) const = default;
 

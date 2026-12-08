@@ -91,6 +91,7 @@ constexpr std::array capability_fields = {
     &CompilerCapabilities::reduced_bmi,
     &CompilerCapabilities::compile_std_module,
     &CompilerCapabilities::pch_with_modules,
+    &CompilerCapabilities::pch_content_validation,
 };
 
 bool pread_all(int fd, void *buffer, std::size_t size, std::uint64_t offset) {
@@ -224,6 +225,7 @@ enum Probe : std::size_t {
     Target,
     Specs,
     ClangConfig,
+    PchContentValidation,
     ProbeCount
 };
 
@@ -393,6 +395,11 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             }
         });
     }
+
+    specs[PchContentValidation] =
+        spec({"-fpch-validate-input-files-content", "-fsyntax-only", "-x",
+              "c++", "/dev/null"},
+             false);
 
     auto begin = Clock::now();
     auto results = run_processes(specs, policy.max_subprocesses);
@@ -658,6 +665,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
 
     c.capabilities.pch = Capability::Available;
     c.capabilities.compiler_depfiles = Capability::Available;
+    c.capabilities.pch_content_validation =
+        c.family == "clang" && results[PchContentValidation].code == 0
+            ? Capability::Available
+            : Capability::Unavailable;
     c.capabilities.linker_depfiles =
         results[LinkProbe].code == 0 && fs::exists(probe_linkdeps)
             ? Capability::Available
