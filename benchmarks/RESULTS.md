@@ -187,3 +187,53 @@ Os comandos de reprodução agora usam scripts C++ executados pelo próprio
 privados e mantém o pipe com marcador no início de `main`. Os relatórios novos
 identificam esse método no campo `measurement`; a migração não reescreve as
 amostras históricas e pode alterar o overhead do processo pai.
+
+# GOAL 1 — correção, otimização e arquitetura — 08/12/2026
+
+Máquina: AMD Ryzen 9 5900X (12C/24T, SHA-NI), 125 GB RAM, btrfs sobre LUKS,
+Linux 6.14.0-1020-oem, glibc 2.39. Launchers Release compilados com GCC 14.2.
+Compiladores medidos: `g++` (GCC 13.3) e `clang++` 23.1.2. Host compartilhado,
+sem isolamento de CPU; por isso as execuções foram **intercaladas** (antes,
+depois, antes, depois), 2 rodadas × 10 amostras após 2 aquecimentos, e os
+valores abaixo são a média das medianas das rodadas. "Antes" é o commit
+b995610; "depois" é o fim do GOAL 1. Dados brutos de uma rodada:
+[antes](goal1-before.json), [depois](goal1-after.json).
+
+## Tempo até `main` (ms)
+
+| Cenário | GCC antes | GCC depois | Clang antes | Clang depois |
+|---|---:|---:|---:|---:|
+| Hit direto (padrão) | 2.01 | 2.04 | 2.00 | 2.05 |
+| Hit com validação externa | 26.67 | 7.63 (−71%) | 25.81 | 7.37 (−71%) |
+| Descoberta da toolchain (miss) | 626.62 | 328.84 (−48%) | 1784.65 | 398.26 (−78%) |
+| Recompilação sem PCH | 346.98 | 279.11 (−20%) | 317.67 | 243.74 (−23%) |
+| Construção da PCH | 2730.32 | 2327.74 (−15%) | 1416.06 | 1228.43 (−13%) |
+| Primeira execução (fria) | 2993.89 | 2333.72 (−22%) | 2900.95 | 1384.21 (−52%) |
+
+O hit direto foi remedido isoladamente (3 rodadas intercaladas × 40 amostras):
+medianas 2.00–2.03 ms antes e depois nos dois compiladores, p95 2.15–2.26 ms;
+a diferença da tabela é ruído. Nenhum worker, scanner ou compilador é criado
+nesse caminho.
+
+## Etapas (ms, Clang, descoberta)
+
+| Etapa | Antes | Depois |
+|---|---:|---:|
+| Identidade do compilador | 1472.27 | 155.34 (sondas 52.4, closure 1.2, hash 88.4) |
+| Validação + publicação | 96.19 | 22.02 |
+| Compilação + link | 212.23 | 215.69 |
+| Limpeza do cache | — | 0.33 |
+
+## Decisões medidas
+
+| Decisão | Medição | Resultado |
+|---|---|---|
+| Hash | picosha2 173 MB/s; SHA-256 portátil 362; SHA-NI 2263; OpenSSL 2278; XXH3-128 23361 | SHA-NI com fallback portátil. XXH3 rejeitado (não resistente a colisões); OpenSSL rejeitado (carregar libcrypto custa no hit direto) |
+| stat | 4125 caminhos: stat+lstat 11.35 ms; lstat 5.63; statx igual; fstatat com O_PATH 7.47 | um lstat por caminho com memo de ancestrais |
+| Paralelismo da validação | lstat com 1/2/4/8/12/24 threads: 5.63/3.58/1.90/1.05/0.91/0.98 ms; criar+juntar 8 threads 0.18 ms | paralelo acima de 512 registros, blocos de 64 |
+| `--jobs` | hit externo 12.9/10.8/8.7/8.5/8.5/8.8 ms e identidade Clang 281/158/156/156/155/155 ms com 1/2/4/8/12/24 | `auto` = min(CPUs, 8) |
+| PCH no Clang | `-fpch-validate-input-files-content` na construção e no uso | header tocado sem mudança não força reconstrução |
+| Manifest | parse 1.01 → 0.46 ms; validação 21.5 ms (formato 1) → 6.5 ms sequencial / 2.2 ms paralela | formato 2 binário tipado |
+
+PCH e paralelismo não são presumidos vantajosos: a PCH padrão continua mais
+lenta que compilar este programa sem PCH, e o hit direto não cria workers.

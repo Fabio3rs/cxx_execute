@@ -1,27 +1,28 @@
 {
-  "date": "2026-10-14",
-  "launcher_sha256": "08f4e9334fb97b683096dcc46097ce03ca489c5a06e60904f8a6bfb3f73341c2",
+  "date": "2026-12-08",
   "builds": [
-    "GCC 13.3 Release",
-    "Clang 21.0.0git Release",
-    "Clang Debug with AddressSanitizer and UndefinedBehaviorSanitizer"
+    "GCC 14.2 Release (build-gxx14)",
+    "Clang 23.1.2 Release (build-clang23)",
+    "Clang Debug with AddressSanitizer and UndefinedBehaviorSanitizer",
+    "Clang with ThreadSanitizer"
   ],
   "ctest": {
-    "backend": "NativeLab MCP",
-    "command": "ctest --test-dir build --output-on-failure",
+    "command": "ctest --test-dir build-gxx14 && ctest --test-dir build-clang23",
     "unit": "passed",
-    "integration_cases": 25,
-    "integration": "passed",
+    "process": "passed",
+    "integration_cases": 35,
+    "integration": "passed on both builds",
     "skipped": 0,
-    "elapsed_seconds": 104.63
+    "elapsed_seconds": 65
   },
   "ptrace": "strace integration passed via NativeLab: one launcher execve and one binary execveat, no compiler execution on cache hit",
-  "sanitizers": "unit tests passed via NativeLab (LeakSanitizer cannot run inside the ordinary ptrace-restricted sandbox)",
-  "format": "clang-format --dry-run --Werror passed using repository configuration",
-  "tidy": "Executed using repository configuration; style and POSIX interoperability advisories remain. No clang-analyzer or bugprone diagnostics in the final reviewed files.",
-  "install": "cmake --install build --prefix /tmp/cxx-execute-install-check passed; binary, documentation and PicoSHA2 license installed",
+  "sanitizers": "unit and process tests passed under TSan and ASan+UBSan; integration (35 cases) passed under ASan+UBSan (262 s)",
+  "format": "clang-format --dry-run --Werror passes except the shebang line of benchmarks/profile_cache.cpp (clang-format cannot express it)",
+  "tidy": "clang-analyzer, bugprone, performance and concurrency checks over src/: one actionable finding (sigprocmask in a multithreaded process) fixed; remaining are intentional (empty catch with comments, MT-safe strerror on glibc >= 2.32, signed bitwise on mode masks)",
   "benchmarks": [
     "benchmarks/results.json",
-    "benchmarks/flags-results.json"
+    "benchmarks/flags-results.json",
+    "benchmarks/goal1-before.json",
+    "benchmarks/goal1-after.json"
   ]
 }
