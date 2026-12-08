@@ -738,6 +738,65 @@ int main(){}
                       "(cached)");
          }},
 
+        {"vendored_header_only_glm",
+         [](Fixture &f) {
+             // A GLM source tree that no package owns (GLM_INCLUDE_DIR, the
+             // directory containing glm/glm.hpp): the resolver must not
+             // guess; a .pc file for it makes it an ordinary header-only
+             // package whose only flag is the include directory.
+             auto dir = environment()["GLM_INCLUDE_DIR"];
+             if (dir.empty() || !fs::exists(fs::path(dir) / "glm/glm.hpp")) {
+                 throw Skip("set GLM_INCLUDE_DIR to a GLM source tree");
+             }
+             dir = fs::canonical(dir).string();
+             auto main = f.file(
+                 "glm.cpp",
+                 "#include <glm/glm.hpp>\n#include "
+                 "<glm/gtc/matrix_transform.hpp>\nint main(){auto "
+                 "m=glm::translate(glm::mat4(1.0f),glm::vec3(1,2,3));return "
+                 "m[3].y==2.0f?0:1;}\n");
+             const bool system_glm =
+                 run({"pkg-config", "--exists", "glm"}).code == 0;
+             for (auto &c : compilers) {
+                 auto missing = f.scan(c, {"--resolve", main}, 1);
+                 contains(missing.out, "missing: glm/glm.hpp");
+                 if (!system_glm) {
+                     contains(missing.out, "no installed package owns");
+                 }
+             }
+
+             auto pc = f.root / "pc";
+             fs::create_directories(pc);
+             write(pc / "glm.pc",
+                   "includedir=" + dir +
+                       "\nName: glm\nDescription: vendored\n"
+                       "Version: 0.9.9\nCflags: -I${includedir}\n");
+             Env e{{"PKG_CONFIG_PATH", pc.string()},
+                   {"PKG_CONFIG_LIBDIR", pc.string()}};
+             auto resolved = f.cli({"packages", "resolve", "glm"}, 0, e);
+             contains(resolved.out, "— reliable");
+             require(report_flags(resolved.out, "cflags") == Args{"-I" + dir},
+                     resolved.out);
+             require(report_flags(resolved.out, "libs").empty(),
+                     "header-only package with link flags: " + resolved.out);
+             for (auto &c : compilers) {
+                 // Found and observed; GLM's setup.hpp pastes tokens
+                 // (__CASSERT__##__LINE__), which the conservative policy
+                 // treats as opaque: inconclusive, and runs are not cached.
+                 auto scanned =
+                     f.scan(c, {"--format=json", "--package=glm", main}, 1, e);
+                 excludes(scanned.out, "\"missing\":[{");
+                 contains(scanned.out,
+                          entry(fs::path(dir) / "glm/glm.hpp", "local-header"));
+                 contains(scanned.out, "\"status\":\"inconclusive\"");
+                 contains(scanned.out, "construct in " + dir);
+                 auto ran = f.cli({"--compiler", c, "--no-pch", "--verbose",
+                                   "--cppflag=-I" + dir, main.string()},
+                                  0, e);
+                 contains(ran.err, "BYPASS (volatile or opaque header");
+             }
+         }},
+
         {"installed_libraries", [](Fixture &f) {
              auto &c = compilers[0];
              struct Library {

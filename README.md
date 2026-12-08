@@ -489,7 +489,12 @@ invalidação, PCH, `#embed`, módulos e seus problemas, pacotes locais
 determinísticos (um `PKG_CONFIG_PATH` e um banco dpkg privados, com bibliotecas
 estática e dinâmica construídas no teste) e as bibliotecas instaladas (libcurl,
 SQLite, zlib, libxml2, OpenSSL, fmt, nlohmann/json e GLM; ausentes viram SKIP
-com o motivo). `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
+com o motivo). Com `GLM_INCLUDE_DIR` apontando para uma árvore de fontes do GLM
+(o diretório que contém `glm/glm.hpp`), um caso testa essa cópia como pacote
+header-only. Sem `.pc`, nenhum pacote a possui e a resolução não adivinha; com
+um `.pc` privado, a resolução é confiável, sem flags de link. Como
+`detail/setup.hpp` usa `##`, a política conservadora torna a varredura
+inconclusiva e a execução não é armazenada em cache. `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
 
 A validação local anterior passou nos testes unitários e em 25 testes de integração
 sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
