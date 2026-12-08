@@ -420,6 +420,39 @@ bool Scanner::gcc_p1689() {
     return compiler_.capabilities.p1689 == Capability::Available;
 }
 
+fs::path scan_input(const fs::path &source, std::string_view text,
+                    const fs::path &directory) {
+    if (!text.starts_with("#!")) {
+        return source;
+    }
+    private_dir(directory);
+    auto copy = directory / source.filename();
+    write_file(copy, effective_source(std::string(text),
+                                      cxx::absolute(source).string()));
+    return copy;
+}
+
+void restore_source(DependencyScanResult &result, const fs::path &unit,
+                    const fs::path &source) {
+    const auto copy = cxx::absolute(unit).string();
+    const auto original = cxx::absolute(source).string();
+    if (copy == original) {
+        return;
+    }
+    for (auto &f : result.files) {
+        if (f.path == copy) {
+            f.path = original;
+        }
+    }
+    for (auto *modules : {&result.provides, &result.requires_modules}) {
+        for (auto &m : *modules) {
+            if (m.source_path == copy) {
+                m.source_path = original;
+            }
+        }
+    }
+}
+
 Strings Scanner::flags_for(const ScanRequest &request) const {
     Strings flags = compiler_.compile_flags;
     // The source directory leads quote lookup, as when compiling.
@@ -570,6 +603,8 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
     const auto depfile = temp.path / "scan.d";
     const auto target = (temp.path / "unit.o").string();
     auto flags = flags_for(request);
+    // A script's "#!" line is not C++: its copy without it is scanned.
+    const auto unit = scan_input(request.source, text, temp.path / "source");
 
     // The PCH stands for a prefix included before the source.
     std::string builtin_prefix;
@@ -599,7 +634,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
     auto preprocess = [&](DependencyScanResult &out) {
         auto args = compiler_.command;
         append(args, flags);
-        append(args, {"-x", "c++", request.source.string(), "-M", "-MG", "-MF",
+        append(args, {"-x", "c++", unit.string(), "-M", "-MG", "-MF",
                       depfile.string(), "-MT", target});
         auto r = process(ProcessSpec{args, scratch, false});
         if (r.code != 0) {
@@ -608,8 +643,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                                       failure_text(r));
             return false;
         }
-        apply_depfile(read_file(depfile), compiler_, flags, request.source,
-                      out);
+        apply_depfile(read_file(depfile), compiler_, flags, unit, out);
         return true;
     };
 
@@ -644,8 +678,8 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         append(args, flags);
         // -fmodules-ts also defines __cpp_modules: conditional code then
         // sees a modules-enabled preprocessor.
-        append(args, {"-fmodules-ts", "-x", "c++", request.source.string(),
-                      "-E", "-o", "/dev/null", "-fdeps-format=p1689r5",
+        append(args, {"-fmodules-ts", "-x", "c++", unit.string(), "-E", "-o",
+                      "/dev/null", "-fdeps-format=p1689r5",
                       "-fdeps-file=" + ddi.string(), "-fdeps-target=" + target,
                       "-MD", "-MF", depfile.string(), "-MT", target});
         auto r = process(ProcessSpec{args, scratch, false});
@@ -667,8 +701,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                                          std::string(e.what()));
             return result;
         }
-        apply_depfile(read_file(depfile), compiler_, flags, request.source,
-                      result);
+        apply_depfile(read_file(depfile), compiler_, flags, unit, result);
         break;
     }
     case ScanBackend::Clang: {
@@ -695,7 +728,9 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                                              std::string(e.what()));
                 return result;
             }
-            apply_depfile(prefetched->depfile, compiler_, flags, request.source,
+            apply_depfile(prefetched->depfile, compiler_, flags,
+                          prefetched->unit.empty() ? unit
+                                                   : fs::path(prefetched->unit),
                           result);
             break;
         }
@@ -704,7 +739,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         append(args, compiler_.command);
         append(args, flags);
         append(args, {"-x", is_interface_unit(text) ? "c++-module" : "c++",
-                      "-c", request.source.string(), "-o", target, "-MD", "-MF",
+                      "-c", unit.string(), "-o", target, "-MD", "-MF",
                       depfile.string(), "-MT", target});
         auto r = process(ProcessSpec{args, scratch, false});
         if (r.code != 0 || !fs::exists(depfile)) {
@@ -725,11 +760,16 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                                          std::string(e.what()));
             return result;
         }
-        apply_depfile(read_file(depfile), compiler_, flags, request.source,
-                      result);
+        apply_depfile(read_file(depfile), compiler_, flags, unit, result);
         break;
     }
     }
+
+    restore_source(result,
+                   prefetched != nullptr && !prefetched->unit.empty()
+                       ? fs::path(prefetched->unit)
+                       : unit,
+                   request.source);
 
     // Constructs whose effect a depfile cannot represent (negative
     // __has_include queries, token pasting into names, ...) keep the
@@ -847,15 +887,20 @@ Scanner::clang_batch(const std::vector<ScanRequest> &requests,
     private_dir(scratch);
     std::string database = "[";
     std::map<std::string, std::size_t> by_output;
+    std::map<std::size_t, std::string> units_by_index;
     for (std::size_t n = 0; n < units.size(); ++n) {
         const auto i = units[n];
         const auto stem = temp.path / ("unit-" + std::to_string(n));
         const auto target = stem.string() + ".o";
+        const auto unit =
+            scan_input(requests[i].source, pending[i].text,
+                       temp.path / ("source-" + std::to_string(n)));
+        units_by_index.emplace(i, unit.string());
         Strings args = compiler_.command;
         append(args, flags_for(requests[i]));
         append(args,
                {"-x", is_interface_unit(pending[i].text) ? "c++-module" : "c++",
-                "-c", requests[i].source.string(), "-o", target, "-MD", "-MF",
+                "-c", unit.string(), "-o", target, "-MD", "-MF",
                 stem.string() + ".d", "-MT", target});
         std::string arguments = "[";
         for (std::size_t a = 0; a < args.size(); ++a) {
@@ -863,7 +908,7 @@ Scanner::clang_batch(const std::vector<ScanRequest> &requests,
         }
         database += std::string(n != 0 ? "," : "") + "{\"directory\":" +
                     json::quote(fs::current_path().string()) +
-                    ",\"file\":" + json::quote(requests[i].source.string()) +
+                    ",\"file\":" + json::quote(unit.string()) +
                     ",\"output\":" + json::quote(target) +
                     ",\"arguments\":" + arguments + "]}";
         by_output.emplace(target, i);
@@ -904,7 +949,8 @@ Scanner::clang_batch(const std::vector<ScanRequest> &requests,
             }
             auto depfile = fs::path(output->string()).replace_extension(".d");
             out.emplace(unit->second,
-                        ClangBatchEntry{rule, read_file(depfile)});
+                        ClangBatchEntry{rule, read_file(depfile),
+                                        units_by_index.at(unit->second)});
         }
     } catch (const Error &e) {
         log_.message("clang-scan-deps compilation database output not used: " +

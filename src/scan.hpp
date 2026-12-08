@@ -112,7 +112,16 @@ void parse_p1689_rule(const json::Value &rule, DependencyScanResult &out);
 struct ClangBatchEntry {
     json::Value rule;
     std::string depfile;
+    std::string unit; // the file given to the scanner (see scan_input)
 };
+
+// The file a scanner reads for a source: the source itself, or for a
+// script starting with "#!" a copy in directory without that line.
+fs::path scan_input(const fs::path &source, std::string_view text,
+                    const fs::path &directory);
+// Names the source again where a scan reported its copy.
+void restore_source(DependencyScanResult &result, const fs::path &unit,
+                    const fs::path &source);
 
 // Fills result.files from a depfile, classifying each entry; entries that
 // do not exist are missing (-MG reports them as generated).

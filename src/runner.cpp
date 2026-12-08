@@ -11,17 +11,6 @@
 
 namespace cxx {
 namespace {
-std::string effective_source(const std::string &original,
-                             const std::string &name) {
-    std::string source = original;
-    if (source.starts_with("#!")) {
-        auto end = source.find('\n');
-        source =
-            end == std::string::npos ? "\n" : "\n" + source.substr(end + 1);
-    }
-    return "#line 1 " + quote_cpp(name) + "\n" + source;
-}
-
 bool changed_since(const Manifest &manifest, const timespec &start,
                    const fs::path &excluded) {
     auto at_or_after = [&](std::int64_t sec, std::uint32_t nsec) {

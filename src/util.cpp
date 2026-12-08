@@ -297,6 +297,17 @@ std::string link_fingerprint(const fs::path &path) {
     return ec ? "missing" : resolved.string();
 }
 
+std::string effective_source(const std::string &original,
+                             const std::string &name) {
+    std::string source = original;
+    if (source.starts_with("#!")) {
+        auto end = source.find('\n');
+        source =
+            end == std::string::npos ? "\n" : "\n" + source.substr(end + 1);
+    }
+    return "#line 1 " + quote_cpp(name) + "\n" + source;
+}
+
 std::string quote_cpp(std::string_view text) {
     std::string out = "\"";
     for (unsigned char c : text) {

@@ -86,6 +86,11 @@ Digest digest_of(std::string_view data);
 std::string hex(const Digest &digest);
 
 std::string quote_cpp(std::string_view text);
+// The text compiled for a script: a "#!" first line becomes an empty line
+// (compilers reject it), and "#line 1 name" keeps diagnostics on the
+// script's own name and line numbers.
+std::string effective_source(const std::string &original,
+                             const std::string &name);
 std::string trim(std::string_view text);
 Strings split_args(std::string_view text);
 void append(Strings &target, const Strings &source);
