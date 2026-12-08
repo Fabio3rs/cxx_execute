@@ -262,20 +262,64 @@ struct Cache {
     void clean(std::uint64_t limit, bool all, Log &log) const;
 };
 
+// What a toolchain was observed to support. Capabilities are established by
+// feature probes, not inferred from version numbers; Unknown means the probe
+// has not run (optional features are only probed when needed).
+enum class Capability : std::uint8_t { Unknown, Available, Unavailable };
+
+struct CompilerCapabilities {
+    Capability pch = Capability::Unknown;
+    Capability compiler_depfiles = Capability::Unknown;
+    Capability linker_depfiles = Capability::Unknown;
+
+    Capability dependency_scanning = Capability::Unknown;
+    Capability p1689 = Capability::Unknown;
+    Capability missing_header_scanning = Capability::Unknown;
+
+    Capability named_modules = Capability::Unknown;
+    Capability module_partitions = Capability::Unknown;
+    Capability header_units = Capability::Unknown;
+    Capability std_module = Capability::Unknown;
+    Capability std_compat_module = Capability::Unknown;
+
+    Capability module_mapper = Capability::Unknown;
+    Capability reduced_bmi = Capability::Unknown;
+    Capability compile_std_module = Capability::Unknown;
+    Capability pch_with_modules = Capability::Unknown;
+
+    bool operator==(const CompilerCapabilities &) const = default;
+
+    // One byte per capability, in declaration order. Unknown trailing
+    // fields decode as Unknown, so capabilities can be appended.
+    std::string encode() const;
+    static CompilerCapabilities decode(std::string_view data);
+};
+
 struct Compiler {
     Strings command, compile_flags;
     std::string family, identity;
     Manifest toolchain;
     Strings include_roots, library_roots;
-    bool cacheable = true, link_dependencies = false;
+    CompilerCapabilities capabilities;
+    bool cacheable = true;
     std::string bypass_reason;
+
+    bool link_dependencies() const {
+        return capabilities.linker_depfiles == Capability::Available;
+    }
+    // Disables persistent reuse, keeping the first reason.
+    void bypass(const std::string &reason);
 };
 
-Compiler discover(const Options &options, Cache &cache, Log &log);
+// Identifies the toolchain selected by the options (cached per user in the
+// global store): executable closure, target, predefined macros, search
+// paths and capabilities. Independent probes run concurrently within
+// policy.max_subprocesses; toolchain files are hashed on policy.max_workers.
+Compiler discover(const Options &options, Cache &cache, Log &log,
+                  const ExecutionPolicy &policy = {});
 std::string environment_identity();
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
-
 struct Pch {
     fs::path header, artifact;
     std::string identity;

@@ -1,9 +1,12 @@
-#include "cxx_execute.hpp"
+#include "internal.hpp"
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <elf.h>
-#include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace cxx {
@@ -72,67 +75,120 @@ std::string environment_identity() {
 }
 
 namespace {
-void bypass(Compiler &c, const std::string &reason) {
-    c.cacheable = false;
-    if (c.bypass_reason.empty()) {
-        c.bypass_reason = reason;
+constexpr std::array capability_fields = {
+    &CompilerCapabilities::pch,
+    &CompilerCapabilities::compiler_depfiles,
+    &CompilerCapabilities::linker_depfiles,
+    &CompilerCapabilities::dependency_scanning,
+    &CompilerCapabilities::p1689,
+    &CompilerCapabilities::missing_header_scanning,
+    &CompilerCapabilities::named_modules,
+    &CompilerCapabilities::module_partitions,
+    &CompilerCapabilities::header_units,
+    &CompilerCapabilities::std_module,
+    &CompilerCapabilities::std_compat_module,
+    &CompilerCapabilities::module_mapper,
+    &CompilerCapabilities::reduced_bmi,
+    &CompilerCapabilities::compile_std_module,
+    &CompilerCapabilities::pch_with_modules,
+};
+
+bool pread_all(int fd, void *buffer, std::size_t size, std::uint64_t offset) {
+    auto *out = static_cast<char *>(buffer);
+    while (size != 0) {
+        ssize_t n = ::pread(fd, out, size, static_cast<off_t>(offset));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        out += n;
+        size -= static_cast<std::size_t>(n);
+        offset += static_cast<std::uint64_t>(n);
     }
+    return true;
 }
 
-void record_tool(Compiler &compiler, const std::string &path, bool link_only,
-                 std::set<std::string> &link_tools) {
-    auto record = [&](const std::string &file) {
-        bool existed =
-            compiler.toolchain.contains_file(cxx::absolute(file).string());
-        compiler.toolchain.add_file(file);
-        if (link_only && !existed) {
-            link_tools.insert(cxx::absolute(file).string());
-        }
-    };
+// The executable's ELF interpreter, read with pread (tools can be hundreds
+// of MiB; only the headers are needed).
+struct ElfInterpreter {
+    std::string loader;  // empty for a static executable
+    std::string problem; // non-empty: the tool's closure is opaque
+};
 
-    record(path);
-    std::ifstream input(path, std::ios::binary);
+ElfInterpreter elf_interpreter(const std::string &path) {
+    Fd fd = open_read(path);
     Elf64_Ehdr header{};
-    input.read(reinterpret_cast<char *>(&header), sizeof header);
-    if (!input ||
+    if (fd.value < 0 || !pread_all(fd.value, &header, sizeof header, 0) ||
         std::string_view(reinterpret_cast<const char *>(header.e_ident),
                          SELFMAG) != ELFMAG ||
         header.e_ident[EI_CLASS] != ELFCLASS64 ||
         header.e_ident[EI_DATA] != ELFDATA2LSB) {
-        bypass(compiler, "opaque/non-native compiler wrapper: " + path);
-        return;
+        return {"", "opaque/non-native compiler wrapper: " + path};
     }
     if (header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum > 256) {
-        bypass(compiler, "unrecognized executable program headers");
-        return;
+        return {"", "unrecognized executable program headers"};
     }
-
     for (unsigned i = 0; i < header.e_phnum; ++i) {
-        input.seekg(static_cast<std::streamoff>(header.e_phoff +
-                                                (i * sizeof(Elf64_Phdr))));
         Elf64_Phdr program{};
-        input.read(reinterpret_cast<char *>(&program), sizeof program);
+        if (!pread_all(fd.value, &program, sizeof program,
+                       header.e_phoff + (i * sizeof(Elf64_Phdr)))) {
+            return {"", "unrecognized executable program headers"};
+        }
         if (program.p_type != PT_INTERP) {
             continue;
         }
         if (program.p_filesz < 2 || program.p_filesz > 4096) {
-            bypass(compiler, "invalid executable interpreter");
-            return;
+            return {"", "invalid executable interpreter"};
         }
-
         std::string loader(program.p_filesz, '\0');
-        input.seekg(static_cast<std::streamoff>(program.p_offset));
-        input.read(loader.data(), static_cast<std::streamsize>(loader.size()));
-        loader.pop_back();
-        record(loader);
-
-        auto result = process({loader, "--list", path});
-        if (result.code != 0) {
-            bypass(compiler, "cannot enumerate compiler runtime libraries");
-            return;
+        if (!pread_all(fd.value, loader.data(), loader.size(),
+                       program.p_offset)) {
+            return {"", "invalid executable interpreter"};
         }
+        loader.pop_back();
+        return {loader, ""};
+    }
+    return {};
+}
 
-        std::istringstream lines(result.output);
+// A tool and the files its execution depends on: the executable, its ELF
+// interpreter and the shared libraries that interpreter resolves.
+struct Tool {
+    std::string path;
+    bool link_only = false;
+    Strings closure;
+    ElfInterpreter elf;
+};
+
+// Resolves every tool's runtime closure; the interpreter queries run
+// concurrently.
+void resolve_closures(std::vector<Tool> &tools, Compiler &c,
+                      const ExecutionPolicy &policy) {
+    std::vector<ProcessSpec> specs;
+    std::vector<std::size_t> owners;
+    for (std::size_t i = 0; i < tools.size(); ++i) {
+        auto &tool = tools[i];
+        tool.closure = {tool.path};
+        tool.elf = elf_interpreter(tool.path);
+        if (!tool.elf.problem.empty()) {
+            c.bypass(tool.elf.problem);
+        } else if (!tool.elf.loader.empty()) {
+            tool.closure.push_back(tool.elf.loader);
+            specs.push_back({{tool.elf.loader, "--list", tool.path}, {}, true});
+            owners.push_back(i);
+        }
+    }
+
+    auto results = run_processes(specs, policy.max_subprocesses);
+    for (std::size_t k = 0; k < results.size(); ++k) {
+        auto &tool = tools[owners[k]];
+        if (results[k].code != 0) {
+            c.bypass("cannot enumerate compiler runtime libraries");
+            continue;
+        }
+        std::istringstream lines(results[k].output);
         std::string line;
         while (std::getline(lines, line)) {
             auto arrow = line.find("=> ");
@@ -143,150 +199,62 @@ void record_tool(Compiler &compiler, const std::string &path, bool link_only,
             auto library = trim(line.substr(
                 arrow + 3, end == std::string::npos ? end : end - arrow - 3));
             if (!fs::path(library).is_absolute()) {
-                bypass(compiler, "unresolved compiler runtime library");
-                return;
+                c.bypass("unresolved compiler runtime library");
+                break;
             }
-            record(library);
+            tool.closure.push_back(library);
         }
-        break;
     }
 }
 
+// Probes whose results are merged after all of them complete. Probes
+// marked as flag-dependent use the effective compilation flags (notably
+// -std) and are rerun if the automatic standard is downgraded.
+enum Probe : std::size_t {
+    Macros,
+    Cc1plus,
+    Assembler,
+    Linker,
+    Collect2,
+    SearchPaths,
+    SearchDirs,
+    LinkProbe,
+    FlagDependentCount,
+    Version = FlagDependentCount,
+    Target,
+    Specs,
+    ClangConfig,
+    ProbeCount
+};
+
+constexpr std::array<const char *, 4> helper_names = {"cc1plus", "as", "ld",
+                                                      "collect2"};
 } // namespace
 
-bool system_header(const Compiler &compiler, const fs::path &path) {
-    return within(path, "/usr") || within(path, "/lib") ||
-           within(path, "/lib64") ||
-           within(
-               path,
-               fs::path(compiler.command.front()).parent_path().parent_path());
+std::string CompilerCapabilities::encode() const {
+    std::string out;
+    out.reserve(capability_fields.size());
+    for (auto field : capability_fields) {
+        out.push_back(static_cast<char>(this->*field));
+    }
+    return out;
 }
 
-void classify_flags(Compiler &c, const Options &o) {
-    auto check = [&](const Strings &flags, bool linking) {
-        for (std::size_t i = 0; i < flags.size(); ++i) {
-            const auto &f = flags[i];
-            if (f.starts_with("-Wl,") && f != "-Wl,--as-needed" &&
-                f != "-Wl,--no-as-needed" && f != "-Wl,-z,now" &&
-                f != "-Wl,-z,relro" && !f.starts_with("-Wl,-rpath,")) {
-                bypass(c, "opaque linker option: " + f);
-            }
-
-            if (linking && !f.empty() && f[0] == '-' &&
-                !(f.starts_with("-Wl,") || f.starts_with("-L") ||
-                  f.starts_with("-l") || f.starts_with("-T") ||
-                  f == "-Xlinker" || f.starts_with("-fuse-ld=") ||
-                  f == "-pthread" || f.starts_with("-fopenmp") ||
-                  f.starts_with("-fsanitize=") ||
-                  f.starts_with("-fno-sanitize=") ||
-                  f.starts_with("-stdlib=") || f.starts_with("-m") ||
-                  f == "-static" || f == "-pie" || f == "-no-pie" ||
-                  f == "-s")) {
-                bypass(
-                    c,
-                    "compile option in linker flags; use CPPFLAGS/CXXFLAGS: " +
-                        f);
-            }
-
-            if (f == "-o" ||
-                (f.starts_with("-o") && !f.starts_with("-openmp")) ||
-                f == "--output" || f.starts_with("--output=") || f == "-c" ||
-                f == "-S" || f == "-E" || f.starts_with("-M") || f == "-x" ||
-                f.starts_with("--language") || f == "-" || f == "--" ||
-                f == "-save-temps" || f.starts_with("-save-temps=") ||
-                f.starts_with("-include-pch") || f == "-ignore-pch" ||
-                f == "-fpch-preprocess" || f == "-fsyntax-only") {
-                throw Error("compiler option reserved by the launcher: " + f);
-            }
-            if (f.starts_with("-Wl,") &&
-                (f.find("--output") != std::string::npos ||
-                 f.find(",-o") != std::string::npos ||
-                 f.find("--dependency-file") != std::string::npos)) {
-                throw Error("link output/dependency options are reserved");
-            }
-            if (f == "-Xlinker" && i + 1 < flags.size() &&
-                (flags[i + 1].starts_with("--output") || flags[i + 1] == "-o" ||
-                 flags[i + 1].starts_with("--dependency-file"))) {
-                throw Error("link output/dependency options are reserved");
-            }
-
-            bool argument = f == "-I" || f == "-iquote" || f == "-isystem" ||
-                            f == "-idirafter" || f == "-D" || f == "-U" ||
-                            f == "-L" || f == "-l" || f == "-include" ||
-                            f == "-imacros" || f == "-isysroot" ||
-                            f == "--sysroot" || f == "-B" || f == "-T" ||
-                            f == "-Xlinker";
-            if (argument) {
-                if (i + 1 == flags.size()) {
-                    throw Error("missing operand for compiler option " + f);
-                }
-                if (f == "-Xlinker") {
-                    bypass(c, "opaque linker argument");
-                }
-                ++i;
-                continue;
-            }
-
-            if (f.starts_with('@') || f.starts_with("-Wp,") ||
-                f.starts_with("-Wa,") || f.starts_with("-X") ||
-                f.starts_with("-fplugin") || f.starts_with("-specs") ||
-                f.starts_with("--specs") || f.starts_with("-fmodule") ||
-                f.starts_with("-fprofile") || f.starts_with("-fauto-profile") ||
-                f.starts_with("-flto") || f.starts_with("-fembed")) {
-                bypass(c, "opaque compiler option: " + f);
-                continue;
-            }
-            if (!f.empty() && f[0] != '-') {
-                if (!linking) {
-                    bypass(c, "additional compiler input or wrapper: " + f);
-                }
-                continue;
-            }
-
-            bool known =
-                f.starts_with("-std=") || f.starts_with("-O") ||
-                f.starts_with("-g") || f.starts_with("-W") ||
-                f.starts_with("-D") || f.starts_with("-U") ||
-                f.starts_with("-I") || f.starts_with("-L") ||
-                f.starts_with("-l") || f.starts_with("-m") ||
-                f.starts_with("-iquote") || f.starts_with("-isystem") ||
-                f.starts_with("-idirafter") || f.starts_with("-stdlib=") ||
-                f.starts_with("--sysroot=") || f.starts_with("-fuse-ld=") ||
-                f == "-pthread" || f == "-pipe" || f == "-pedantic" ||
-                f == "-pedantic-errors" || f == "-ansi" || f == "-w" ||
-                f == "-static" || f == "-pie" || f == "-no-pie" || f == "-s" ||
-                f.starts_with("-fno-") || f == "-fexceptions" ||
-                f == "-frtti" || f.starts_with("-fvisibility=") ||
-                f.starts_with("-fdiagnostics-") || f == "-fPIC" ||
-                f == "-fPIE" || f == "-fpic" || f == "-fpie" ||
-                f.starts_with("-fsanitize=") || f.starts_with("-flto") ||
-                f.starts_with("-fopenmp") || f.starts_with("-ffast-math") ||
-                f.starts_with("-ffile-prefix-map=") ||
-                f.starts_with("-fmacro-prefix-map=") ||
-                f.starts_with("-fdebug-prefix-map=");
-            if (!known) {
-                bypass(c, "unclassified compiler option: " + f);
-            }
+CompilerCapabilities CompilerCapabilities::decode(std::string_view data) {
+    CompilerCapabilities out;
+    for (std::size_t i = 0; i < capability_fields.size() && i < data.size();
+         ++i) {
+        auto value = static_cast<std::uint8_t>(data[i]);
+        if (value > static_cast<std::uint8_t>(Capability::Unavailable)) {
+            throw Error("invalid compiler capability record");
         }
-    };
-
-    check(c.compile_flags, false);
-    check(o.flags.ld, true);
-    check(o.flags.libs, true);
-    if (!o.compiler_args.empty()) {
-        bypass(c, "compiler wrapper with opaque inputs");
+        out.*capability_fields[i] = static_cast<Capability>(value);
     }
-
-    for (const auto *name :
-         {"DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES", "LD_PRELOAD",
-          "LD_AUDIT", "CCC_OVERRIDE_OPTIONS", "GCC_COMPARE_DEBUG"}) {
-        if (!env(name).empty()) {
-            bypass(c, "opaque environment variable: " + std::string(name));
-        }
-    }
+    return out;
 }
 
-Compiler discover(const Options &o, Cache &cache, Log &log) {
+Compiler discover(const Options &o, Cache &cache, Log &log,
+                  const ExecutionPolicy &policy) {
     Compiler c;
     std::string executable;
     if (!o.compiler.empty()) {
@@ -328,6 +296,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
     c.compile_flags.insert(
         c.compile_flags.begin(),
         {"-iquote", cxx::absolute(o.script).parent_path().string()});
+    constexpr std::size_t standard_flag = 2;
     classify_flags(c, o);
 
     auto environment = environment_identity();
@@ -343,19 +312,19 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
             auto m = Manifest::parse(read_file(meta));
             std::string reason;
             bool refreshed = false;
-            if (m.extra.size() == 6 && m.valid(reason, refreshed)) {
+            if (m.extra.size() == 6 && m.valid(reason, refreshed, policy)) {
                 c.family = m.extra[0];
                 c.identity = m.extra[1];
                 c.include_roots = unpack(m.extra[2]);
                 c.library_roots = unpack(m.extra[3]);
                 c.compile_flags = unpack(m.extra[4]);
-                c.link_dependencies = m.extra[5] == "yes";
+                c.capabilities = CompilerCapabilities::decode(m.extra[5]);
                 if (refreshed) {
                     atomic_write(meta, m.serialize());
                 }
                 c.toolchain = std::move(m);
-                if (!c.link_dependencies) {
-                    bypass(c, "linker cannot emit dependency files");
+                if (!c.link_dependencies()) {
+                    c.bypass("linker cannot emit dependency files");
                 }
                 log.message("Compiler: " + executable + " (identity HIT)");
                 return c;
@@ -367,35 +336,93 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
     }
 
     TempDir temp(cache.root / "temporary");
-    private_dir(temp.path / "scratch");
-    auto query = [&](const Strings &flags, bool compilation = false) {
-        auto args = c.command;
-        if (compilation) {
-            append(args, c.compile_flags);
-        }
-        append(args, flags);
-        return process(args, temp.path / "scratch");
-    };
+    const auto scratch = temp.path / "scratch";
+    private_dir(scratch);
+    const auto probe_source = temp.path / "probe.cpp";
+    write_file(probe_source, "int main() { return 0; }\n");
+    const auto probe_linkdeps = temp.path / "link.d";
 
-    auto macros = query({"-dM", "-E", "-x", "c++", "/dev/null"}, true);
+    // Every probe of the toolchain is independent of the others, so all run
+    // concurrently; results are merged below in a fixed order.
+    std::vector<ProcessSpec> specs(ProbeCount);
+    auto spec = [&](const Strings &arguments, bool compilation) {
+        ProcessSpec out{c.command, scratch, true};
+        if (compilation) {
+            append(out.args, c.compile_flags);
+        }
+        append(out.args, arguments);
+        return out;
+    };
+    auto set_flag_dependent = [&] {
+        specs[Macros] = spec({"-dM", "-E", "-x", "c++", "/dev/null"}, true);
+        for (std::size_t i = 0; i < helper_names.size(); ++i) {
+            specs[Cc1plus + i] = spec(
+                {"-print-prog-name=" + std::string(helper_names[i])}, true);
+        }
+        specs[SearchPaths] = spec({"-E", "-v", "-x", "c++", "/dev/null"}, true);
+        specs[SearchDirs] = spec({"-print-search-dirs"}, true);
+        Strings link{probe_source.string()};
+        append(link, o.flags.ld);
+        append(link,
+               {"-Xlinker", "--dependency-file=" + probe_linkdeps.string(),
+                "-o", (temp.path / "probe").string()});
+        specs[LinkProbe] = spec(link, true);
+    };
+    set_flag_dependent();
+    specs[Version] = spec({"--version"}, false);
+    specs[Target] = spec({"-dumpmachine"}, false);
+    // Only meaningful for GCC and Clang respectively; the family is not
+    // known yet, and an unneeded probe costs less than serializing.
+    specs[Specs] = spec({"-print-file-name=specs"}, false);
+    specs[ClangConfig] = spec({"--config=cxx_execute-missing-" +
+                                   temp.path.filename().string() + ".cfg",
+                               "-###", "-x", "c++", "/dev/null"},
+                              false);
+
+    // The driver is usually the largest toolchain file (Clang: hundreds of
+    // MiB) and is known before any probe: hash it while the probes run.
+    const auto driver = cxx::absolute(executable).string();
+    std::optional<FileRecord> driver_record;
+    std::jthread driver_hash;
+    if (policy.max_workers > 1) {
+        driver_hash = std::jthread([&] {
+            try {
+                driver_record = inspect_file(driver, nullptr);
+            } catch (const Error &) {
+                // Hashed again below, where the error is reported.
+            }
+        });
+    }
+
+    auto begin = Clock::now();
+    auto results = run_processes(specs, policy.max_subprocesses);
     bool explicit_standard =
         o.standard_explicit ||
         std::ranges::any_of(o.flags.ordered, [](const auto &f) {
             return f.starts_with("-std=");
         });
-    if ((macros.code != 0) && !explicit_standard) {
+    if ((results[Macros].code != 0) && !explicit_standard) {
         for (const auto *standard : {"c++2b", "c++20"}) {
-            c.compile_flags[2] = "-std=" + std::string(standard);
-            macros = query({"-dM", "-E", "-x", "c++", "/dev/null"}, true);
-            if (macros.code == 0) {
-                if (std::string_view(standard) == "c++20") {
-                    std::cerr << "cxx_execute: compiler lacks C++23 mode; "
-                                 "using C++20\n";
-                }
-                break;
+            c.compile_flags[standard_flag] = "-std=" + std::string(standard);
+            set_flag_dependent();
+            auto macros = process(specs[Macros]);
+            if (macros.code != 0) {
+                continue;
             }
+            if (std::string_view(standard) == "c++20") {
+                std::cerr << "cxx_execute: compiler lacks C++23 mode; "
+                             "using C++20\n";
+            }
+            std::vector<ProcessSpec> rerun(specs.begin(),
+                                           specs.begin() + FlagDependentCount);
+            auto again = run_processes(rerun, policy.max_subprocesses);
+            std::ranges::move(again, results.begin());
+            break;
         }
     }
+    log.timing("Toolchain probes", begin);
+
+    const auto &macros = results[Macros];
     if (macros.code != 0) {
         std::cerr << macros.output;
         throw Error("compiler capability probe failed", 1);
@@ -409,37 +436,35 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
         throw Error("only GCC and Clang C++ drivers are supported");
     }
 
+    Strings files;
     if (c.family == "gcc") {
-        auto specs = query({"-print-file-name=specs"});
-        auto path = trim(specs.output);
-        if (specs.code == 0 && fs::is_regular_file(path)) {
-            c.toolchain.add_file(path);
+        auto path = trim(results[Specs].output);
+        if (results[Specs].code == 0 && fs::is_regular_file(path)) {
+            files.push_back(path);
         }
     }
 
-    auto version = query({"--version"});
-    auto target = query({"-dumpmachine"});
-    std::set<std::string> link_tools;
-    record_tool(c, executable, false, link_tools);
-    for (const auto *name : {"cc1plus", "as", "ld", "collect2"}) {
-        auto result = query({"-print-prog-name=" + std::string(name)}, true);
+    std::vector<Tool> tools{{executable, false, {}, {}}};
+    for (std::size_t i = 0; i < helper_names.size(); ++i) {
+        const auto &result = results[Cc1plus + i];
+        const std::string_view name = helper_names[i];
         auto name_or_path = trim(result.output);
         try {
             if ((result.code == 0) && !name_or_path.empty()) {
-                record_tool(c, resolve(name_or_path),
-                            std::string_view(name) == "ld" ||
-                                std::string_view(name) == "collect2",
-                            link_tools);
+                tools.push_back({resolve(name_or_path),
+                                 name == "ld" || name == "collect2",
+                                 {},
+                                 {}});
             }
         } catch (const Error &) {
-            if (c.family == "gcc" || (std::string_view(name) != "cc1plus" &&
-                                      std::string_view(name) != "collect2")) {
-                bypass(c, "unresolved compiler helper: " + name_or_path);
+            if (c.family == "gcc" ||
+                (name != "cc1plus" && name != "collect2")) {
+                c.bypass("unresolved compiler helper: " + name_or_path);
             }
         }
     }
 
-    auto search = query({"-E", "-v", "-x", "c++", "/dev/null"}, true);
+    const auto &search = results[SearchPaths];
     if (search.code != 0) {
         std::cerr << search.output;
         throw Error("cannot discover include paths", 1);
@@ -448,10 +473,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
         // Observe the search paths reported by this build of Clang. Config
         // creation invalidates discovery; active implicit configs have opaque
         // transitive inputs and therefore disable persistent reuse.
-        auto config_probe = query({"--config=cxx_execute-missing-" +
-                                       temp.path.filename().string() + ".cfg",
-                                   "-###", "-x", "c++", "/dev/null"});
-        std::istringstream config_lines(config_probe.output);
+        std::istringstream config_lines(results[ClangConfig].output);
         std::string config_line;
         bool observed_search = false;
         const std::string marker = "was searched for in the directory: ";
@@ -465,22 +487,20 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
                 for (fs::directory_iterator it(directory, ec), end;
                      !ec && it != end; it.increment(ec)) {
                     if (it->path().extension() == ".cfg") {
-                        bypass(c,
-                               "potential implicit compiler configuration: " +
-                                   it->path().string());
+                        c.bypass("potential implicit compiler configuration: " +
+                                 it->path().string());
                     }
                 }
                 if (ec && ec != std::errc::no_such_file_or_directory) {
-                    bypass(c,
-                           "cannot inspect compiler configuration directory");
+                    c.bypass("cannot inspect compiler configuration directory");
                 }
                 observed_search = true;
             }
         }
         if (!observed_search ||
             search.output.find("Configuration file:") != std::string::npos) {
-            bypass(c, "implicit compiler configuration or unobservable config "
-                      "search");
+            c.bypass("implicit compiler configuration or unobservable config "
+                     "search");
         }
     }
 
@@ -537,19 +557,19 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
         if (flag.starts_with("-fuse-ld=")) {
             auto selected = flag.substr(9);
             try {
-                record_tool(c,
-                            resolve(selected.find('/') == std::string::npos
-                                        ? "ld." + selected
-                                        : selected),
-                            true, link_tools);
+                tools.push_back({resolve(selected.find('/') == std::string::npos
+                                             ? "ld." + selected
+                                             : selected),
+                                 true,
+                                 {},
+                                 {}});
             } catch (const Error &) {
-                bypass(c, "unresolved selected linker: " + selected);
+                c.bypass("unresolved selected linker: " + selected);
             }
         }
     }
 
-    auto dirs = query({"-print-search-dirs"}, true);
-    std::istringstream directory_lines(dirs.output);
+    std::istringstream directory_lines(results[SearchDirs].output);
     while (std::getline(directory_lines, line)) {
         if (line.starts_with("libraries: =")) {
             c.library_roots = paths(line.substr(12));
@@ -568,9 +588,6 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
             }
         }
     }
-    if (fs::is_regular_file("/etc/ld.so.cache")) {
-        c.toolchain.add_file("/etc/ld.so.cache");
-    }
 
     // Detect newly installed GCC toolchains selected implicitly by Clang.
     for (const auto *p :
@@ -585,36 +602,79 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
         }
     }
 
-    auto source = temp.path / "probe.cpp";
-    write_file(source, "int main() { return 0; }\n");
-    auto args = c.command;
-    append(args, c.compile_flags);
-    args.push_back(source.string());
-    append(args, o.flags.ld);
-    append(args,
-           {"-Xlinker", "--dependency-file=" + (temp.path / "link.d").string(),
-            "-o", (temp.path / "probe").string()});
-    auto link = process(args, temp.path / "scratch");
-    c.link_dependencies = link.code == 0 && fs::exists(temp.path / "link.d");
-    if (!c.link_dependencies) {
-        bypass(c, "linker cannot emit dependency files for these flags");
+    begin = Clock::now();
+    resolve_closures(tools, c, policy);
+    log.timing("Toolchain closure", begin);
+
+    // Files in a fixed order: identity does not depend on scheduling. A file
+    // first reached through a link-only tool is excluded from the compiler
+    // identity (it is still validated).
+    std::set<std::string> link_tools;
+    std::set<std::string> seen;
+    Strings ordered;
+    auto take = [&](const std::string &file, bool link_only) {
+        auto path = cxx::absolute(file).string();
+        if (seen.insert(path).second) {
+            ordered.push_back(path);
+            if (link_only) {
+                link_tools.insert(path);
+            }
+        }
+    };
+    for (const auto &file : files) {
+        take(file, false);
+    }
+    for (const auto &tool : tools) {
+        for (const auto &file : tool.closure) {
+            take(file, tool.link_only);
+        }
+    }
+    if (fs::is_regular_file("/etc/ld.so.cache")) {
+        take("/etc/ld.so.cache", false);
+    }
+    const bool native = std::ranges::any_of(c.compile_flags, [](const auto &f) {
+        return f.find("native") != std::string::npos;
+    });
+    if (native) {
+        // Kernel boot identity prevents reusing native code after a
+        // reboot/hardware change.
+        take("/proc/sys/kernel/random/boot_id", false);
     }
 
-    Strings identities{pack(c.command), version.output, target.output,
-                       macros.output, environment};
+    begin = Clock::now();
+    if (driver_hash.joinable()) {
+        driver_hash.join();
+    }
+    std::vector<FileRecord> records(ordered.size());
+    parallel_for(policy, ordered.size(), [&](std::size_t i) {
+        records[i] = driver_record && ordered[i] == driver
+                         ? *driver_record
+                         : inspect_file(ordered[i], nullptr);
+    });
+    for (const auto &record : records) {
+        c.toolchain.add_record(record);
+    }
+    log.timing("Toolchain hashing", begin);
+
+    c.capabilities.pch = Capability::Available;
+    c.capabilities.compiler_depfiles = Capability::Available;
+    c.capabilities.linker_depfiles =
+        results[LinkProbe].code == 0 && fs::exists(probe_linkdeps)
+            ? Capability::Available
+            : Capability::Unavailable;
+    if (!c.link_dependencies()) {
+        c.bypass("linker cannot emit dependency files for these flags");
+    }
+
+    Strings identities{pack(c.command), results[Version].output,
+                       results[Target].output, macros.output, environment};
     for (const auto &f : c.toolchain.files()) {
         if (!link_tools.contains(f.path)) {
             append(identities, {f.path, f.link, hex(f.digest)});
         }
     }
-    for (const auto &flag : c.compile_flags) {
-        if (flag.find("native") != std::string::npos) {
-            identities.push_back(read_file("/proc/sys/kernel/random/boot_id"));
-            // Kernel boot identity prevents reusing native code after a
-            // reboot/hardware change.
-            c.toolchain.add_file("/proc/sys/kernel/random/boot_id");
-            break;
-        }
+    if (native) {
+        identities.push_back(read_file("/proc/sys/kernel/random/boot_id"));
     }
 
     c.identity = hash(pack(identities));
@@ -623,7 +683,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log) {
                          pack(c.include_roots),
                          pack(c.library_roots),
                          pack(c.compile_flags),
-                         c.link_dependencies ? "yes" : "no"};
+                         c.capabilities.encode()};
     if (c.cacheable) {
         atomic_write(meta, c.toolchain.serialize());
     }

@@ -145,6 +145,40 @@ std::optional<Digest> hash_file(const std::string &path) {
 }
 } // namespace
 
+FileRecord inspect_file(const std::string &path, std::string *contents) {
+    Fd fd = open_read(path);
+    struct stat before{};
+    if (fd.value < 0 || ::fstat(fd.value, &before) != 0 ||
+        !S_ISREG(before.st_mode)) {
+        throw Error("untrackable dependency: " + path);
+    }
+    const auto observed = to_file_stat(before);
+
+    sha256::Hasher hasher;
+    std::string text;
+    if (contents != nullptr) {
+        text.reserve(observed.size);
+    }
+    const bool read =
+        read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            hasher.update(data, n);
+            if (contents != nullptr) {
+                text.append(data, n);
+            }
+        });
+    struct stat after{};
+    // The descriptor detects writes during the read; the path detects a
+    // replacement (rename) of the file it names.
+    if (!read || ::fstat(fd.value, &after) != 0 ||
+        to_file_stat(after) != observed || file_stat(path) != observed) {
+        throw Error("dependency changed while hashing: " + path);
+    }
+    if (contents != nullptr) {
+        *contents = std::move(text);
+    }
+    return {path, observed, link_fingerprint(path), hasher.finish()};
+}
+
 std::set<std::string> observed_directories(const Manifest &manifest) {
     std::set<std::string> paths;
     for (const auto &d : manifest.dirs()) {
@@ -282,49 +316,17 @@ void Manifest::add_file(const fs::path &path, std::string *contents,
         return;
     }
 
-    Fd fd = open_read(p);
-    struct stat before{};
-    if (fd.value < 0 || ::fstat(fd.value, &before) != 0 ||
-        !S_ISREG(before.st_mode)) {
-        throw Error("untrackable dependency: " + p);
-    }
-    const auto observed = to_file_stat(before);
-
     if (contents == nullptr && known != nullptr) {
         // Identical metadata to an observation made (and validated) during
         // this invocation: the same trust as Manifest::valid(), which does
         // not reread unchanged files.
         if (const auto *k = known->find_file(p);
-            k != nullptr && k->stat == observed) {
+            k != nullptr && k->stat == file_stat(p)) {
             add_record(*k);
             return;
         }
     }
-
-    sha256::Hasher hasher;
-    std::string text;
-    if (contents != nullptr) {
-        text.reserve(observed.size);
-    }
-    const bool read =
-        read_chunks(fd.value, [&](const char *data, std::size_t n) {
-            hasher.update(data, n);
-            if (contents != nullptr) {
-                text.append(data, n);
-            }
-        });
-    struct stat after{};
-    // The descriptor detects writes during the read; the path detects a
-    // replacement (rename) of the file it names.
-    if (!read || ::fstat(fd.value, &after) != 0 ||
-        to_file_stat(after) != observed || file_stat(p) != observed) {
-        throw Error("dependency changed while hashing: " + p);
-    }
-
-    add_record(FileRecord{p, observed, link_fingerprint(p), hasher.finish()});
-    if (contents != nullptr) {
-        *contents = std::move(text);
-    }
+    add_record(inspect_file(p, contents));
 }
 
 void Manifest::add_record(const FileRecord &record) {

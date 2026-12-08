@@ -177,7 +177,7 @@ int run(int argc, char **argv) {
     // Created after the direct hit, which needs no concurrency.
     const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     auto begin = Clock::now();
-    auto compiler = discover(o, cache, log);
+    auto compiler = discover(o, cache, log, policy);
     log.timing("Compiler identity", begin);
     if (volatile_source(source, false)) {
         compiler.cacheable = false;
@@ -287,7 +287,7 @@ int run(int argc, char **argv) {
                       "cxx_execute_object"});
         append(args, o.flags.ld);
         append(args, o.flags.libs);
-        if (compiler.link_dependencies) {
+        if (compiler.link_dependencies()) {
             append(args,
                    {"-Xlinker", "--dependency-file=" + linkdeps.string()});
         }
@@ -317,7 +317,7 @@ int run(int argc, char **argv) {
                               "-MT", "cxx_execute_object"});
                 append(args, o.flags.ld);
                 append(args, o.flags.libs);
-                if (compiler.link_dependencies) {
+                if (compiler.link_dependencies()) {
                     append(args, {"-Xlinker",
                                   "--dependency-file=" + linkdeps.string()});
                 }

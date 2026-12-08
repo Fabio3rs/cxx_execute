@@ -13,4 +13,8 @@ Fd open_read(const fs::path &path);
 // Calls sink(data, size) for each chunk read from fd; false on a read error.
 bool read_chunks(int fd,
                  const std::function<void(const char *, std::size_t)> &sink);
+// Observes one regular file at an absolute path: metadata, canonical path
+// and digest from a single read that also detects concurrent modification.
+// The content is returned through contents when requested.
+FileRecord inspect_file(const std::string &path, std::string *contents);
 } // namespace cxx

@@ -249,6 +249,29 @@ int main() {
         }
 
         {
+            CompilerCapabilities caps;
+            caps.pch = Capability::Available;
+            caps.linker_depfiles = Capability::Unavailable;
+            caps.pch_with_modules = Capability::Available;
+            require(CompilerCapabilities::decode(caps.encode()) == caps,
+                    "capabilities round trip");
+            // Records written before a capability existed decode it as
+            // Unknown.
+            auto prefix = caps.encode().substr(0, 3);
+            auto decoded = CompilerCapabilities::decode(prefix);
+            require(decoded.linker_depfiles == Capability::Unavailable &&
+                        decoded.pch_with_modules == Capability::Unknown,
+                    "capabilities decode older records");
+            failed = false;
+            try {
+                CompilerCapabilities::decode("\x07");
+            } catch (const Error &) {
+                failed = true;
+            }
+            require(failed, "invalid capability rejected");
+        }
+
+        {
             auto policy = ExecutionPolicy::from_jobs(4);
             require(policy.max_workers == 4 && policy.max_subprocesses == 4,
                     "explicit jobs");

@@ -815,6 +815,32 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"discovery_identity_independent_of_jobs",
+         [](Fixture &f) {
+             // The binary key includes the toolchain identity: a hit after
+             // rediscovery proves that concurrent probes and hashing merge
+             // deterministically.
+             f.external();
+             auto p = f.source("int main(){return 0;}\n");
+             auto metadata = f.root / "cache/cxx_execute/metadata";
+             for (auto &c : compilers) {
+                 f.invoke(c, p, 0, {"--no-pch", "--verbose", "--jobs=1"});
+                 for (const auto *jobs : {"--jobs=8", "--jobs=auto"}) {
+                     for (auto &m : files(metadata)) {
+                         if (m.filename().string().starts_with("compiler-")) {
+                             fs::remove(m);
+                         }
+                     }
+                     auto r =
+                         f.invoke(c, p, 0, {"--no-pch", "--verbose", jobs});
+                     contains(r.err, "identity MISS");
+                     contains(r.err, "Binary cache: HIT");
+                 }
+             }
+             contains(f.invoke(compilers[0], p, 2, {"--jobs=0"}).err,
+                      "jobs must be auto");
+         }},
+
         {"compilation_interruption_does_not_publish", [](Fixture &f) {
              auto wrapper = f.root / "compiler-wrapper";
              auto marker = f.root / "started";
