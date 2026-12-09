@@ -83,6 +83,21 @@ std::set<std::string> include_spellings(std::string_view text) {
     return out;
 }
 
+Strings split_lines(std::string_view text) {
+    Strings out;
+    std::size_t at = 0;
+    while (at <= text.size()) {
+        auto end = text.find('\n', at);
+        if (end == std::string_view::npos) {
+            out.emplace_back(text.substr(at));
+            break;
+        }
+        out.emplace_back(text.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+
 std::string joined(const Strings &items) {
     std::string out;
     for (const auto &item : items) {
@@ -188,13 +203,16 @@ void Invocation::read_units() {
 std::string Invocation::policy_fields() const {
     if (!o_.dependency_tracking && !o_.auto_link && !o_.modules &&
         o_.packages.empty() && o_.sources.empty() && !o_.static_link &&
-        !o_.workspace_artifacts) {
+        !o_.workspace_artifacts && !o_.compile_commands) {
         return {};
     }
+    // compile_commands too: a run asking for the database builds it (a
+    // direct hit of a run that did not would skip it).
     return pack({"policies-1", o_.dependency_tracking ? "tracking" : "",
                  o_.auto_link ? "auto-link" : "", o_.modules ? "modules" : "",
                  o_.static_link ? "static" : "",
                  o_.workspace_artifacts ? "workspace" : "global",
+                 o_.compile_commands ? "compile-commands" : "",
                  pack(o_.packages), pack(o_.sources)});
 }
 
@@ -485,6 +503,27 @@ Strings Invocation::found_header_packages(
 void Invocation::scan_dependencies() {
     if (!o_.dependency_tracking) {
         return;
+    }
+    // Header units are refused before scanning: GCC cannot even scan an
+    // import of a header unit that is not built yet.
+    if (o_.modules) {
+        for (const auto &u : units_) {
+            for (const auto &line : split_lines(u.text)) {
+                auto t = trim(line);
+                if (t.starts_with("export ")) {
+                    t = trim(t.substr(7));
+                }
+                if (t.starts_with("import") && t.size() > 6) {
+                    auto rest = trim(t.substr(6));
+                    if (rest.starts_with('<') || rest.starts_with('"')) {
+                        throw Error(u.display + ": header units (" + t +
+                                        ") are not supported; #include the "
+                                        "header or use a named module",
+                                    2);
+                    }
+                }
+            }
+        }
     }
     auto begin = Clock::now();
     // With modules enabled the module-aware backend is used whatever the

@@ -71,4 +71,11 @@ if(ENABLE_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/scan_integration.cpp $<TARGET_FILE:cxx_execute>)
   set_tests_properties(scan_integration PROPERTIES TIMEOUT 600
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME build_integration COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/build_integration.cpp $<TARGET_FILE:cxx_execute>)
+  set_tests_properties(build_integration PROPERTIES TIMEOUT 900
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
