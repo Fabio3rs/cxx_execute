@@ -421,9 +421,15 @@ lidos, não as arestas entre includes, e o grafo não inventa essas arestas.
 | `gcc` | GCC 14+ e unidades com `module`/`import` | `-fmodules-ts -fdeps-format=p1689r5` + depfile no mesmo processo |
 | `clang` | Clang e unidades com módulos | `clang-scan-deps -format=p1689` da mesma versão (major.minor) do Clang selecionado, + depfile; várias unidades numa única compilation database |
 
-`auto` escolhe `legacy` salvo quando a unidade declara ou importa módulos (um
-teste léxico que ignora comentários, strings e linhas de continuação, nunca
-tomado como fato). Se um header incluído importar módulos, a varredura
+`auto` escolhe `legacy` salvo quando a unidade declara ou importa módulos. Isso
+é um teste léxico, nunca tomado como fato. Ele junta linhas de continuação e
+ignora comentários, strings, raw strings, literais de caractere e linhas `#`.
+No início de uma linha, aceita `export` opcional seguido de `module` (com
+identificador, `:` ou `;` depois) ou de `import` (com identificador, `:` sem
+`::`, `<...>` ou `"..."` depois). Código condicional não é avaliado. O mesmo
+teste encontra os header units recusados com `--modules`, e, no caminho
+tradicional (sem varredura), uma compilação que falha num script com módulos
+ganha a dica de usar `--modules`. Se um header incluído importar módulos, a varredura
 `auto` é refeita com o backend de módulos; com `--backend=legacy` explícito o
 resultado fica `inconclusive`. Com `modules = true`, a execução usa sempre o
 backend de módulos. O backend pedido faz parte da identidade do resultado

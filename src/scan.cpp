@@ -218,44 +218,234 @@ DependencyScanResult DependencyScanResult::parse(std::string_view data) {
     return out;
 }
 
-bool declares_modules(std::string_view source) {
-    std::istringstream lines{std::string(source)};
-    std::string line;
-    bool in_comment = false;
-    while (std::getline(lines, line)) {
-        std::string t = trim(line);
-        // Block comments before the first token ("/* x */ import m;"),
-        // possibly spanning lines.
+namespace {
+// Translation phase 2: removes backslash-newline pairs.
+std::string spliced(std::string_view source) {
+    std::string out;
+    out.reserve(source.size());
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\\') {
+            auto j = i + 1;
+            while (j < source.size() &&
+                   (source[j] == ' ' || source[j] == '\t')) {
+                ++j; // GCC and Clang accept whitespace before the newline
+            }
+            if (j < source.size() && source[j] == '\n') {
+                i = j;
+                continue;
+            }
+            if (j + 1 < source.size() && source[j] == '\r' &&
+                source[j + 1] == '\n') {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push_back(source[i]);
+    }
+    return out;
+}
+
+bool identifier_start(char c) {
+    return std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+           (static_cast<unsigned char>(c) >= 0x80);
+}
+
+bool identifier_char(char c) {
+    return identifier_start(c) || std::isdigit(static_cast<unsigned char>(c));
+}
+} // namespace
+
+ModuleDirectives module_directives(std::string_view source) {
+    ModuleDirectives out;
+    const auto text = spliced(source);
+    const auto n = text.size();
+    std::size_t i = 0;
+
+    // The kinds of token this needs: identifiers, a few punctuators and
+    // header names; literals and comments are skipped whole.
+    enum class Kind : std::uint8_t { End, Newline, Identifier, Other };
+    struct Token {
+        Kind kind = Kind::End;
+        std::string_view text;
+    };
+    auto skip_literal = [&](std::size_t quote) {
+        // quote: the opening ' or "; ends after the closing one or the line.
+        const char q = text[quote];
+        std::size_t j = quote + 1;
+        while (j < n && text[j] != q && text[j] != '\n') {
+            j += text[j] == '\\' ? 2 : 1;
+        }
+        return std::min(n, j + 1);
+    };
+    auto skip_raw = [&](std::size_t quote) {
+        // R"delim( ... )delim"
+        auto open = text.find('(', quote + 1);
+        if (open == std::string::npos || open - quote - 1 > 16) {
+            return skip_literal(quote);
+        }
+        auto close = ")" + text.substr(quote + 1, open - quote - 1) + "\"";
+        auto end = text.find(close, open + 1);
+        return end == std::string::npos ? n : end + close.size();
+    };
+    auto next = [&]() -> Token {
         for (;;) {
-            if (in_comment) {
-                auto end = t.find("*/");
-                if (end == std::string::npos) {
-                    t.clear();
+            while (i < n &&
+                   (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' ||
+                    text[i] == '\f' || text[i] == '\v')) {
+                ++i;
+            }
+            if (i >= n) {
+                return {};
+            }
+            if (text.compare(i, 2, "//") == 0) {
+                while (i < n && text[i] != '\n') {
+                    ++i;
+                }
+                continue;
+            }
+            if (text.compare(i, 2, "/*") == 0) {
+                auto end = text.find("*/", i + 2);
+                i = end == std::string::npos ? n : end + 2;
+                continue; // a comment is whitespace, even across lines
+            }
+            const auto start = i;
+            const char c = text[i];
+            if (c == '\n') {
+                ++i;
+                return {Kind::Newline, std::string_view(text).substr(start, 1)};
+            }
+            if (identifier_start(c)) {
+                while (i < n && identifier_char(text[i])) {
+                    ++i;
+                }
+                auto word = std::string_view(text).substr(start, i - start);
+                if (i < n && text[i] == '"') {
+                    // Encoding prefixes and raw strings.
+                    if (word == "R" || word == "u8R" || word == "uR" ||
+                        word == "UR" || word == "LR") {
+                        i = skip_raw(i);
+                        return {Kind::Other, word};
+                    }
+                    if (word == "u8" || word == "u" || word == "U" ||
+                        word == "L") {
+                        i = skip_literal(i);
+                        return {Kind::Other, word};
+                    }
+                }
+                if (i < n && text[i] == '\'' &&
+                    (word == "u8" || word == "u" || word == "U" ||
+                     word == "L")) {
+                    i = skip_literal(i);
+                    return {Kind::Other, word};
+                }
+                return {Kind::Identifier, word};
+            }
+            if (std::isdigit(static_cast<unsigned char>(c)) != 0 ||
+                (c == '.' && i + 1 < n &&
+                 std::isdigit(static_cast<unsigned char>(text[i + 1])) != 0)) {
+                // pp-number, with digit separators and exponent signs.
+                ++i;
+                while (i < n) {
+                    const char d = text[i];
+                    if ((d == '+' || d == '-') &&
+                        std::string_view("eEpP").find(text[i - 1]) !=
+                            std::string_view::npos) {
+                        ++i;
+                    } else if (identifier_char(d) || d == '.' ||
+                               (d == '\'' && i + 1 < n &&
+                                identifier_char(text[i + 1]))) {
+                        ++i;
+                    } else {
+                        break;
+                    }
+                }
+                return {Kind::Other,
+                        std::string_view(text).substr(start, i - start)};
+            }
+            if (c == '"' || c == '\'') {
+                i = skip_literal(i);
+                return {Kind::Other,
+                        std::string_view(text).substr(start, i - start)};
+            }
+            if (c == ':' && i + 1 < n && text[i + 1] == ':') {
+                i += 2;
+                return {Kind::Other, "::"};
+            }
+            ++i;
+            return {Kind::Other, std::string_view(text).substr(start, 1)};
+        }
+    };
+
+    bool line_start = true;
+    while (i < n) {
+        auto t = next();
+        if (t.kind == Kind::End) {
+            break;
+        }
+        if (t.kind == Kind::Newline) {
+            line_start = true;
+            continue;
+        }
+        const bool first = line_start;
+        line_start = false;
+        if (!first) {
+            continue;
+        }
+        if (t.text == "#") {
+            // A directive: its line is not C++ tokens (#define X import y;).
+            while (i < n && text[i] != '\n') {
+                auto u = next();
+                if (u.kind == Kind::Newline || u.kind == Kind::End) {
+                    line_start = true;
                     break;
                 }
-                in_comment = false;
-                t = trim(t.substr(end + 2));
             }
-            if (!t.starts_with("/*")) {
-                break;
-            }
-            in_comment = true;
-            t = t.substr(2);
+            continue;
         }
-        if (t.starts_with("export") &&
-            (t.size() == 6 || t[6] == ' ' || t[6] == '\t')) {
-            t = trim(t.substr(6));
+        if (t.kind != Kind::Identifier) {
+            continue;
         }
-        for (std::string_view keyword : {"module", "import"}) {
-            if (t.starts_with(keyword) &&
-                (t.size() == keyword.size() ||
-                 std::string_view(" \t;<\":").find(t[keyword.size()]) !=
-                     std::string_view::npos)) {
-                return true;
+        auto keyword = t;
+        if (keyword.text == "export") {
+            keyword = next();
+            if (keyword.kind == Kind::Newline) {
+                line_start = true;
+                continue;
             }
         }
+        if (keyword.kind != Kind::Identifier ||
+            (keyword.text != "module" && keyword.text != "import")) {
+            continue;
+        }
+        // Header names are lexed only here (after import).
+        while (i < n && (text[i] == ' ' || text[i] == '\t')) {
+            ++i;
+        }
+        if (keyword.text == "import" && i < n &&
+            (text[i] == '<' || text[i] == '"')) {
+            const char close = text[i] == '<' ? '>' : '"';
+            auto end = text.find_first_of(std::string{close, '\n'}, i + 1);
+            if (end != std::string::npos && text[end] == close) {
+                out.found = true;
+                out.header_units.push_back(text.substr(i, end - i + 1));
+                i = end + 1;
+            }
+            continue;
+        }
+        auto after = next();
+        if (after.kind == Kind::Newline) {
+            line_start = true;
+        }
+        const bool directive = after.kind == Kind::Identifier ||
+                               after.text == ":" ||
+                               (keyword.text == "module" && after.text == ";");
+        out.found = out.found || directive;
     }
-    return false;
+    return out;
+}
+
+bool declares_modules(std::string_view source) {
+    return module_directives(source).found;
 }
 
 void parse_p1689(std::string_view text, DependencyScanResult &out) {

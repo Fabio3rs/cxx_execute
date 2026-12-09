@@ -98,9 +98,17 @@ struct ScanRequest {
     bool use_cache = true;
 };
 
-// Lexical hint only, used to select a module-aware backend: a line starting
-// with "module", "export module", "import" or "export import". Never taken
-// as a dependency fact.
+// Module and import lines found lexically: after line splicing, outside
+// comments, string/character/raw literals and # directives, at the start
+// of a line, "export"(opt) then "module" followed by an identifier, ":" or
+// ";", or "import" followed by an identifier, ":" (not "::"), a header name
+// or a string. Conditional code is not evaluated: a hint for choosing the
+// module-aware scanner, never a dependency fact.
+struct ModuleDirectives {
+    bool found = false;
+    std::vector<std::string> header_units; // "<vector>", "\"x.hpp\""
+};
+ModuleDirectives module_directives(std::string_view source);
 bool declares_modules(std::string_view source);
 
 // Parses P1689 (r5, both GCC's and clang-scan-deps' spelling) for one rule.

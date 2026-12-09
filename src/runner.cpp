@@ -66,21 +66,6 @@ std::set<std::string> include_spellings(std::string_view text) {
     return out;
 }
 
-Strings split_lines(std::string_view text) {
-    Strings out;
-    std::size_t at = 0;
-    while (at <= text.size()) {
-        auto end = text.find('\n', at);
-        if (end == std::string_view::npos) {
-            out.emplace_back(text.substr(at));
-            break;
-        }
-        out.emplace_back(text.substr(at, end - at));
-        at = end + 1;
-    }
-    return out;
-}
-
 std::string joined(const Strings &items) {
     std::string out;
     for (const auto &item : items) {
@@ -501,20 +486,12 @@ void Invocation::scan_dependencies() {
     // import of a header unit that is not built yet.
     if (o_.modules) {
         for (const auto &u : units_) {
-            for (const auto &line : split_lines(u.text)) {
-                auto t = trim(line);
-                if (t.starts_with("export ")) {
-                    t = trim(t.substr(7));
-                }
-                if (t.starts_with("import") && t.size() > 6) {
-                    auto rest = trim(t.substr(6));
-                    if (rest.starts_with('<') || rest.starts_with('"')) {
-                        throw Error(u.display + ": header units (" + t +
-                                        ") are not supported; #include the "
-                                        "header or use a named module",
-                                    2);
-                    }
-                }
+            if (auto d = module_directives(u.text); !d.header_units.empty()) {
+                throw Error(u.display + ": header units (import " +
+                                d.header_units.front() +
+                                ";) are not supported; #include the header "
+                                "or use a named module",
+                            2);
             }
         }
     }
@@ -992,6 +969,15 @@ int Invocation::build_single() {
             std::cerr << result.output;
         }
         if (result.code != 0) {
+            // The traditional path compiles without module support: a
+            // failing script that declares or imports modules gets a hint
+            // (only after a failure, so a success costs nothing).
+            if (!o.modules && declares_modules(source)) {
+                std::cerr << "cxx_execute: note: " << o.script
+                          << " declares or imports C++ modules; run it with "
+                             "--modules (or modules = true in its "
+                             ".cxx.conf)\n";
+            }
             return result.code;
         }
         if (!safe_file(output)) {

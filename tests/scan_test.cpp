@@ -138,6 +138,37 @@ void test_declares_modules() {
           "multi-line comment, import");
     check(declares_modules("export\timport m;\n"), "export, tab");
     check(!declares_modules("exported_value = 1;\n"), "identifier export");
+    // Literals, splices and directives are not module lines.
+    check(!declares_modules("auto s = R\"(\nimport foo;\n)\";\n"),
+          "raw string");
+    check(!declares_modules("auto s = u8R\"x(\nmodule m;\n)x\";\n"),
+          "prefixed raw string with delimiter");
+    check(!declares_modules("const char*s=\"a\\\nimport x;\";\n"),
+          "string continued on the next line");
+    check(!declares_modules("#define X \\\n  import foo;\n"),
+          "macro definition continued");
+    check(!declares_modules("int x = 1'000;\nchar c = '\\'';\n"),
+          "digit separator and character literal");
+    check(declares_modules("exp\\\nort module m;\n"), "spliced keyword");
+    check(declares_modules("export /* note */ module neg;\n"),
+          "comment between export and module");
+    check(declares_modules("import\"h.hpp\";\n"), "header unit, quotes");
+    // The tokens after the keyword decide ([cpp.module], [cpp.import]).
+    check(!declares_modules("int module;\nmodule = 3;\n"),
+          "module as a variable");
+    check(!declares_modules("import::f();\n"), "import then ::");
+    check(!declares_modules("import(3);\n"), "import as a function");
+    check(declares_modules("module :private;\n"), "private fragment");
+    check(declares_modules("import :part;\n"), "partition import");
+    check(!declares_modules("x = 1; import m;\n"), "not at a line start");
+    // Header units, as written.
+    auto d = module_directives("import <vector>;\n"
+                               "/*\nimport <hidden>;\n*/\n"
+                               "auto t = R\"(\nimport <text>\n)\";\n"
+                               "export import \"local.hpp\";\n");
+    check(d.found && d.header_units ==
+                         std::vector<std::string>{"<vector>", "\"local.hpp\""},
+          "header units");
 }
 
 void test_depfile(const fs::path &root) {

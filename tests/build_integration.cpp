@@ -622,6 +622,15 @@ int main(int argc, char **argv) {
                           "cycle");
                  auto h = f.script(c, {"--modules"}, hu, 2);
                  contains(h.err, "header units");
+                 // Only real import lines: text in a raw string or a
+                 // comment is not a header unit.
+                 auto text =
+                     f.file("text.cpp", "/*\nimport <hidden>;\n*/\n"
+                                        "#include <cstring>\n"
+                                        "int main(){return std::strlen(R\"(\n"
+                                        "import <file> loads a file\n)\") "
+                                        "== 28 ? 7 : 1;}\n");
+                 f.script(c, {"--modules"}, text, 7);
                  // Modules in use without modules enabled.
                  contains(f.script(c,
                                    {"--dependency-tracking", "--source",
@@ -630,6 +639,11 @@ int main(int argc, char **argv) {
                               .err,
                           "enable modules");
              }
+             // The traditional path (no scan) hints at --modules when a
+             // script using modules fails to compile.
+             auto hinted = f.script(compilers[0], {}, cyc, 1);
+             contains(hinted.err, "declares or imports C++ modules");
+             contains(hinted.err, "--modules");
              if (!gcc_modules.empty()) {
                  auto s = f.file("s.cpp", "import std;\nint main(){}\n");
                  contains(f.script(gcc_modules, {"--modules"}, s, 2).err,
