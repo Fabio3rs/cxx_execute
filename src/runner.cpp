@@ -99,6 +99,9 @@ class Invocation {
 
   private:
     Options o_;
+    // --compile-commands without this script's entry (or the database):
+    // cached binaries are not used, so the build writes it again.
+    bool database_missing_ = false;
     const Flags base_flags_; // before package flags
     Log &log_;
     Cache &cache_;
@@ -200,6 +203,12 @@ std::string Invocation::policy_fields() const {
 }
 
 void Invocation::fast_lookup() {
+    if (o_.compile_commands &&
+        !compile_commands_present(ArtifactStore::workspace(workspace_root(o_)),
+                                  o_.script)) {
+        database_missing_ = true;
+        log_.message("Compilation database: no entry for this script");
+    }
     // --cache=exists: the receipt names the binary last built or used for
     // this script path and these options; the source is not read. Keyed
     // like the direct receipt, without the contents.
@@ -227,7 +236,7 @@ void Invocation::fast_lookup() {
     exists_key_ = hash(pack(exists_fields));
     exists_metadata_ = cache_.root / "metadata" / ("exists-" + exists_key_);
     if (o_.cache_mode == CacheMode::Exists && !o_.rebuild &&
-        safe_file(exists_metadata_)) {
+        !database_missing_ && safe_file(exists_metadata_)) {
         auto lookup_start = Clock::now();
         try {
             auto receipt = Manifest::parse(read_file(exists_metadata_));
@@ -296,7 +305,7 @@ void Invocation::fast_lookup() {
     direct_lock_ =
         std::make_unique<Lock>(cache_.lock_path("direct-" + direct_key_));
     auto lookup_start = Clock::now();
-    if (o_.rebuild || !safe_file(direct_metadata_)) {
+    if (o_.rebuild || database_missing_ || !safe_file(direct_metadata_)) {
         return;
     }
     try {
@@ -850,8 +859,8 @@ int Invocation::build_single() {
     auto metadata = cache.root / "metadata" / ("bin-" + key);
     Lock lock(cache.lock_path("bin-" + key));
     auto begin = Clock::now();
-    if (compiler.cacheable && !o.rebuild && safe_file(binary) &&
-        safe_file(metadata)) {
+    if (compiler.cacheable && !o.rebuild && !database_missing_ &&
+        safe_file(binary) && safe_file(metadata)) {
         try {
             auto manifest = Manifest::parse(read_file(metadata));
             std::string reason;
@@ -1094,13 +1103,15 @@ int Invocation::build_single() {
         if (o.compile_commands) {
             // The script as clangd sees it: its "#!" line is not C++ to a
             // compiler reading the file itself (see README).
-            CompileCommand command{fs::current_path().string(), script.string(),
-                                   compiler.command};
+            CompileCommand command{fs::current_path().string(),
+                                   script.string(),
+                                   compiler.command,
+                                   {}};
             append(command.arguments, consuming_flags(compiler, pch));
             append(command.arguments, pch.use_flags);
             append(command.arguments, {"-c", script.string()});
             auto store = ArtifactStore::workspace(workspace_root(o));
-            write_compile_commands(store, {command}, log);
+            write_compile_commands(store, o.script, {command}, log);
         }
 
         Fd fd;
@@ -1159,8 +1170,8 @@ int Invocation::build_program() {
     auto metadata = cache_.root / "metadata" / ("bin-" + key);
     Lock lock(cache_.lock_path("bin-" + key));
     auto begin = Clock::now();
-    if (compiler_.cacheable && !o_.rebuild && safe_file(binary) &&
-        safe_file(metadata)) {
+    if (compiler_.cacheable && !o_.rebuild && !database_missing_ &&
+        safe_file(binary) && safe_file(metadata)) {
         try {
             auto manifest = Manifest::parse(read_file(metadata));
             std::string reason;
@@ -1224,7 +1235,7 @@ int Invocation::build_program() {
     }
     if (o_.compile_commands) {
         auto workspace = ArtifactStore::workspace(workspace_root(o_));
-        write_compile_commands(workspace, linked.commands, log_);
+        write_compile_commands(workspace, o_.script, linked.commands, log_);
     }
     confirm_links(linked.libraries);
 

@@ -610,7 +610,15 @@ pacote.
 
 `compile_commands = true` escreve `.cxxexecute/compile_commands.json` com os
 comandos reais de cada unidade (fonte original, não a cópia interna), após
-cada build, só se o conteúdo mudou. Um hit direto não o reescreve. Para o
+cada build, só se o conteúdo mudou. Cada script tem seu registro
+(`.cxxexecute/scripts/<chave>.commands`, a última configuração com que rodou),
+e o banco é a união dos registros: executar um script não apaga as entradas
+dos outros, e o registro de um script removido sai na próxima reescrita. Com
+módulos no GCC, o `-fmodule-mapper` do banco aponta para uma cópia persistente
+(`scripts/<chave>-<n>.map`) que nomeia as interfaces armazenadas, não para o
+mapper temporário do build. Um hit direto não reescreve o banco; se o registro
+do script ou o banco foi apagado, o binário em cache não é usado e o build o
+escreve de novo. Para o
 clangd, use `--compile-commands-dir=.cxxexecute` ou, num `.clangd`,
 `CompileFlags: {CompilationDatabase: .cxxexecute}`. O launcher compila o script
 a partir de uma cópia sem a linha `#!` (com `#line` apontando para o

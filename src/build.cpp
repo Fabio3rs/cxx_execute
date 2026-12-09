@@ -242,26 +242,109 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
     return out;
 }
 
-void write_compile_commands(ArtifactStore &store,
+fs::path compile_commands_record(const ArtifactStore &store,
+                                 const fs::path &script) {
+    return store.root() / "scripts" /
+           (hash(cxx::absolute(script).string()) + ".commands");
+}
+
+bool compile_commands_present(const ArtifactStore &store,
+                              const fs::path &script) {
+    return safe_file(compile_commands_record(store, script)) &&
+           safe_file(store.root() / "compile_commands.json");
+}
+
+void write_compile_commands(ArtifactStore &store, const fs::path &script,
                             const std::vector<CompileCommand> &commands,
                             Log &log) {
-    std::string text = "[\n";
+    store.ensure();
+    const auto scripts = store.root() / "scripts";
+    private_dir(scripts);
+    // One writer at a time: each rewrite sees every record.
+    Lock lock(store.root() / "locks" / "compile-commands.lock");
+
+    const auto record = compile_commands_record(store, script);
+    const auto key = record.stem().string();
+    std::error_code ec;
+    for (fs::directory_iterator it(scripts, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        auto name = it->path().filename().string();
+        if (name.starts_with(key + "-") && name.ends_with(".map")) {
+            fs::remove(it->path(), ec);
+        }
+    }
+    // Line 1: the script; then one database entry per line.
+    std::string text = cxx::absolute(script).string() + "\n";
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto &c = commands[i];
-        text += "  {\"directory\": " + json::quote(c.directory) +
-                ", \"file\": " + json::quote(c.file) + ", \"arguments\": [";
-        for (std::size_t a = 0; a < c.arguments.size(); ++a) {
-            text += (a != 0 ? ", " : "") + json::quote(c.arguments[a]);
+        Strings arguments = c.arguments;
+        if (!c.module_map.empty()) {
+            auto map = scripts / (key + "-" + std::to_string(i) + ".map");
+            atomic_write(map, c.module_map);
+            for (auto &a : arguments) {
+                if (a.starts_with("-fmodule-mapper=")) {
+                    a = "-fmodule-mapper=" + map.string();
+                }
+            }
         }
-        text += "]}" + std::string(i + 1 < commands.size() ? "," : "") + "\n";
+        text += "{\"directory\": " + json::quote(c.directory) +
+                ", \"file\": " + json::quote(c.file) + ", \"arguments\": [";
+        for (std::size_t a = 0; a < arguments.size(); ++a) {
+            text += (a != 0 ? ", " : "") + json::quote(arguments[a]);
+        }
+        text += "]}\n";
     }
-    text += "]\n";
-    store.ensure();
+    if (!safe_file(record) || read_file(record) != text) {
+        atomic_write(record, text);
+    }
+
+    Strings records;
+    for (fs::directory_iterator it(scripts, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        auto name = it->path().filename().string();
+        if (name.ends_with(".commands") && safe_file(it->path())) {
+            records.push_back(it->path().string());
+        }
+    }
+    std::ranges::sort(records);
+    Strings entries;
+    for (const auto &path : records) {
+        Strings lines;
+        {
+            std::istringstream in(read_file(path));
+            for (std::string line; std::getline(in, line);) {
+                lines.push_back(std::move(line));
+            }
+        }
+        if (lines.empty() || !fs::exists(lines.front())) {
+            // The script is gone: so is its record.
+            auto stem = fs::path(path).stem().string();
+            fs::remove(path, ec);
+            for (fs::directory_iterator it(scripts, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                auto name = it->path().filename().string();
+                if (name.starts_with(stem + "-") && name.ends_with(".map")) {
+                    fs::remove(it->path(), ec);
+                }
+            }
+            continue;
+        }
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            if (!lines[i].empty()) {
+                entries.push_back("  " + lines[i]);
+            }
+        }
+    }
+    std::string database = "[\n";
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        database += entries[i] + (i + 1 < entries.size() ? ",\n" : "\n");
+    }
+    database += "]\n";
     const auto path = store.root() / "compile_commands.json";
-    if (safe_file(path) && read_file(path) == text) {
+    if (safe_file(path) && read_file(path) == database) {
         return;
     }
-    atomic_write(path, text);
+    atomic_write(path, database);
     log.message("Compilation database: " + path.string());
 }
 
@@ -504,6 +587,19 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             append(state.command.arguments, flags);
             append(state.command.arguments, module_arguments);
             append(state.command.arguments, {"-c", unit.source.string()});
+            if (!mapper.empty()) {
+                // The interfaces as stored (the build's mapper names its
+                // own output in a temporary directory).
+                for (const auto &name : needed[i]) {
+                    state.command.module_map +=
+                        name + " " + states[provider.at(name)].bmi.string() +
+                        "\n";
+                }
+                for (const auto &name : unit.provides) {
+                    state.command.module_map +=
+                        name + " " + state.bmi.string() + "\n";
+                }
+            }
         };
 
         auto reuse = [&]() -> bool {

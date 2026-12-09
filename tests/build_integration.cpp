@@ -892,6 +892,46 @@ int main(int argc, char **argv) {
              auto single = f.file("single.cpp", "int main(){return 0;}\n");
              f.script(c, {"--compile-commands"}, single, 0);
              contains(read(db), "\"file\": " + Json::quote(single.string()));
+             // Independent scripts: running one keeps the others' entries.
+             contains(read(db), "\"file\": " + Json::quote(main.string()));
+             contains(read(db), "\"file\": " + Json::quote(other.string()));
+             // A removed database is written again although the binary is
+             // cached, with every script's entries.
+             fs::remove(db);
+             f.script(c, {"--compile-commands"}, single, 0);
+             contains(read(db), "\"file\": " + Json::quote(main.string()));
+             contains(read(db), "\"file\": " + Json::quote(single.string()));
+             // A script that no longer exists leaves the database at its
+             // next rewrite (a hit rewrites nothing).
+             fs::remove(main);
+             write(single, "int main(){return 0;} // edited\n");
+             f.script(c, {"--compile-commands"}, single, 0);
+             excludes(read(db), "\"file\": " + Json::quote(main.string()));
+             // GCC module mappers: persistent, naming stored interfaces.
+             if (!gcc_modules.empty()) {
+                 auto iface = f.file("m.cppm", "export module m;\n"
+                                               "export int m(){return 0;}\n");
+                 auto user = f.file("u.cpp", "import m;\nint main(){return "
+                                             "m();}\n");
+                 f.script(gcc_modules,
+                          {"--modules", "--compile-commands", "--source",
+                           iface.string()},
+                          user, 0);
+                 auto text = read(db);
+                 excludes(text, "/temporary/");
+                 auto at = text.find("-fmodule-mapper=");
+                 require(at != std::string::npos, text);
+                 auto end = text.find('"', at);
+                 fs::path map = text.substr(at + 16, end - at - 16);
+                 auto lines = read(map);
+                 require(lines.starts_with("m ") &&
+                             lines.find(".bmi") != std::string::npos,
+                         lines);
+                 fs::path bmi = trimmed(lines.substr(2, lines.find('\n') - 2));
+                 require(fs::exists(bmi),
+                         "mapper names a missing BMI: " + bmi.string());
+                 contains(text, "\"file\": " + Json::quote(single.string()));
+             }
          }},
 
         {"policy_combinations",

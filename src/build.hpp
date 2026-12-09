@@ -72,10 +72,23 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
 struct CompileCommand {
     std::string directory, file;
     Strings arguments;
+    // GCC's module mapper ("name path" lines naming stored interfaces): the
+    // database gets a persistent copy in place of the build's temporary.
+    std::string module_map;
 };
 
-// Writes <store>/compile_commands.json when its contents change.
-void write_compile_commands(ArtifactStore &store,
+// The script's own record of its commands: scripts/<key>.commands in the
+// workspace store (its last configuration).
+fs::path compile_commands_record(const ArtifactStore &store,
+                                 const fs::path &script);
+// Whether the script's record and the database exist (a cached binary
+// still produces a database that was removed).
+bool compile_commands_present(const ArtifactStore &store,
+                              const fs::path &script);
+// Replaces the script's record, then rewrites <store>/compile_commands.json
+// from every script's record when it changes: running one script keeps the
+// others' entries. Records of scripts that no longer exist are dropped.
+void write_compile_commands(ArtifactStore &store, const fs::path &script,
                             const std::vector<CompileCommand> &commands,
                             Log &log);
 
