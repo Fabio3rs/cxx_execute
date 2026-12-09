@@ -141,6 +141,8 @@ struct ProcessSpec {
     Strings args;
     fs::path scratch;
     bool merge_output = true;
+    // "NAME=value" entries replacing (or adding) inherited variables.
+    Strings environment = {};
 };
 
 struct Result {

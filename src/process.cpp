@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "cxx_execute.hpp"
 #include <array>
 #include <atomic>
@@ -280,20 +281,27 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
     argv.push_back(nullptr);
 
     // Build child environment without mutating parent environ.
-    std::vector<std::string> env_storage;
+    std::vector<std::string> env_storage = spec.environment;
+    if (!spec.scratch.empty()) {
+        env_storage.push_back("TMPDIR=" + spec.scratch.string());
+    }
+    auto replaced = [&](std::string_view entry) {
+        return std::ranges::any_of(env_storage, [&](const std::string &e) {
+            auto name = e.substr(0, e.find('=') + 1);
+            return entry.starts_with(name);
+        });
+    };
     std::vector<char *> envp;
     if (environ != nullptr) {
         for (char **e = environ; *e != nullptr; ++e) {
-            std::string_view entry(*e);
-            if (!spec.scratch.empty() && entry.starts_with("TMPDIR=")) {
-                continue;
+            if (!replaced(*e)) {
+                envp.push_back(*e);
             }
-            envp.push_back(*e);
         }
     }
-    if (!spec.scratch.empty()) {
-        env_storage.push_back("TMPDIR=" + spec.scratch.string());
-        envp.push_back(env_storage.back().data());
+    // Not resized after this point: the pointers stay valid.
+    for (auto &entry : env_storage) {
+        envp.push_back(entry.data());
     }
     envp.push_back(nullptr);
 

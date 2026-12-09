@@ -577,8 +577,19 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         log_.message(std::string(interface ? "Building module " : "Compiling ") +
                      unit.display);
         const auto window = InputWindow::open();
-        auto result = process(invocation.arguments(), dir);
-        show(result);
+        // GCC writes its build time into a CMI unless SOURCE_DATE_EPOCH is
+        // set: fixed, identical interfaces are identical files (importers
+        // are keyed by their digest). A unit using clock macros is then
+        // compiled again without it, as written.
+        const bool fixed_epoch = interface && !clang && options_.modules;
+        auto compile = [&](bool epoch) {
+            ProcessSpec spec{invocation.arguments(), dir, true};
+            if (epoch) {
+                spec.environment = {"SOURCE_DATE_EPOCH=0"};
+            }
+            return process(spec);
+        };
+        auto result = compile(fixed_epoch);
         if (result.code != 0) {
             throw Error("compilation failed: " + unit.display, result.code);
         }
@@ -622,6 +633,14 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             if (hazards.found()) {
                 cacheable = false;
                 reason = "volatile or opaque header: " + hazards.reason();
+                if (fixed_epoch) {
+                    auto again = compile(false);
+                    if (again.code != 0) {
+                        show(again);
+                        throw Error("compilation failed: " + unit.display,
+                                    again.code);
+                    }
+                }
             }
             if (auto changed = manifest.changed_in(window, cache_.root, false);
                 !changed.empty()) {
