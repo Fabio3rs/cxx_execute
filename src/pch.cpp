@@ -153,14 +153,18 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     }
 
     pch.manifest = {};
+    std::optional<IncludeLookups> lookups;
     try {
         auto roots = compiler.include_roots;
         if (!o.pch_header.empty()) {
             roots.push_back(cxx::absolute(o.pch_header).parent_path().string());
         }
 
+        // Search directories before compiling; lookups after.
+        lookups.emplace(roots, cache.root, compiler.family == "gcc");
+        lookups->add_forced(compiler.compile_flags);
         if (o.validate_external_dependencies) {
-            pch.manifest.add_directories(roots, cache.root);
+            lookups->observe_search(pch.manifest);
         }
     } catch (const std::exception &e) {
         compiler.cacheable = false;
@@ -196,27 +200,17 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
 
     try {
         auto deps = DependencyScanner::read(depfile);
-        const auto observed = observed_directories(pch.manifest);
-        std::unordered_map<std::string, std::string> parent_links;
         std::string contents;
         PreprocessingHazards hazards;
+        const auto header = cxx::absolute(pch.header);
         for (const auto &path : deps) {
             pch.manifest.add_file(path, &contents);
+            if (cxx::absolute(path) == header) {
+                lookups->add_source(path, contents);
+            } else {
+                lookups->add_file(path, contents);
+            }
             if (!within(path, cache.root)) {
-                const auto parent = cxx::absolute(path).parent_path().string();
-                auto link = parent_links.find(parent);
-                if (link == parent_links.end()) {
-                    link =
-                        parent_links.emplace(parent, link_fingerprint(parent))
-                            .first;
-                }
-                if (o.validate_external_dependencies &&
-                    !observed.contains(link->second)) {
-                    throw Error(
-                        "PCH header outside observed search directories: " +
-                        path);
-                }
-
                 // The recorded metadata was captured while hashing.
                 const auto *record =
                     pch.manifest.find_file(cxx::absolute(path).string());
@@ -240,6 +234,9 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
 
         if (!o.pch_header.empty()) {
             pch.manifest.add_file(o.pch_header);
+        }
+        if (o.validate_external_dependencies) {
+            lookups->record(pch.manifest, window);
         }
 
         std::string reason;

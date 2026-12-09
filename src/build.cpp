@@ -550,19 +550,15 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         Manifest manifest;
         bool cacheable = compiler_.cacheable;
         std::string reason;
+        // Search directories are observed before compiling (one created
+        // meanwhile is not mistaken for one the compiler saw); the lookups
+        // made in them after, from the files it read.
+        Strings roots = compiler_.include_roots;
+        roots.push_back(unit.source.parent_path().string());
+        IncludeLookups lookups(roots, cache_.root, !clang);
+        lookups.add_forced(flags);
         if (cacheable && strict) {
-            // Search namespaces before compiling (a header created during
-            // the compilation is not mistaken for the one used).
-            Strings roots = compiler_.include_roots;
-            roots.push_back(unit.source.parent_path().string());
-            try {
-                manifest.add_directories(roots, cache_.root);
-            } catch (const Error &e) {
-                // Unobservable search namespaces make the unit uncacheable,
-                // not the build impossible.
-                cacheable = false;
-                reason = e.what();
-            }
+            lookups.observe_search(manifest);
         }
 
         CompilerInvocation invocation{
@@ -609,7 +605,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             if (state.input != unit.source) {
                 manifest.add_file(unit.source);
             }
-            const auto observed = observed_directories(manifest);
+            lookups.add_source(unit.source, unit.text);
             std::string contents;
             for (const auto &path :
                  unit_dependencies(depfile, options_.modules && !clang)) {
@@ -620,13 +616,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                     continue;
                 }
                 manifest.add_file(path, &contents);
-                if (strict && cacheable &&
-                    !observed.contains(
-                        link_fingerprint(cxx::absolute(path).parent_path()))) {
-                    cacheable = false;
-                    reason =
-                        "header outside observed search directories: " + path;
-                }
+                lookups.add_file(path, contents);
                 if (!hazards.found()) {
                     hazards.add(contents,
                                 unit.std_module ||
@@ -644,6 +634,14 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                         throw Error("compilation failed: " + unit.display,
                                     again.code);
                     }
+                }
+            }
+            if (strict && cacheable) {
+                lookups.record(manifest, window);
+                if (!lookups.fallback().empty()) {
+                    log_.message("Include lookups (" + unit.display +
+                                 "): " + lookups.fallback() +
+                                 "; search directories traversed");
                 }
             }
             if (auto changed = manifest.changed_in(window, cache_.root, false);

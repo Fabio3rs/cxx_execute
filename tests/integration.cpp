@@ -56,7 +56,7 @@ struct Fixture {
 using Test = std::pair<std::string, std::function<void(Fixture &)>>;
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
+    if (argc != 2 && argc != 3) {
         std::cerr << "Usage: integration.cpp <cxx_execute>\n";
         return 2;
     }
@@ -170,7 +170,7 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              contains(f.invoke(c, p, 2).err, "must be true or false");
          }},
 
-        {"direct_cache_without_recursive_include_scan",
+        {"cache_without_recursive_include_scan",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");
              for (int i = 0; i < 20001; ++i) {
@@ -191,9 +191,17 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
                  }
              }
 
+             // Strict validation observes include lookups, not the
+             // directories beside the script: it reuses the binary too.
              f.external();
-             contains(f.invoke(compilers[0], p).err,
-                      "include search exceeds 20000 directories");
+             for (const auto &c : compilers) {
+                 auto first = f.invoke(c, p);
+                 excludes(first.err, "BYPASS");
+                 excludes(first.err, "exceeds");
+                 auto second = f.invoke(c, p);
+                 contains(second.err, "Binary cache: HIT");
+                 excludes(second.err, "Compiling...");
+             }
          }},
 
         {"direct_hit_without_installed_compiler",
@@ -673,6 +681,108 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"include_lookup_controls",
+         [](Fixture &f) {
+             // Strict reuse follows the include lookups, not directory
+             // listings: each change that alters a lookup recompiles, an
+             // unrelated one does not.
+             f.external();
+             auto a = f.scripts / "a", b = f.scripts / "b", c = f.scripts / "c";
+             auto p = f.source("#include <lib/x.hpp>\n"
+                               "#include <n.hpp>\n"
+                               "#define PICK <lib/y.hpp>\n"
+                               "#include PICK\n"
+                               "int main(){return X + N + Y;}\n");
+             Args flags = {"--no-pch", "--verbose", "--cppflag=-I" + a.string(),
+                           "--cppflag=-I" + b.string(),
+                           "--cppflag=-I" + c.string()};
+             for (auto &compiler : compilers) {
+                 fs::remove_all(a);
+                 fs::remove_all(b);
+                 fs::remove_all(c);
+                 fs::create_directories(a);
+                 // x.hpp: found in b, includes "common.hpp" found in b too
+                 // (its own directory has none).
+                 write(b / "lib/x.hpp", "#include \"common.hpp\"\n"
+                                        "#define X (1 + COMMON)\n");
+                 write(b / "common.hpp", "#define COMMON 0\n");
+                 // n.hpp: a's continues the search past a.
+                 write(a / "n.hpp", "#include_next <n.hpp>\n");
+                 write(c / "n.hpp", "#define N 10\n");
+                 write(c / "lib/y.hpp", "#define Y 20\n");
+                 auto expect = [&](int code, const std::string &status) {
+                     auto r = f.invoke(compiler, p, code, flags);
+                     contains(r.err, "Binary cache: " + status);
+                     return r;
+                 };
+                 expect(31, "MISS");
+                 expect(31, "HIT");
+
+                 // Unrelated: new projects beside the script.
+                 for (int i = 0; i < 50; ++i) {
+                     write(f.scripts / ("other-" + std::to_string(i)) /
+                               "src/main.cpp",
+                           "int main(){}\n");
+                 }
+                 write(a / "unrelated.hpp", "\n");
+                 expect(31, "HIT");
+
+                 // Independent scripts beside it (a folder of small
+                 // programs, not a project): creating, saving (an editor's
+                 // rename over the file) and running them changes nothing.
+                 auto sibling =
+                     f.source("int main(){return 7;}\n", "sibling.cpp");
+                 f.invoke(compiler, sibling, 7, flags);
+                 write(f.scripts / "sibling.cpp.tmp",
+                       "int main(){return 8;}\n");
+                 fs::rename(f.scripts / "sibling.cpp.tmp", sibling);
+                 f.invoke(compiler, sibling, 8, flags);
+                 expect(31, "HIT");
+                 contains(f.invoke(compiler, sibling, 8, flags).err,
+                          "Binary cache: HIT");
+
+                 // A header created earlier in the search path, below a
+                 // directory that did not exist.
+                 write(a / "lib/x.hpp", "#define X 2\n");
+                 expect(32, "MISS");
+                 // ... and removed again.
+                 fs::remove(a / "lib/x.hpp");
+                 expect(31, "MISS");
+                 expect(31, "HIT");
+
+                 // The includer's own directory comes first for "...".
+                 write(b / "lib/common.hpp", "#define COMMON 3\n");
+                 expect(34, "MISS");
+
+                 // A transitive dependency changes (a package update).
+                 write(b / "lib/common.hpp", "#define COMMON 4\n");
+                 expect(35, "MISS");
+
+                 // #include_next: a header appears between a and c.
+                 write(b / "n.hpp", "#define N 40\n");
+                 expect(65, "MISS");
+
+                 // A macro-named include is shadowed like a literal one.
+                 write(b / "lib/y.hpp", "#define Y 50\n");
+                 expect(95, "MISS");
+
+                 // A symlinked directory is retargeted.
+                 fs::remove(b / "lib/y.hpp");
+                 fs::remove_all(a / "lib");
+                 write(f.scripts / "v1/y.hpp", "#define Y 60\n");
+                 write(f.scripts / "v2/y.hpp", "#define Y 70\n");
+                 fs::create_directory_symlink(f.scripts / "v1", a / "lib");
+                 expect(105, "MISS");
+                 expect(105, "HIT");
+                 fs::remove(a / "lib");
+                 fs::create_directory_symlink(f.scripts / "v2", a / "lib");
+                 expect(115, "MISS");
+                 fs::remove(a / "lib");
+                 fs::remove_all(f.scripts / "v1");
+                 fs::remove_all(f.scripts / "v2");
+             }
+         }},
+
         {"cache_security_and_incomplete_artifact",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");
@@ -1148,6 +1258,10 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
 
     int failures = 0;
     int skips = 0;
+    const std::string filter = argc == 3 ? argv[2] : "";
+    std::erase_if(tests, [&](const auto &t) {
+        return t.first.find(filter) == std::string::npos;
+    });
     for (auto &[name, test] : tests) {
         std::cout << name << " ... " << std::flush;
         try {

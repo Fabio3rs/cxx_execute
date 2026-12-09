@@ -259,13 +259,25 @@ Em misses e recompilações, dependências de compilação usam `-MD`, incluindo
 headers de sistema. As da PCH
 são armazenadas separadamente e incorporadas à validade do binário. GNU ld e
 lld fornecem depfiles com bibliotecas estáticas, objetos e scripts de link.
-No modo de validação completa, symlinks e mudanças nos diretórios de busca
-também são validados para detectar
-arquivos novos que alterem a resolução. A varredura conservadora de diretórios
-é limitada a 20000 entradas; ultrapassar o limite desativa a reutilização.
+No modo de validação completa, as consultas de include também são
+validadas, para detectar arquivos novos que alterem a resolução: cada
+`#include`, `#include_next`, `#embed` e `__has_include` escrito nos arquivos
+lidos pela compilação (inclusive em ramos inativos, wrappers como
+`FMT_HAS_INCLUDE(<x>)` e macros que nomeiam um header) é resolvido ao longo
+dos diretórios de busca, e o estado de cada candidato até o arquivo encontrado
+(ausente, arquivo ou diretório) é registrado. Um componente ausente cobre
+todos os candidatos abaixo dele. Includes calculados por macros opacas e
+pré-includes implícitos (`stdc-predef.h`, `-include`) são limitados pelos
+arquivos que encontraram; o GCC também tem os `.gch` candidatos observados.
+O custo acompanha as dependências do script, não o tamanho das pastas: scripts
+independentes na mesma pasta, ou projetos vizinhos, não se invalidam entre si.
+Só uma consulta cujo nome de header não pode ser determinado
+(`__has_include(MACRO)` sem definição literal) recai na varredura recursiva
+dos diretórios de busca, limitada a 20000 entradas; ultrapassar o limite
+desativa a reutilização daquela compilação, nunca a compilação em si.
 
 Wrappers, opções não classificadas, opções opacas de linker, plugins, response
-files, headers fora dos diretórios de busca observados, consultas opacas
+files, consultas opacas
 de existência de headers no código do usuário, macros temporais e depfiles
 ambíguos executam sem reutilização persistente. O modo verbose informa a razão.
 O filtro é conservador: pode desativar o cache por um token em um comentário.
@@ -277,9 +289,9 @@ implícitos desativa a reutilização, assim como uma busca de configuração qu
 não possa ser inspecionada. `--config`, LTO e plugins também usam BYPASS.
 
 Na compilação, os filtros conservadores de flags e conteúdo continuam aplicáveis
-aos dois modos. A varredura recursiva dos diretórios de includes e a validação
-dos diretórios de busca só ocorrem no modo `strict`,
-inclusive na construção da PCH. Uma PCH reutilizada durante uma compilação
+aos dois modos. O registro e a validação das consultas de include só ocorrem
+no modo `strict`, inclusive na construção da PCH; o cache de varreduras
+(`dependency_tracking`) as registra em qualquer modo. Uma PCH reutilizada durante uma compilação
 continua validando os arquivos de que depende para evitar usar headers obsoletos.
 
 ### Artefatos e store local

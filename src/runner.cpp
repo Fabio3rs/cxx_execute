@@ -23,23 +23,6 @@
 
 namespace cxx {
 namespace {
-// Canonical parent directory of each dependency, memoized: headers share
-// few parents.
-class ParentLinks {
-  public:
-    const std::string &operator()(const std::string &path) {
-        auto parent = cxx::absolute(path).parent_path().string();
-        auto found = links_.find(parent);
-        if (found == links_.end()) {
-            found = links_.emplace(parent, link_fingerprint(parent)).first;
-        }
-        return found->second;
-    }
-
-  private:
-    std::unordered_map<std::string, std::string> links_;
-};
-
 Fd executable_fd(const fs::path &path) {
     if (!safe_file(path)) {
         throw Error("unsafe or missing executable: " + path.string());
@@ -919,12 +902,15 @@ int Invocation::build_single() {
                                                                 : "direct"};
         manifest.add_file(script);
 
-        // Capture search namespaces BEFORE compilation, otherwise a newly
-        // created header could be mistaken for the namespace used by the
-        // compiler.
+        // The search directories are observed BEFORE compilation (one
+        // created meanwhile is not mistaken for one the compiler saw); the
+        // lookups made in them only after, from the files it read.
+        IncludeLookups lookups(compiler.include_roots, cache.root,
+                               compiler.family == "gcc");
+        lookups.add_forced(compiler.compile_flags);
         try {
             if (compiler.cacheable && o.validate_external_dependencies) {
-                manifest.add_directories(compiler.include_roots, cache.root);
+                lookups.observe_search(manifest);
                 for (const auto &dir : compiler.library_roots) {
                     manifest.add_directory(dir);
                 }
@@ -1001,9 +987,8 @@ int Invocation::build_single() {
         Strings libraries;
         if (compiler.cacheable) {
             try {
-                const auto observed = observed_directories(manifest);
-                ParentLinks parent_link;
                 std::string contents;
+                lookups.add_source(script, source);
                 // The whole translation unit: pasting in one file can use
                 // an identifier spelled in another.
                 PreprocessingHazards hazards;
@@ -1016,13 +1001,7 @@ int Invocation::build_single() {
                     // One read hashes the header and feeds the scan for
                     // volatile tokens.
                     manifest.add_file(path, &contents);
-                    if (o.validate_external_dependencies &&
-                        !observed.contains(parent_link(path))) {
-                        compiler.cacheable = false;
-                        compiler.bypass_reason =
-                            "header outside observed search directories: " +
-                            path;
-                    }
+                    lookups.add_file(path, contents);
 
                     if (!hazards.found()) {
                         hazards.add(contents, system_header(compiler, path),
@@ -1064,6 +1043,16 @@ int Invocation::build_single() {
                 // afresh.
                 for (const auto &d : pch.manifest.dirs()) {
                     manifest.add_record(d);
+                }
+                for (const auto &p : pch.manifest.probes()) {
+                    manifest.add_probe(p);
+                }
+                if (o.validate_external_dependencies && compiler.cacheable) {
+                    lookups.record(manifest, window);
+                    if (!lookups.fallback().empty()) {
+                        log.message("Include lookups: " + lookups.fallback() +
+                                    "; search directories traversed");
+                    }
                 }
 
                 std::string reason;

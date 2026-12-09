@@ -922,7 +922,7 @@ int main(int argc, char **argv) {
         {"huge_source_tree_strict_modules",
          [&](Fixture &f) {
              // A script beside many unrelated projects: the build must not
-             // fail, whatever the size of its directory.
+             // fail (nor its cache stop), whatever the size of its directory.
              for (int i = 0; i < 20100; ++i) {
                  fs::create_directories(f.src /
                                         ("p" + std::to_string(i / 100)) /
@@ -935,8 +935,10 @@ int main(int argc, char **argv) {
                                              "h();}\n");
                  Args flags{"--modules", "--cache=strict", "--source",
                             iface.string()};
-                 f.script(c, flags, user, 14);
-                 f.script(c, flags, user, 14);
+                 excludes(f.script(c, flags, user, 14).err, "exceeds");
+                 // Lookups, not listings: the strict cache is reused.
+                 contains(f.script(c, flags, user, 14).err,
+                          "Binary cache: HIT");
              }
          }},
 

@@ -516,7 +516,19 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     std::istringstream lines(search.output);
     std::string line;
     bool in_search = false;
+    // Search directories the compiler skips because they do not exist: one
+    // created later joins its search (they are observed absent).
+    Strings absent;
     while (std::getline(lines, line)) {
+        constexpr std::string_view ignoring =
+            "ignoring nonexistent directory \"";
+        if (auto at = line.find(ignoring); at != std::string::npos) {
+            auto rest = line.substr(at + ignoring.size());
+            if (auto close = rest.rfind('"'); close != std::string::npos) {
+                absent.push_back(rest.substr(0, close));
+            }
+            continue;
+        }
         if (line.find("search starts here:") != std::string::npos) {
             in_search = true;
             continue;
@@ -557,6 +569,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         if (!env(variable).empty()) {
             append(c.include_roots, paths(env(variable)));
         }
+    }
+    for (const auto &directory : absent) {
+        c.include_roots.push_back(directory);
+        c.toolchain.add_directory(directory);
     }
 
     Strings all_link_flags = c.compile_flags;

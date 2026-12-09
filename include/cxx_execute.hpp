@@ -244,6 +244,20 @@ struct DirRecord {
     bool operator==(const DirRecord &) const = default;
 };
 
+// What an include lookup finds at one candidate path (stat(), following
+// symlinks): only a change of state can change what the lookup resolves
+// to; the content of a found file is a FileRecord of its own when used.
+enum class PathState : std::uint8_t { Absent, File, Directory };
+
+struct ProbeRecord {
+    std::string path;
+    PathState state = PathState::Absent;
+
+    bool operator==(const ProbeRecord &) const = default;
+};
+
+PathState path_state(const std::string &path);
+
 // The start of the period in which a build step reads its inputs, on the
 // clock the kernel stamps files with (coarse realtime): a change made after
 // the start has an mtime or ctime at or after it. (A fine-grained start can
@@ -267,6 +281,7 @@ class Manifest {
 
     const std::vector<FileRecord> &files() const { return files_; }
     const std::vector<DirRecord> &dirs() const { return dirs_; }
+    const std::vector<ProbeRecord> &probes() const { return probes_; }
     bool contains_file(const std::string &path) const;
     // First record for path, or nullptr.
     const FileRecord *find_file(const std::string &path) const;
@@ -294,7 +309,10 @@ class Manifest {
     // Records one directory without traversing it.
     void add_directory(const fs::path &path);
     // Records every directory below roots (bounded), excluding a subtree.
+    // The fallback of IncludeLookups for lookups it cannot enumerate.
     void add_directories(const Strings &roots, const fs::path &excluded);
+    // Records the state of one include lookup candidate (once per path).
+    void add_probe(const ProbeRecord &record);
 
     void clear_files();
     void clear_dirs();
@@ -309,6 +327,8 @@ class Manifest {
   private:
     std::vector<FileRecord> files_;
     std::vector<DirRecord> dirs_;
+    std::vector<ProbeRecord> probes_;
+    std::unordered_set<std::string> probe_paths_;
     // Path -> index of the first record for it.
     std::unordered_map<std::string, std::size_t> file_index_;
     std::unordered_set<std::string> dir_paths_;
@@ -319,7 +339,73 @@ class Manifest {
 };
 
 Strings dependencies(std::string_view contents);
-std::set<std::string> observed_directories(const Manifest &manifest);
+
+// The include lookups one compilation could have made, observed path by
+// path instead of by traversing the search directories: the cost follows
+// the files the compilation read, not the size of the trees it searched.
+//
+// Every #include, #include_next, #import, #embed, __has_include,
+// __has_include_next and __has_embed spelled in a file the compilation read
+// (active or not: a superset) is resolved along the search directories as
+// the compiler would, recording the state of each candidate up to the first
+// file found (all of them for the *_next forms, whose start is not known).
+// A header that appears later in an earlier candidate, or a found one that
+// disappears, then changes the state of a recorded candidate.
+//
+// Lookups the text does not spell (computed includes, implicit
+// preincludes such as stdc-predef.h, -include) are bounded by the files
+// they found: each dependency no literal lookup explains is given the
+// candidates of every spelling it has below a search directory. Only a
+// query whose spelling cannot be determined (__has_include(MACRO) without
+// a literal definition) falls back to Manifest::add_directories.
+class IncludeLookups {
+  public:
+    // search: the compiler's directories in search order, then any other
+    // root its options name (duplicates and nonexistent ones included: a
+    // nonexistent directory is recorded absent). excluded: build outputs.
+    // gcc: GCC also probes "<candidate>.gch" for the includes of the
+    // primary source and implicitly preincludes stdc-predef.h.
+    // The state of each search directory is taken here: construct before
+    // the compilation.
+    IncludeLookups(const Strings &search, fs::path excluded, bool gcc);
+
+    // Files included by options (-include, -imacros) among flags.
+    void add_forced(const Strings &flags);
+
+    // Records the state of every search directory: called before the
+    // compilation, so that one created meanwhile is noticed later.
+    void observe_search(Manifest &manifest) const;
+    // The primary source (its directory is the first one searched by its
+    // quoted includes).
+    void add_source(const fs::path &path, std::string_view contents);
+    // A file the compilation read, as its dependency file names it.
+    void add_file(const fs::path &path, std::string_view contents);
+
+    // Records every candidate into manifest. Throws Error when a found
+    // candidate changed after window opened (the compilation may have seen
+    // either state) or when the lookups exceed their bound.
+    void record(Manifest &manifest, const InputWindow &window);
+
+    std::size_t probes() const { return probes_; }
+    // Why the traversal fallback was used (empty: it was not).
+    const std::string &fallback() const { return fallback_; }
+
+  private:
+    struct File {
+        std::string path, text;
+        bool primary = false;
+    };
+
+    Strings search_;
+    std::vector<PathState> search_states_;
+    fs::path excluded_;
+    bool gcc_;
+    Strings forced_; // header names with their delimiters
+    std::vector<File> files_;
+    std::string fallback_;
+    std::size_t probes_ = 0;
+};
+
 // Preprocessing whose result is not determined by the files a compilation
 // read (and its depfile reports): clock macros anywhere; outside system
 // headers, include/embed queries (negative answers are not recorded) and

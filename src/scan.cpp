@@ -538,7 +538,33 @@ std::optional<DependencyScanResult> Scanner::lookup(const ScanRequest &request,
             log_.message("Scan cache ignored: " + std::string(e.what()));
         }
     }
+    IncludeLookups(search_roots(request), cache_.root,
+                   compiler_.family == "gcc")
+        .observe_search(pending.search);
     return std::nullopt;
+}
+
+Strings Scanner::search_roots(const ScanRequest &request) const {
+    // Each unit's own directory is its first quoted search directory,
+    // whichever unit discovery was keyed on.
+    Strings roots = compiler_.include_roots;
+    roots.push_back(cxx::absolute(request.source).parent_path().string());
+    const auto &extra = request.extra_flags;
+    for (std::size_t i = 0; i < extra.size(); ++i) {
+        for (std::string_view prefix :
+             {"-iquote", "-isystem", "-idirafter", "-I"}) {
+            if (extra[i] == prefix && i + 1 < extra.size()) {
+                roots.push_back(extra[++i]);
+                break;
+            }
+            if (extra[i].starts_with(prefix) &&
+                extra[i].size() > prefix.size()) {
+                roots.push_back(extra[i].substr(prefix.size()));
+                break;
+            }
+        }
+    }
+    return roots;
 }
 
 DependencyScanResult Scanner::complete(const ScanRequest &request,
@@ -563,34 +589,24 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
             artifact.flags = flags_for(request);
             artifact.validation = ValidationPolicy::External;
             artifact.inputs.add_file(request.source);
+            // New files in the search path could change what is found:
+            // the lookups the scanned files make are observed, with the
+            // search directories as they were before the scan.
+            IncludeLookups lookups(search_roots(request), cache_.root,
+                                   compiler_.family == "gcc");
+            lookups.add_forced(flags_for(request));
+            lookups.add_source(request.source, pending.text);
+            for (const auto &p : pending.search.probes()) {
+                artifact.inputs.add_probe(p);
+            }
+            std::string contents;
             for (const auto &f : result.files) {
                 if (f.path.starts_with('<')) {
                     continue; // the built-in prefix, part of the identity
                 }
-                artifact.inputs.add_file(f.path);
+                artifact.inputs.add_file(f.path, &contents);
+                lookups.add_file(f.path, contents);
             }
-            // New files in the search path could change what is found.
-            // Each unit's own directory is its first quoted search
-            // directory, whichever unit discovery was keyed on.
-            Strings roots = compiler_.include_roots;
-            roots.push_back(
-                cxx::absolute(request.source).parent_path().string());
-            const auto &extra = request.extra_flags;
-            for (std::size_t i = 0; i < extra.size(); ++i) {
-                for (std::string_view prefix :
-                     {"-iquote", "-isystem", "-idirafter", "-I"}) {
-                    if (extra[i] == prefix && i + 1 < extra.size()) {
-                        roots.push_back(extra[++i]);
-                        break;
-                    }
-                    if (extra[i].starts_with(prefix) &&
-                        extra[i].size() > prefix.size()) {
-                        roots.push_back(extra[i].substr(prefix.size()));
-                        break;
-                    }
-                }
-            }
-            artifact.inputs.add_directories(roots, cache_.root);
             // Recorded after the scan: a stamp inside the window means the
             // scanner may have read another version than the one recorded.
             if (auto changed = artifact.inputs.changed_in(pending.window,
@@ -601,6 +617,8 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
                     "input changed while scanning (not cached): " + changed);
                 return result;
             }
+            // After: a candidate changed meanwhile only prevents caching.
+            lookups.record(artifact.inputs, pending.window);
             auto serialized = result.serialize();
             store.publish(artifact, [&](const fs::path &out) {
                 write_file(out, serialized);

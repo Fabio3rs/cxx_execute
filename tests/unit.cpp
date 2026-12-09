@@ -287,6 +287,114 @@ int main() {
         }
 
         {
+            // IncludeLookups: the candidates of the lookups spelled in the
+            // files a compilation read, not directory listings.
+            auto inc = root / "lookups";
+            auto a = inc / "a", b = inc / "b", src = inc / "src";
+            fs::create_directories(a);
+            fs::create_directories(src);
+            fs::create_directories(b / "lib");
+            fs::create_directories(inc / "unrelated/deep");
+            write_file(b / "lib/x.hpp", "#include \"common.hpp\"\n");
+            write_file(b / "common.hpp", "\n");
+            const std::string text =
+                "// #include <commented.hpp>\n"
+                "/* #include <blocked.hpp>\n */\n"
+                "#include <lib/x.hpp>\n"
+                "#define ALIAS(h) __has_include(h)\n"
+                "#define NAME <named.hpp>\n"
+                "#if ALIAS(<aliased.hpp>) || __has_include(NAME)\n#endif\n"
+                "#if defined(__has_include)\n#endif\n"
+                "const char *s = \"__has_include(UNKNOWN)\";\n"
+                "int big = 1'000'000; // __has_include(UNKNOWN)\n";
+            auto window = InputWindow::open();
+            IncludeLookups lookups({a.string(), b.string()}, root / "excluded",
+                                   false);
+            Manifest m;
+            lookups.observe_search(m);
+            lookups.add_source(src / "main.cpp", text);
+            for (const auto &dep : {b / "lib/x.hpp", b / "common.hpp"}) {
+                lookups.add_file(dep, read_file(dep));
+            }
+            lookups.record(m, window);
+            require(lookups.fallback().empty(), "every query resolved");
+            std::map<std::string, PathState> probes;
+            for (const auto &p : m.probes()) {
+                probes[p.path] = p.state;
+            }
+            auto state = [&](const fs::path &path) {
+                auto found = probes.find(path.string());
+                return found == probes.end() ? std::optional<PathState>{}
+                                             : found->second;
+            };
+            require(state(a / "lib") == PathState::Absent &&
+                        !state(a / "lib/x.hpp"),
+                    "a missing component covers the candidates below it");
+            require(state(b / "lib/x.hpp") == PathState::File,
+                    "found candidate recorded");
+            require(state(b / "lib/common.hpp") == PathState::Absent &&
+                        state(a / "common.hpp") == PathState::Absent &&
+                        state(b / "common.hpp") == PathState::File,
+                    "quoted include: includer directory first");
+            require(state(a / "aliased.hpp") == PathState::Absent &&
+                        state(b / "aliased.hpp") == PathState::Absent,
+                    "query through an alias");
+            require(state(a / "named.hpp") == PathState::Absent &&
+                        state(b / "named.hpp") == PathState::Absent,
+                    "query through a macro naming a header");
+            require(!state(a / "commented.hpp") && !state(a / "blocked.hpp"),
+                    "commented directives ignored");
+            require(state(a) == PathState::Directory, "search directory");
+            require(m.dirs().empty(), "no traversal");
+
+            auto parsed = Manifest::parse(m.serialize());
+            require(parsed.probes() == m.probes(), "probes round trip");
+            for (const auto &policy :
+                 {ExecutionPolicy{}, ExecutionPolicy::from_jobs(4)}) {
+                auto copy = parsed;
+                require(copy.valid(reason, refreshed, policy),
+                        "unchanged lookups valid");
+            }
+            fs::create_directories(a / "lib");
+            write_file(a / "lib/x.hpp", "\n");
+            write_file(inc / "unrelated/deep/file.hpp", "\n");
+            require(!parsed.valid(reason, refreshed) &&
+                        reason ==
+                            "include lookup changed: " + (a / "lib").string(),
+                    "shadowing header invalidates");
+            fs::remove_all(a / "lib");
+            require(parsed.valid(reason, refreshed),
+                    "unrelated files do not invalidate");
+
+            // A query naming a header through an opaque expression: the
+            // search directories are traversed instead.
+            IncludeLookups opaque({a.string(), b.string()}, root / "excluded",
+                                  false);
+            opaque.add_source(src / "main.cpp",
+                              "#if __has_include(WRAP(name))\n#endif\n");
+            Manifest traversed;
+            opaque.record(traversed, InputWindow::open());
+            require(!opaque.fallback().empty() && !traversed.dirs().empty(),
+                    "opaque query falls back to traversal");
+
+            // A computed include: dependencies no literal lookup explains
+            // get the candidates of their spellings.
+            IncludeLookups computed({a.string(), b.string()}, root / "excluded",
+                                    false);
+            computed.add_source(src / "main.cpp", "#include PICK(x)\n");
+            computed.add_file(b / "lib/x.hpp", "\n");
+            Manifest derived;
+            computed.record(derived, InputWindow::open());
+            bool covered = false;
+            for (const auto &p : derived.probes()) {
+                covered |= p.path == (a / "lib").string() ||
+                           p.path == (src / "lib").string();
+            }
+            require(covered && computed.fallback().empty(),
+                    "computed include bounded by its result");
+        }
+
+        {
             CompilerCapabilities caps;
             caps.pch = Capability::Available;
             caps.linker_depfiles = Capability::Unavailable;

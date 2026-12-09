@@ -162,7 +162,12 @@ class Scanner {
         ScanBackend backend = ScanBackend::Legacy;
         std::string identity;
         bool cacheable = false;
+        // The search directories' states, taken before the scan.
+        Manifest search;
     };
+    // The scan's search directories: the compiler's, the unit's own and
+    // those its extra flags name.
+    Strings search_roots(const ScanRequest &request) const;
     std::optional<DependencyScanResult> lookup(const ScanRequest &request,
                                                Pending &pending);
     // Downgrades for opaque toolchains, then stores complete results.

@@ -184,16 +184,6 @@ FileRecord inspect_file(const std::string &path, std::string *contents) {
     return {path, observed, link_fingerprint(path), hasher.finish()};
 }
 
-std::set<std::string> observed_directories(const Manifest &manifest) {
-    std::set<std::string> paths;
-    for (const auto &d : manifest.dirs()) {
-        if (d.stat.exists && d.link != "missing") {
-            paths.insert(d.link);
-        }
-    }
-    return paths;
-}
-
 bool Manifest::contains_file(const std::string &path) const {
     return file_index_.contains(path);
 }
@@ -205,7 +195,7 @@ const FileRecord *Manifest::find_file(const std::string &path) const {
 
 std::string Manifest::serialize() const {
     Strings entries{std::string(format_version), pack(extra)};
-    entries.reserve(2 + files_.size() + dirs_.size());
+    entries.reserve(2 + files_.size() + dirs_.size() + probes_.size());
     for (const auto &f : files_) {
         entries.push_back(
             pack({"f", f.path, f.stat.encode(), f.link,
@@ -214,6 +204,12 @@ std::string Manifest::serialize() const {
     }
     for (const auto &d : dirs_) {
         entries.push_back(pack({"d", d.path, d.stat.encode(), d.link}));
+    }
+    for (const auto &p : probes_) {
+        entries.push_back(
+            pack({"p", p.path,
+                  std::string(
+                      1, static_cast<char>('0' + static_cast<int>(p.state)))}));
     }
     return pack(entries);
 }
@@ -268,6 +264,10 @@ Manifest Manifest::parse(std::string_view data) {
             // only built if another directory is added later.
             result.dirs_.push_back(DirRecord{
                 std::string(e[1]), FileStat::decode(e[2]), std::string(e[3])});
+        } else if (e.size() == 3 && e[0] == "p" && e[2].size() == 1 &&
+                   e[2][0] >= '0' && e[2][0] <= '2') {
+            result.add_probe(
+                {std::string(e[1]), static_cast<PathState>(e[2][0] - '0')});
         } else {
             throw Error("invalid manifest entry");
         }
@@ -314,6 +314,44 @@ bool Manifest::valid(std::string &reason, bool &refreshed,
                 resolver.seed(path_of(i), results[i]);
             }
         }
+    }
+
+    // Include lookup candidates: only their state matters.
+    std::atomic<std::size_t> changed_probe{probes_.size()};
+    auto check_probe = [&](std::size_t i) {
+        if (path_state(probes_[i].path) != probes_[i].state) {
+            auto now = changed_probe.load(std::memory_order_relaxed);
+            while (i < now && !changed_probe.compare_exchange_weak(
+                                  now, i, std::memory_order_relaxed)) {
+            }
+        }
+    };
+    if (policy.max_workers > 1 &&
+        probes_.size() >= kParallelValidationThreshold) {
+        const std::size_t chunks =
+            (probes_.size() + kValidationChunk - 1) / kValidationChunk;
+        parallel_for(policy, chunks, [&](std::size_t chunk) {
+            const auto end =
+                std::min(probes_.size(), (chunk + 1) * kValidationChunk);
+            for (auto i = chunk * kValidationChunk; i < end; ++i) {
+                if (changed_probe.load(std::memory_order_relaxed) <
+                    probes_.size()) {
+                    return;
+                }
+                check_probe(i);
+            }
+        });
+    } else {
+        for (std::size_t i = 0; i < probes_.size(); ++i) {
+            check_probe(i);
+            if (changed_probe.load() < probes_.size()) {
+                break;
+            }
+        }
+    }
+    if (auto i = changed_probe.load(); i < probes_.size()) {
+        reason = "include lookup changed: " + probes_[i].path;
+        return false;
     }
 
     for (const auto &d : dirs_) {
@@ -401,6 +439,12 @@ void Manifest::add_directory(const fs::path &path) {
     auto p = cxx::absolute(path).string();
     if (!dir_paths_.contains(p)) {
         add_record(DirRecord{p, file_stat(p), link_fingerprint(p)});
+    }
+}
+
+void Manifest::add_probe(const ProbeRecord &record) {
+    if (probe_paths_.insert(record.path).second) {
+        probes_.push_back(record);
     }
 }
 
