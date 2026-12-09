@@ -100,6 +100,10 @@ fs::path absolute(const fs::path &path);
 fs::path xdg(std::string_view variable, std::string_view fallback);
 void private_dir(const fs::path &path);
 bool safe_file(const fs::path &path);
+// A file of an installed toolchain read as input (a module manifest, the
+// standard library's module sources): a regular file owned by root or by
+// this user, in a directory of the same owners, neither writable by others.
+bool trusted_toolchain_file(const fs::path &path);
 
 struct TempDir {
     fs::path path;

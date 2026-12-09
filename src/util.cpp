@@ -477,6 +477,17 @@ void private_dir(const fs::path &path) {
     }
 }
 
+bool trusted_toolchain_file(const fs::path &path) {
+    auto trusted = [](const fs::path &p, bool regular) {
+        struct stat s{};
+        return ::stat(p.c_str(), &s) == 0 &&
+               (regular ? S_ISREG(s.st_mode) : S_ISDIR(s.st_mode)) &&
+               (s.st_uid == 0 || s.st_uid == ::geteuid()) &&
+               (s.st_mode & 0022) == 0;
+    };
+    return trusted(path, true) && trusted(path.parent_path(), false);
+}
+
 bool safe_file(const fs::path &path) {
     struct stat s{};
     return (::lstat(path.c_str(), &s) == 0) && S_ISREG(s.st_mode) &&

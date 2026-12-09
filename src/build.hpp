@@ -63,7 +63,10 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
 
 // The standard library modules a toolchain can build: Clang with libc++
 // (-print-library-module-manifest-path). Empty when unavailable.
-std::vector<BuildUnit> standard_library_modules(const Compiler &compiler);
+// The standard library's module units the toolchain installs (libc++'s
+// libc++.modules.json). Empty when there are none, with the reason in why.
+std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
+                                                std::string &why);
 
 // One entry of compile_commands.json.
 struct CompileCommand {

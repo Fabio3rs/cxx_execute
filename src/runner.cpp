@@ -640,13 +640,19 @@ void Invocation::order_module_units() {
         }
     }
     if (!wanted.empty()) {
-        auto available = standard_library_modules(compiler_);
-        if (available.empty()) {
-            throw Error(
-                "import std: this toolchain provides no standard library "
-                "module sources; supported: Clang with -stdlib=libc++ "
-                "(libc++.modules.json). GCC 14 and libstdc++ have none",
-                2);
+        std::string why;
+        auto available = standard_library_modules(compiler_, why);
+        for (const auto *name : {"std", "std.compat"}) {
+            if (wanted.contains(name) &&
+                std::ranges::none_of(available, [&](const auto &u) {
+                    return u.provides.front() == name;
+                })) {
+                throw Error(
+                    std::string("import ") + name +
+                        ": no standard library module source: " +
+                        (why.empty() ? "the manifest does not list it" : why),
+                    2);
+            }
         }
         for (auto &u : available) {
             if (!wanted.contains(u.provides.front())) {

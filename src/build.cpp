@@ -160,25 +160,43 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
     }
 }
 
-std::vector<BuildUnit> standard_library_modules(const Compiler &compiler) {
+std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
+                                                std::string &why) {
     std::vector<BuildUnit> out;
-    if (compiler.family != "clang" ||
-        std::ranges::find(compiler.compile_flags, "-stdlib=libc++") ==
-            compiler.compile_flags.end()) {
+    why.clear();
+    if (compiler.family != "clang") {
+        why = "only Clang with libc++ installs standard library module "
+              "sources here (GCC 14 and libstdc++ have none)";
+        return out;
+    }
+    if (std::ranges::find(compiler.compile_flags, "-stdlib=libc++") ==
+        compiler.compile_flags.end()) {
+        why = "the standard library modules need libc++: pass "
+              "--cxxflag=-stdlib=libc++ (libstdc++ installs none)";
         return out;
     }
     Strings args = compiler.command;
     append(args, {"-stdlib=libc++", "-print-library-module-manifest-path"});
     auto r = process(ProcessSpec{args, {}, false});
     auto manifest = trim(r.output);
-    if (r.code != 0 || manifest.empty() || manifest.front() != '/' ||
-        !safe_file(manifest)) {
+    if (r.code != 0 || manifest.empty() || manifest.front() != '/') {
+        why = "the compiler names no libc++.modules.json (" +
+              std::string(r.code != 0 ? "-print-library-module-manifest-path "
+                                        "is not supported"
+                                      : "not installed: " + manifest) +
+              "); install libc++'s modules for this Clang";
+        return out;
+    }
+    if (!trusted_toolchain_file(manifest)) {
+        why = manifest + " is not a trusted toolchain file (owned by root or "
+                         "you, not writable by others)";
         return out;
     }
     const auto base = fs::path(manifest).parent_path();
     auto document = json::parse(read_file(manifest));
     const auto *modules = document.find("modules");
     if (modules == nullptr || !modules->is_array()) {
+        why = manifest + " lists no modules";
         return out;
     }
     for (const auto &m : modules->array()) {
@@ -190,7 +208,10 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler) {
         }
         BuildUnit unit;
         unit.source = (base / source->string()).lexically_normal();
-        if (!safe_file(unit.source)) {
+        if (!trusted_toolchain_file(unit.source)) {
+            why += (why.empty() ? "" : "; ") + name->string() + ": " +
+                   unit.source.string() +
+                   " is missing or not a trusted toolchain file";
             continue;
         }
         unit.display = unit.source.string();

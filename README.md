@@ -576,6 +576,13 @@ clang-scan-deps):
 | header units (`import <x>;`) | não (erro) | não (erro) |
 | ciclos e provedores ausentes | erro com o caminho | erro com o caminho |
 
+O manifesto `libc++.modules.json` e os fontes que ele lista (`std.cppm`,
+`std.compat.cppm`) são lidos como arquivos da toolchain: aceitos se pertencem
+ao root ou ao usuário e nem eles nem o diretório são graváveis por outros (o
+caso de uma libc++ instalada pela distribuição). Quando o `import std` não tem
+provedor, o erro diz o motivo: GCC, libstdc++ selecionada, manifesto ausente ou
+não confiável.
+
 As BMIs/CMIs ficam no store (global ou do workspace), nunca em `gcm.cache/`.
 O GCC recebe um `-fmodule-mapper` com os caminhos; o Clang recebe
 `-fmodule-file=nome=caminho` para todo o fecho transitivo, porque não valida

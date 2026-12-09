@@ -1,3 +1,4 @@
+#include "build.hpp"
 #include "cxx_execute.hpp"
 #include "sha256.hpp"
 #include <algorithm>
@@ -10,6 +11,10 @@ void require(bool condition, const char *message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void require(bool condition, const std::string &message) {
+    require(condition, message.c_str());
 }
 
 } // namespace
@@ -779,6 +784,53 @@ int main() {
                 failed = true;
             }
             require(failed, "non-private store used");
+        }
+
+        {
+            // Standard library modules installed by root (a distribution's
+            // libc++) are toolchain files: trusted, unlike another user's.
+            const fs::path installed =
+                "/usr/lib/llvm-18/lib/libc++.modules.json";
+            struct stat st{};
+            if (::stat(installed.c_str(), &st) == 0 && st.st_uid == 0) {
+                TempDir temporary(fs::temp_directory_path());
+                auto fake = temporary.path / "clang++";
+                auto prints = [&](const std::string &line) {
+                    fs::remove(fake);
+                    write_file(fake, "#!/bin/sh\necho '" + line + "'\n");
+                    ::chmod(fake.c_str(), 0700);
+                };
+                prints(installed.string());
+                Compiler compiler;
+                compiler.family = "clang";
+                compiler.command = {fake.string()};
+                compiler.compile_flags = {"-stdlib=libc++"};
+                std::string why;
+                auto units = standard_library_modules(compiler, why);
+                require(units.size() == 2 && why.empty() &&
+                            units[0].provides == Strings{"std"} &&
+                            units[1].imports == Strings{"std"},
+                        "root-owned standard library modules refused: " + why);
+
+                // Writable by others: refused, and the reason says so.
+                auto manifest = temporary.path / "libc++.modules.json";
+                write_file(manifest, read_file(installed));
+                ::chmod(manifest.c_str(), 0666);
+                prints(manifest.string());
+                require(standard_library_modules(compiler, why).empty() &&
+                            why.find("not a trusted toolchain file") !=
+                                std::string::npos,
+                        "untrusted module manifest: " + why);
+                prints("<NOT PRESENT>");
+                require(standard_library_modules(compiler, why).empty() &&
+                            why.find("libc++.modules.json") !=
+                                std::string::npos,
+                        "missing module manifest: " + why);
+                compiler.compile_flags = {};
+                require(standard_library_modules(compiler, why).empty() &&
+                            why.find("-stdlib=libc++") != std::string::npos,
+                        "libstdc++ selected: " + why);
+            }
         }
 
         std::cout << "unit tests passed\n";
