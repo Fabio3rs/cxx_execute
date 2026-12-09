@@ -134,12 +134,15 @@ class Resolver {
 };
 
 std::optional<Digest> hash_file(const std::string &path) {
+    metrics::Scope timed(metrics::Timer::Hashing);
+    metrics::count(metrics::Counter::FilesHashed);
     Fd fd = open_read(path);
     if (fd.value < 0) {
         return std::nullopt;
     }
     sha256::Hasher hasher;
     if (!read_chunks(fd.value, [&](const char *data, std::size_t n) {
+            metrics::count(metrics::Counter::BytesHashed, n);
             hasher.update(data, n);
         })) {
         return std::nullopt;
@@ -158,6 +161,9 @@ FileRecord inspect_file(const std::string &path, std::string *contents) {
         throw Error("untrackable dependency: " + path);
     }
     const auto observed = to_file_stat(before);
+    metrics::Scope timed(metrics::Timer::Hashing);
+    metrics::count(metrics::Counter::FilesHashed);
+    metrics::count(metrics::Counter::BytesHashed, observed.size);
 
     sha256::Hasher hasher;
     std::string text;
@@ -194,6 +200,7 @@ const FileRecord *Manifest::find_file(const std::string &path) const {
 }
 
 std::string Manifest::serialize() const {
+    metrics::Scope timed(metrics::Timer::ManifestSerialization);
     Strings entries{std::string(format_version), pack(extra)};
     entries.reserve(2 + files_.size() + dirs_.size() + probes_.size());
     for (const auto &f : files_) {
@@ -211,7 +218,9 @@ std::string Manifest::serialize() const {
                   std::string(
                       1, static_cast<char>('0' + static_cast<int>(p.state)))}));
     }
-    return pack(entries);
+    auto out = pack(entries);
+    metrics::count(metrics::Counter::ManifestBytes, out.size());
+    return out;
 }
 
 namespace {
@@ -277,6 +286,8 @@ Manifest Manifest::parse(std::string_view data) {
 
 bool Manifest::valid(std::string &reason, bool &refreshed,
                      const ExecutionPolicy &policy) {
+    metrics::count(metrics::Counter::ManifestsValidated);
+    metrics::Scope timed(metrics::Timer::ManifestValidation);
     refreshed = false;
     Resolver resolver;
     const std::size_t total = dirs_.size() + files_.size();
@@ -563,7 +574,9 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
             !traversed.insert(resolved.string()).second) {
             continue;
         }
+        metrics::count(metrics::Counter::DirectoriesEnumerated);
         for (const auto &entry : fs::directory_iterator(path)) {
+            metrics::count(metrics::Counter::DirectoryEntries);
             // Workspace artifact stores are build outputs, not search
             // inputs: observing them would invalidate on every publication.
             if (entry.path().filename() == ArtifactStore::workspace_directory) {
@@ -580,6 +593,7 @@ void Manifest::add_directories(const Strings &roots, const fs::path &excluded) {
 }
 
 Strings dependencies(std::string_view contents) {
+    metrics::Scope timed(metrics::Timer::DepfileParsing);
     if (contents.find('\0') != std::string_view::npos) {
         throw Error("NUL in dependency file");
     }

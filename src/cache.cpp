@@ -82,6 +82,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     std::uint64_t total = 0;
     for (const auto *category : {"binaries", "pch", "metadata", "temporary"}) {
         for (const auto &entry : fs::directory_iterator(root / category)) {
+            metrics::count(metrics::Counter::CacheEntriesInspected);
             if (entry.is_symlink()) {
                 continue;
             }
@@ -91,6 +92,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
             if (entry.is_directory()) {
                 for (const auto &file :
                      fs::recursive_directory_iterator(entry.path())) {
+                    metrics::count(metrics::Counter::CacheEntriesInspected);
                     if (!file.is_symlink() && file.is_regular_file(ec)) {
                         auto n = file.file_size(ec);
                         if (!ec) {

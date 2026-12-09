@@ -548,18 +548,16 @@ void Log::timing(std::string label, Clock::time_point begin) {
 }
 
 void Log::report() const {
-    if (!timings) {
-        return;
+    const auto elapsed =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    if (timings) {
+        for (const auto &[name, ms] : stages) {
+            std::cerr << name << ": " << std::fixed << std::setprecision(3)
+                      << ms << " ms\n";
+        }
+        std::cerr << "Launcher until exec: " << elapsed << " ms\n";
     }
-
-    for (const auto &[name, ms] : stages) {
-        std::cerr << name << ": " << std::fixed << std::setprecision(3) << ms
-                  << " ms\n";
-    }
-    std::cerr << "Launcher until exec: "
-              << std::chrono::duration<double, std::milli>(Clock::now() - start)
-                     .count()
-              << " ms\n";
+    metrics::report(std::cerr, elapsed);
 }
 
 } // namespace cxx

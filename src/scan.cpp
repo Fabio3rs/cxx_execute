@@ -90,6 +90,13 @@ bool is_module_unit(std::string_view text) {
     return false;
 }
 
+// A dependency scanner's run, counted apart from other subprocesses.
+Result scanner_process(const ProcessSpec &spec) {
+    metrics::count(metrics::Counter::ScannerProcesses);
+    metrics::Scope timed(metrics::Timer::ScannerProcesses);
+    return process(spec);
+}
+
 std::string failure_text(const Result &r) {
     auto text = r.output + r.stderr_output;
     return trim(text.size() > 4000 ? text.substr(0, 4000) + "..." : text);
@@ -449,6 +456,7 @@ bool declares_modules(std::string_view source) {
 }
 
 void parse_p1689(std::string_view text, DependencyScanResult &out) {
+    metrics::Scope timed(metrics::Timer::P1689Parsing);
     auto document = json::parse(text);
     const auto *rules = document.find("rules");
     if (rules == nullptr || !rules->is_array() || rules->array().size() != 1) {
@@ -562,6 +570,7 @@ std::optional<std::string> Scanner::clang_scanner() {
     if (compiler_.family != "clang") {
         return std::nullopt;
     }
+    metrics::Scope timed(metrics::Timer::ScannerIdentification);
     auto version =
         version_of(process({compiler_.command.front(), "--version"}).output);
     auto major = version.substr(0, version.find('.'));
@@ -601,6 +610,7 @@ bool Scanner::gcc_p1689() {
     if (compiler_.capabilities.p1689 == Capability::Unknown) {
         compiler_.capabilities.p1689 = Capability::Unavailable;
         if (compiler_.family == "gcc") {
+            metrics::Scope timed(metrics::Timer::ScannerIdentification);
             TempDir temp(cache_.root / "temporary");
             auto r = process(
                 {compiler_.command.front(), "-std=c++20", "-fmodules-ts",
@@ -864,7 +874,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         append(args, flags);
         append(args, {"-x", "c++", unit.string(), "-M", "-MG", "-MF",
                       depfile.string(), "-MT", target});
-        auto r = process(ProcessSpec{args, scratch, false});
+        auto r = scanner_process(ProcessSpec{args, scratch, false});
         if (r.code != 0) {
             out.status = ScanStatus::Invalid;
             out.diagnostics.push_back("preprocessing failed: " +
@@ -910,7 +920,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                       "/dev/null", "-fdeps-format=p1689r5",
                       "-fdeps-file=" + ddi.string(), "-fdeps-target=" + target,
                       "-MD", "-MF", depfile.string(), "-MT", target});
-        auto r = process(ProcessSpec{args, scratch, false});
+        auto r = scanner_process(ProcessSpec{args, scratch, false});
         if (r.code != 0) {
             result.diagnostics.push_back("P1689 scan failed: " +
                                          failure_text(r));
@@ -969,7 +979,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         append(args, {"-x", is_interface_unit(text) ? "c++-module" : "c++",
                       "-c", unit.string(), "-o", target, "-MD", "-MF",
                       depfile.string(), "-MT", target});
-        auto r = process(ProcessSpec{args, scratch, false});
+        auto r = scanner_process(ProcessSpec{args, scratch, false});
         if (r.code != 0 || !fs::exists(depfile)) {
             result.diagnostics.push_back("clang-scan-deps failed: " +
                                          failure_text(r));
@@ -1096,12 +1106,15 @@ Scanner::scan_all(const std::vector<ScanRequest> &requests) {
     auto policy = policy_;
     policy.max_workers =
         std::max(1U, std::min(policy.max_workers, policy.max_subprocesses));
+    auto begin = Clock::now();
     parallel_for(policy, requests.size(), [&](std::size_t i) {
         if (auto found = lookup(requests[i], pending[i])) {
             results[i] = std::move(*found);
             hit[i] = 1;
         }
     });
+    log_.timing("Dependency scan / stored results (lookup, validation)", begin);
+    begin = Clock::now();
 
     // Units for clang-scan-deps go through one compilation database: one
     // process shares its file and directive caches across units (3x less
@@ -1130,6 +1143,9 @@ Scanner::scan_all(const std::vector<ScanRequest> &requests) {
                      run(requests[i], pending[i].backend, pending[i].text,
                          entry != batch.end() ? &entry->second : nullptr));
     });
+    if (std::ranges::any_of(hit, [](char h) { return h == 0; })) {
+        log_.timing("Dependency scan / scanners and recording", begin);
+    }
     return results;
 }
 
@@ -1179,12 +1195,12 @@ Scanner::clang_batch(const std::vector<ScanRequest> &requests,
     write_file(database_path, database);
 
     auto jobs = std::max(1U, policy_.max_subprocesses);
-    auto r =
-        process(ProcessSpec{{scanner->substr(0, scanner->find(" (")),
-                             "-compilation-database=" + database_path.string(),
-                             "-format=p1689", "-j", std::to_string(jobs)},
-                            scratch,
-                            false});
+    auto r = scanner_process(
+        ProcessSpec{{scanner->substr(0, scanner->find(" (")),
+                     "-compilation-database=" + database_path.string(),
+                     "-format=p1689", "-j", std::to_string(jobs)},
+                    scratch,
+                    false});
     // Any failure: every unit is scanned on its own, which reports (and
     // recovers from) the failing ones individually.
     if (r.code != 0) {

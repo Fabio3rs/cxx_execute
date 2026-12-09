@@ -770,6 +770,9 @@ int packages_command(const Options &o) {
     Log log;
     log.verbose = o.verbose;
     log.timings = o.timings;
+    if (o.metrics) {
+        metrics::enable();
+    }
     Cache cache;
     const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     // Header lookups compare against the default include directories of

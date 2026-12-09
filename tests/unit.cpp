@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <iostream>
+#include <sstream>
 #include <sys/stat.h>
 
 namespace {
@@ -831,6 +832,30 @@ int main() {
                             why.find("-stdlib=libc++") != std::string::npos,
                         "libstdc++ selected: " + why);
             }
+        }
+
+        {
+            // Metrics: nothing is recorded until enabled; then counters and
+            // timers accumulate and are reported, never in the "<stage>:
+            // <n> ms" form of --timings.
+            std::ostringstream quiet;
+            metrics::count(metrics::Counter::FilesHashed, 5);
+            metrics::report(quiet, 1.0);
+            require(quiet.str().empty(), "metrics reported while disabled");
+            metrics::enable();
+            metrics::count(metrics::Counter::FilesHashed, 3);
+            metrics::count(metrics::Counter::BytesHashed, 2 * 1048576);
+            {
+                metrics::Scope timed(metrics::Timer::Hashing);
+            }
+            std::ostringstream out;
+            metrics::report(out, 10.0);
+            require(out.str().find("Metric files hashed: 3, 2.000 MiB") !=
+                            std::string::npos &&
+                        out.str().find(" ms\n") != std::string::npos &&
+                        out.str().find("Metric launcher own time") !=
+                            std::string::npos,
+                    "metrics report: " + out.str());
         }
 
         std::cout << "unit tests passed\n";

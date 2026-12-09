@@ -149,8 +149,10 @@ std::string normal(const std::string &path) {
 PathState path_state(const std::string &path) {
     struct stat s{};
     if (::stat(path.c_str(), &s) != 0) {
+        metrics::count(metrics::Counter::NegativeLookups);
         return PathState::Absent;
     }
+    metrics::count(metrics::Counter::PositiveLookups);
     return S_ISDIR(s.st_mode) ? PathState::Directory : PathState::File;
 }
 

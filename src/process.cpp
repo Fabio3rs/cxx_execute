@@ -388,6 +388,8 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
                                   unsigned max_concurrent,
                                   bool stop_on_failure) {
     check_interrupted();
+    metrics::count(metrics::Counter::Subprocesses, specs.size());
+    metrics::Scope timed(metrics::Timer::Subprocesses);
     std::vector<Result> results(specs.size());
     if (specs.empty()) {
         return results;

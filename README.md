@@ -640,6 +640,19 @@ até `exec`. Tudo vai para stderr. Como o processo é substituído, não há med
 da duração do programa nem divisão fictícia entre compilação e link. O total
 também inclui a captura prévia dos diretórios de busca e outros custos de
 coordenação; as etapas exibidas não são uma decomposição exaustiva do total.
+A varredura aparece dividida em `Dependency scan / stored results` (busca e
+validação dos resultados armazenados) e `Dependency scan / scanners and
+recording` (scanners e registro do que observaram), seguidas de `Module graph`
+e `Build planning`.
+
+`--metrics` acrescenta linhas `Metric ...` com contadores e tempos acumulados
+(somados entre threads): subprocessos e o tempo esperando por eles (dos quais,
+scanners e a identificação do scanner), o tempo próprio do launcher (até o
+`exec`, sem essas esperas), arquivos e bytes com hash, lookups positivos e
+negativos, diretórios enumerados (só a varredura de fallback), entradas do
+cache inspecionadas pela limpeza, manifests validados e serializados, parse de
+P1689 e de depfiles, e artefatos reutilizados e publicados. Desligadas, as
+métricas não medem nada: cada ponto custa uma leitura atômica.
 
 ```bash
 cxx_execute benchmarks/benchmark.cpp build/cxx_execute --profiles base

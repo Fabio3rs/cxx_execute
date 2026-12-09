@@ -613,6 +613,12 @@ void Invocation::scan_dependencies() {
 // unit after the providers of what it imports, rejecting missing or
 // duplicate providers and cycles.
 void Invocation::order_module_units() {
+    const auto begin = Clock::now();
+    struct Timed {
+        Log &log;
+        Clock::time_point begin;
+        ~Timed() { log.timing("Module graph", begin); }
+    } timed{log_, begin};
     std::set<std::string> provided, imported;
     for (const auto &u : units_) {
         provided.insert(u.provides.begin(), u.provides.end());
@@ -695,6 +701,7 @@ void Invocation::order_module_units() {
 }
 
 void Invocation::plan_build() {
+    const auto planning = Clock::now();
     // The task every later one waits for (scan, resolution, PCH), if any.
     std::optional<std::size_t> previous;
     auto after_previous = [&] {
@@ -761,6 +768,7 @@ void Invocation::plan_build() {
     plan_.effective_flags = compiler_.compile_flags;
     append(plan_.effective_flags, o_.flags.ld);
     append(plan_.effective_flags, o_.flags.libs);
+    log_.timing("Build planning", planning);
     log_.message(plan_.describe());
 }
 
@@ -1279,6 +1287,9 @@ int run(int argc, char **argv) {
     log.start = start;
     log.verbose = o.verbose;
     log.timings = o.timings;
+    if (o.metrics) {
+        metrics::enable();
+    }
     log.timing("Configuration", start);
 
     Cache cache;

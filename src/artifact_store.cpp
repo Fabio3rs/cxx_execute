@@ -306,6 +306,8 @@ ArtifactLease
 ArtifactStore::publish(Artifact &artifact,
                        const std::function<void(const fs::path &)> &produce) {
     ensure();
+    metrics::count(metrics::Counter::ArtifactsPublished);
+    metrics::Scope timed(metrics::Timer::Publication);
     ArtifactLease lease;
     // Shared: publications and leases proceed concurrently; remove()
     // excludes them.
@@ -438,6 +440,7 @@ std::vector<StoredArtifact> ArtifactStore::stored() const {
         std::error_code inner;
         for (fs::directory_iterator it(toolchains->path(), inner), stop;
              !inner && it != stop; it.increment(inner)) {
+            metrics::count(metrics::Counter::CacheEntriesInspected);
             auto name = it->path().filename().string();
             if (name.find(".tmp-") != std::string::npos ||
                 it->is_symlink(inner) || !it->is_regular_file(inner)) {
@@ -528,6 +531,7 @@ std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
                 atomic_write(metadata, artifact.serialize());
             }
         }
+        metrics::count(metrics::Counter::ArtifactsReused);
         return artifact;
     } catch (const Error &) {
         return std::nullopt;

@@ -451,6 +451,8 @@ Options options(int argc, char **argv) {
                     cli.verbose = true;
                 } else if (name == "--timings") {
                     cli.timings = true;
+                } else if (name == "--metrics") {
+                    cli.metrics = true;
                 } else if (name == "--help" || name == "-h") {
                     cli.action = "help";
                     return cli;
@@ -592,6 +594,7 @@ Options options(int argc, char **argv) {
     out.program_args = cli.program_args;
     out.verbose = cli.verbose;
     out.timings = cli.timings;
+    out.metrics = cli.metrics;
     out.rebuild = cli.rebuild;
     out.rebuild_pch = cli.rebuild_pch;
     out.inputs = cli.inputs;
@@ -715,6 +718,8 @@ Dependency inspection (never runs the program):
   --resolve             Map missing includes to installed packages
   --no-scan-cache       Ignore and do not store cached scan results
   --timings             Report measured launcher stages on stderr
+  --metrics             Report counters (subprocesses, hashing, lookups,
+                        manifests, artifacts) on stderr
   --help, --version
 
 Use --cxxflag=-O2 for arguments beginning with '-'. All arguments following

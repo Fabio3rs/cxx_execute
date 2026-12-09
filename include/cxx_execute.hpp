@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -179,7 +180,7 @@ struct Options {
     Strings program_args, compiler_args;
     Flags flags;
     bool pch = false, rebuild = false, rebuild_pch = false, verbose = false,
-         timings = false;
+         timings = false, metrics = false;
     bool standard_explicit = false;
     // How a cached binary is reused (--cache, config "cache"):
     //   off     never reused or stored: every run compiles
@@ -220,6 +221,74 @@ struct Options {
 
 Options options(int argc, char **argv);
 std::string help();
+
+// Optional quantitative metrics (--metrics): counters and accumulated
+// times, separating the compiler's work (subprocesses) from the
+// launcher's. Disabled, each instrumentation point is one relaxed load and
+// a predictable branch; nothing is measured.
+namespace metrics {
+enum class Counter : std::uint8_t {
+    Subprocesses,
+    ScannerProcesses,
+    FilesHashed,
+    BytesHashed,
+    PositiveLookups,
+    NegativeLookups,
+    DirectoriesEnumerated,
+    DirectoryEntries,
+    ManifestsValidated,
+    ManifestBytes,
+    ArtifactsReused,
+    ArtifactsPublished,
+    CacheEntriesInspected,
+    Count,
+};
+enum class Timer : std::uint8_t {
+    Subprocesses,     // wall time waiting for children
+    ScannerProcesses, // part of the above: dependency scanners
+    ScannerIdentification,
+    Hashing,
+    ManifestValidation,
+    ManifestSerialization,
+    P1689Parsing,
+    DepfileParsing,
+    Publication,
+    Count,
+};
+extern std::atomic<bool> active;
+void enable();
+void add(Counter counter, std::uint64_t amount);
+void add(Timer timer, Clock::duration elapsed);
+inline void count(Counter counter, std::uint64_t amount = 1) {
+    if (active.load(std::memory_order_relaxed)) {
+        add(counter, amount);
+    }
+}
+// Accumulates the scope's duration into a timer (thread-safe).
+class Scope {
+  public:
+    explicit Scope(Timer timer)
+        : timer_(timer), on_(active.load(std::memory_order_relaxed)) {
+        if (on_) {
+            begin_ = Clock::now();
+        }
+    }
+    ~Scope() {
+        if (on_) {
+            add(timer_, Clock::now() - begin_);
+        }
+    }
+    Scope(const Scope &) = delete;
+    Scope &operator=(const Scope &) = delete;
+
+  private:
+    Timer timer_;
+    bool on_;
+    Clock::time_point begin_;
+};
+// One line per metric on out; launcher_ms is the launcher's elapsed time.
+void report(std::ostream &out, double launcher_ms);
+} // namespace metrics
 
 struct Log {
     bool verbose = false, timings = false;
