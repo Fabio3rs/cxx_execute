@@ -542,7 +542,9 @@ int main() {
             }
             require(read_file(store.root() / ".gitignore").ends_with("*\n"),
                     "store .gitignore");
-            require(object.path == store.path_of(object) &&
+            require(object.path.parent_path() ==
+                            store.path_of(object).parent_path() &&
+                        object.path.filename().string().starts_with(id + "-") &&
                         object.path.parent_path().filename() ==
                             tc_a.substr(0, 16) &&
                         read_file(object.path) == "object code",
@@ -619,6 +621,64 @@ int main() {
                         "lease without a store");
             }
 
+            // A lease keeps the generation it acquired: republishing the
+            // identity (an edited header changes the bytes, not the
+            // identity) never replaces the file a consumer reads. The
+            // superseded generation goes once nobody leases it.
+            {
+                // As a build does: a fresh record of the inputs each time.
+                auto publish = [&](const std::string &text) {
+                    object.inputs = {};
+                    object.inputs.add_file(workspace / "input.hpp");
+                    return store.publish(object, [&](const fs::path &out) {
+                        write_file(out, text);
+                    });
+                };
+                publish("gen-1");
+                auto lease = store.acquire(ArtifactKind::ObjectFile, tc_a, id);
+                require(lease && read_file(lease->artifact.path) == "gen-1",
+                        "generation leased");
+                const auto first = lease->artifact.path;
+                publish("gen-2");
+                require(fs::exists(first) && read_file(first) == "gen-1",
+                        "republication replaced a leased artifact");
+                auto current = store.lookup(ArtifactKind::ObjectFile, tc_a, id);
+                require(current && current->path != first &&
+                            read_file(current->path) == "gen-2",
+                        "republication not visible");
+                auto stale = [&] {
+                    auto entries = store.stored();
+                    auto e = std::ranges::find_if(entries, [&](const auto &s) {
+                        return s.path == first;
+                    });
+                    return e == entries.end()
+                               ? std::optional<StoredArtifact>()
+                               : std::optional<StoredArtifact>(*e);
+                };
+                require(stale() && !store.evict(*stale()) && fs::exists(first),
+                        "superseded leased generation");
+                lease.reset();
+                require(store.evict(*stale()) && !fs::exists(first) &&
+                            !stale() &&
+                            store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                        "superseded generation collected");
+                // Unleased: the previous generation goes at publication.
+                const auto second = current->path;
+                publish("gen-3");
+                require(
+                    !fs::exists(second) &&
+                        read_file(
+                            store.lookup(ArtifactKind::ObjectFile, tc_a, id)
+                                ->path) == "gen-3",
+                    "unleased generation kept");
+                // Same bytes, same generation.
+                auto same = publish("gen-3");
+                require(
+                    same.artifact.path ==
+                        store.lookup(ArtifactKind::ObjectFile, tc_a, id)->path,
+                    "identical republication");
+            }
+
             // A failed production publishes nothing and leaves no temporary.
             Artifact failing = object;
             failing.identity = hash("failing");
@@ -631,7 +691,14 @@ int main() {
             } catch (const Error &) {
                 failed = true;
             }
-            require(failed && !fs::exists(store.path_of(failing)) &&
+            require(failed &&
+                        std::ranges::none_of(
+                            fs::directory_iterator(
+                                store.path_of(failing).parent_path()),
+                            [&](const auto &e) {
+                                return e.path().filename().string().starts_with(
+                                    failing.identity);
+                            }) &&
                         fs::is_empty(store.root() / "temporary"),
                     "failed publication");
 

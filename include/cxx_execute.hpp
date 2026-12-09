@@ -574,8 +574,8 @@ std::string artifact_identity(ArtifactKind kind, std::string_view toolchain,
 // A published artifact held for use, e.g. a module interface while its
 // importers compile. Removal (eviction, "cache clean", a workspace store's
 // deletion) skips a leased artifact. Publication of the same identity is
-// not excluded: it renames an equivalent file into place, and a reader that
-// opened the previous one keeps it.
+// not excluded, but each generation is a file of its own named by its
+// contents: the leased one stays as it was until the lease ends.
 struct ArtifactLease {
     Artifact artifact;
     std::unique_ptr<Lock> store, entry; // shared, until destruction
@@ -607,6 +607,8 @@ class ArtifactStore {
     // this user (not a symlink). Idempotent and safe against races.
     void ensure();
 
+    // The artifact's location without a generation: its directory, and the
+    // path artifacts had before generations (still accepted).
     fs::path path_of(const Artifact &artifact) const;
     fs::path lock_path(const Artifact &artifact) const;
 
@@ -645,6 +647,14 @@ class ArtifactStore {
 
     fs::path metadata_path(ArtifactKind kind, const std::string &toolchain,
                            const std::string &identity) const;
+    // Where one generation (contents) of an artifact is published.
+    fs::path generation_path(const Artifact &artifact,
+                             const Digest &digest) const;
+    // Whether the artifact's path is one of its generations in this store.
+    bool owns(const Artifact &artifact) const;
+    // The generation a superseded marker names, if it is one of this store.
+    std::optional<fs::path> superseded_path(const fs::path &marker,
+                                            const std::string &name) const;
 };
 
 // The workspace root: the explicit override, otherwise the script's

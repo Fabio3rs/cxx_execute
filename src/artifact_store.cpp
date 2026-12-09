@@ -79,6 +79,16 @@ std::string entry_name(ArtifactKind kind, const std::string &identity) {
     return std::string(artifact_kind_name(kind)) + "-" + checked_key(identity);
 }
 
+// "<entry>.superseded-<file>" in the metadata directory: a generation
+// replaced while leased, evicted once its lease ends.
+constexpr std::string_view superseded_marker = ".superseded-";
+
+bool lower_hex(std::string_view text) {
+    return std::ranges::all_of(text, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
 void fsync_directory(const fs::path &directory) {
     Fd fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.value >= 0) {
@@ -228,6 +238,52 @@ fs::path ArtifactStore::path_of(const Artifact &artifact) const {
             std::string(kind_extension(artifact.kind)));
 }
 
+fs::path ArtifactStore::generation_path(const Artifact &artifact,
+                                        const Digest &digest) const {
+    return path_of(artifact).parent_path() /
+           (checked_key(artifact.identity) + "-" + hex(digest).substr(0, 16) +
+            std::string(kind_extension(artifact.kind)));
+}
+
+bool ArtifactStore::owns(const Artifact &artifact) const {
+    // path_of() itself: artifacts published before generations.
+    const auto base = path_of(artifact);
+    if (artifact.path == base) {
+        return true;
+    }
+    if (artifact.path.parent_path() != base.parent_path()) {
+        return false;
+    }
+    const auto name = artifact.path.filename().string();
+    const auto prefix = artifact.identity + "-";
+    const auto extension = kind_extension(artifact.kind);
+    if (!name.starts_with(prefix) || !name.ends_with(extension) ||
+        name.size() != prefix.size() + 16 + extension.size()) {
+        return false;
+    }
+    return lower_hex(std::string_view(name).substr(prefix.size(), 16));
+}
+
+std::optional<fs::path>
+ArtifactStore::superseded_path(const fs::path &marker,
+                               const std::string &name) const {
+    // The marker names the file; its contents repeat the path, which must
+    // be that generation of this entry inside the store.
+    const auto at = name.find(superseded_marker);
+    const auto file = name.substr(at + superseded_marker.size());
+    try {
+        fs::path stale = read_file(marker);
+        if (at < 64 || stale.filename() != file || !within(stale, root_) ||
+            !file.starts_with(name.substr(at - 64, 64) + "-") ||
+            !safe_file(stale)) {
+            return std::nullopt;
+        }
+        return stale;
+    } catch (const Error &) {
+        return std::nullopt;
+    }
+}
+
 fs::path ArtifactStore::lock_path(const Artifact &artifact) const {
     return root_ / "locks" /
            (entry_name(artifact.kind, artifact.identity) + ".lock");
@@ -254,36 +310,53 @@ ArtifactStore::publish(Artifact &artifact,
     // Shared: publications and leases proceed concurrently; remove()
     // excludes them.
     lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
-    lease.entry = std::make_unique<Lock>(
-        lease_path(root_, entry_name(artifact.kind, artifact.identity)), false);
     Lock lock(lock_path(artifact));
 
-    const auto destination = path_of(artifact);
+    const auto directory = path_of(artifact).parent_path();
+    const auto entry = entry_name(artifact.kind, artifact.identity);
     const auto metadata =
         metadata_path(artifact.kind, artifact.toolchain, artifact.identity);
-    private_dir(destination.parent_path().parent_path());
-    private_dir(destination.parent_path());
+    private_dir(directory.parent_path());
+    private_dir(directory);
     private_dir(metadata.parent_path());
+
+    // The generation this publication supersedes, if any.
+    fs::path previous;
+    if (safe_file(metadata)) {
+        try {
+            auto old = Artifact::parse(read_file(metadata));
+            if (old.kind == artifact.kind &&
+                old.identity == artifact.identity &&
+                old.toolchain == artifact.toolchain && owns(old)) {
+                previous = old.path;
+            }
+        } catch (const Error &) {
+        }
+    }
 
     // A private directory per publication: produce() receives a path that
     // does not exist yet, as a compiler's -o would.
     std::string temporary =
-        (root_ / "temporary" /
-         (entry_name(artifact.kind, artifact.identity) + ".tmp-XXXXXX"))
-            .string();
+        (root_ / "temporary" / (entry + ".tmp-XXXXXX")).string();
     if (::mkdtemp(temporary.data()) == nullptr) {
         throw Error("cannot create artifact temporary: " +
                     std::string(std::strerror(errno)));
     }
     const auto produced = fs::path(temporary) / "artifact";
+    fs::path destination;
+    FileRecord record;
     try {
         produce(produced);
         Fd fd(::open(produced.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         struct stat s{};
         if (fd.value < 0 || ::fstat(fd.value, &s) != 0 || !S_ISREG(s.st_mode) ||
             ::fsync(fd.value) != 0) {
-            throw Error("artifact was not produced: " + destination.string());
+            throw Error("artifact was not produced: " + entry);
         }
+        // Each generation is a file of its own, named by its contents: a
+        // leased one is never replaced (same name, same bytes).
+        record = inspect_file(produced.string(), nullptr);
+        destination = generation_path(artifact, record.digest);
         if (::rename(produced.c_str(), destination.c_str()) != 0) {
             throw Error("artifact publication failed: " + destination.string());
         }
@@ -297,8 +370,34 @@ ArtifactStore::publish(Artifact &artifact,
     fsync_directory(destination.parent_path());
 
     artifact.path = destination;
-    artifact.inputs.add_file(destination);
+    record.path = destination.string();
+    record.stat = file_stat(destination); // rename may update ctime
+    record.link = link_fingerprint(destination);
+    artifact.inputs.add_record(record);
     atomic_write(metadata, artifact.serialize());
+
+    // The superseded generation goes now unless a consumer leases it; then
+    // a marker lists it for eviction once the lease ends. New leases read
+    // the metadata just written.
+    if (!previous.empty() && previous != destination) {
+        Lock unused(lease_path(root_, entry), true, false);
+        if (unused.acquired) {
+            fs::remove(previous, ec);
+        } else {
+            auto marker = metadata.parent_path() /
+                          (entry + std::string(superseded_marker) +
+                           previous.filename().string());
+            Fd out(::open(marker.c_str(),
+                          O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                          0600));
+            const auto text = previous.string();
+            if (out.value < 0 || ::write(out.value, text.data(), text.size()) !=
+                                     static_cast<ssize_t>(text.size())) {
+                fs::remove(marker, ec);
+            }
+        }
+    }
+    lease.entry = std::make_unique<Lock>(lease_path(root_, entry), false);
     lease.artifact = artifact;
     return lease;
 }
@@ -349,9 +448,24 @@ std::vector<StoredArtifact> ArtifactStore::stored() const {
             entry.lock_name = name;
             entry.time = it->last_write_time(inner);
             entry.size = it->file_size(inner);
+            if (auto marker = name.find(superseded_marker);
+                marker != std::string::npos) {
+                // A superseded generation: evicted under its entry's locks.
+                entry.lock_name = name.substr(0, marker);
+                if (auto stale = superseded_path(it->path(), name)) {
+                    entry.path = *stale;
+                    std::error_code size_error;
+                    auto bytes = fs::file_size(entry.path, size_error);
+                    if (!size_error) {
+                        entry.size += bytes;
+                    }
+                }
+                out.push_back(std::move(entry));
+                continue;
+            }
             try {
                 auto artifact = Artifact::parse(read_file(it->path()));
-                if (artifact.path == path_of(artifact) &&
+                if (owns(artifact) &&
                     entry_name(artifact.kind, artifact.identity) == name) {
                     entry.path = artifact.path;
                     std::error_code size_error;
@@ -402,7 +516,7 @@ std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
         bool refreshed = false;
         if (artifact.kind != kind || artifact.identity != identity ||
             artifact.toolchain != toolchain || artifact.validation < required ||
-            artifact.path != path_of(artifact) ||
+            !owns(artifact) ||
             !artifact.inputs.contains_file(artifact.path.string()) ||
             !safe_file(artifact.path) ||
             !artifact.inputs.valid(reason, refreshed, policy)) {
@@ -453,17 +567,26 @@ void ArtifactStore::remove_kind(ArtifactKind kind) const {
                 name.find(".tmp-") != std::string::npos) {
                 continue;
             }
-            Lock lock(root_ / "locks" / (name + ".lock"), true, false);
-            Lock lease(lease_path(root_, name), true, false);
+            const auto marker = name.find(superseded_marker);
+            const auto entry =
+                marker == std::string::npos ? name : name.substr(0, marker);
+            Lock lock(root_ / "locks" / (entry + ".lock"), true, false);
+            Lock lease(lease_path(root_, entry), true, false);
             if (!lock.acquired || !lease.acquired) {
                 continue;
             }
-            try {
-                auto artifact = Artifact::parse(read_file(it->path()));
-                if (artifact.path == path_of(artifact)) {
-                    fs::remove(artifact.path, inner);
+            if (marker != std::string::npos) {
+                if (auto stale = superseded_path(it->path(), name)) {
+                    fs::remove(*stale, inner);
                 }
-            } catch (const Error &) {
+            } else {
+                try {
+                    auto artifact = Artifact::parse(read_file(it->path()));
+                    if (owns(artifact)) {
+                        fs::remove(artifact.path, inner);
+                    }
+                } catch (const Error &) {
+                }
             }
             fs::remove(it->path(), inner);
         }

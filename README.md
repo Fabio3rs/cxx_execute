@@ -334,6 +334,13 @@ clean`, limite de tamanho, `clean-workspace`) toma esses locks de forma
 exclusiva e não bloqueante, e pula o que estiver em uso. Artefatos do store
 global entram na limpeza por idade (LRU) junto com os binários.
 
+Cada geração de um artefato é um arquivo próprio, nomeado pelo conteúdo
+(`<id>-<digest16>.o`, `.bmi`...): republicar a mesma identidade (um header
+editado muda os bytes, não a identidade) nunca substitui o arquivo que um
+consumidor obteve. A geração anterior é apagada na publicação se ninguém a
+usa; se há uma lease, um marcador `metadata/<toolchain>/<tipo>-<id>.superseded-<arquivo>`
+a entrega à limpeza, que a remove quando a lease termina.
+
 Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
 binários completos por rename atômico, seguidos de manifests atômicos. Entradas
 incompletas ou alteradas são misses. Cache hits não carregam PCH nem iniciam
