@@ -17,6 +17,7 @@ std::string exe;
 Args compilers;          // g++ and clang++ found in PATH
 std::string gcc_modules; // a GCC with P1689 support (14+), if any
 std::string clang_compiler;
+bool clang_scanning = false; // a matching clang-scan-deps exists
 
 struct Fixture {
     Temp temp;
@@ -206,7 +207,8 @@ int main(int argc, char **argv) {
         auto c = which(name);
         if (!c.empty() && run({c, "-fmodules-ts", "-fdeps-format=p1689r5", "-E",
                                "-x", "c++", "/dev/null", "-o", "/dev/null",
-                               "-fdeps-file=/dev/null", "-fdeps-target=x"})
+                               "-fdeps-file=/dev/null", "-fdeps-target=x",
+                               "-MD", "-MF", "/dev/null"})
                                   .code == 0) {
             gcc_modules = c;
             break;
@@ -217,13 +219,36 @@ int main(int argc, char **argv) {
         std::cerr << "GCC or Clang required\n";
         return 1;
     }
+    // Module cases need a clang-scan-deps from the same LLVM release as
+    // clang++ (in CI: clang-tools-<n>). Without one, Clang is left out of
+    // them, unless scanners are required.
+    const bool require_scanners =
+        environment()["CXX_EXECUTE_REQUIRE_SCANNERS"] == "1";
+    if (!clang_compiler.empty()) {
+        Fixture probe;
+        auto plain = probe.file("plain.cpp", "int main(){}\n");
+        Args cmd{exe, "scan", "--compiler", clang_compiler, "--backend=clang",
+                 plain.string()};
+        clang_scanning = run(cmd, probe.env, probe.src).code == 0;
+        if (!clang_scanning) {
+            std::cerr << "no clang-scan-deps matching " << clang_compiler
+                      << "\n";
+            if (require_scanners) {
+                return 1;
+            }
+        }
+    }
+    if (require_scanners && gcc_modules.empty()) {
+        std::cerr << "no GCC with P1689 scanning (14 or later)\n";
+        return 1;
+    }
 
     auto module_compilers = [] {
         Args out;
         if (!gcc_modules.empty()) {
             out.push_back(gcc_modules);
         }
-        if (!clang_compiler.empty()) {
+        if (clang_scanning) {
             out.push_back(clang_compiler);
         }
         if (out.empty()) {
@@ -593,7 +618,7 @@ int main(){}
              for (auto &c : compilers) {
                  contains(f.scan(c, {plain}, 0).out, "backend: legacy");
              }
-             if (!clang_compiler.empty()) {
+             if (clang_scanning) {
                  contains(
                      f.scan(clang_compiler, {"--backend=clang", plain}, 0).out,
                      "backend: clang-scan-deps");

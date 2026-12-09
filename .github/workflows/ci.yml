@@ -27,7 +27,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++-14 clang-20 strace
+            cmake ninja-build g++-14 clang-20 clang-tools-20 strace \
+            pkg-config libsqlite3-dev libcurl4-openssl-dev libfmt-dev \
+            nlohmann-json3-dev libglm-dev
+
+      - name: Check scanners
+        # P1689 scanning: GCC 14 (-fdeps-format) and clang-scan-deps from
+        # the same LLVM release as clang++-20. The scan tests require both
+        # (CXX_EXECUTE_REQUIRE_SCANNERS) instead of skipping their cases.
+        run: |
+          clang-scan-deps-20 --version
+          g++-14 -std=c++20 -fmodules-ts -fdeps-format=p1689r5 -E -x c++ \
+            /dev/null -o /dev/null -fdeps-file=/dev/null -fdeps-target=x \
+            -MD -MF /dev/null
 
       - name: Select compilers for integration tests
         # The integration suite discovers g++ and clang++ through PATH.
@@ -48,6 +60,8 @@ jobs:
         run: cmake --build build-ci --parallel $(nproc)
 
       - name: Test
+        env:
+          CXX_EXECUTE_REQUIRE_SCANNERS: "1"
         run: ctest --test-dir build-ci --verbose --no-tests=error
 
       - name: Test C++23 print example
