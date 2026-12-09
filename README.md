@@ -692,6 +692,27 @@ PCH habilitam `--pch-default` explicitamente. Na comparação atual com o mesmo
 launcher, o hit direto ficou perto de 2 ms até `main`, contra 29–31 ms com
 validação externa. Veja os dados e as condições em benchmarks/RESULTS.md.
 
+`benchmarks/scripting_benchmark.cpp` mede o uso como script com fixtures
+geradas num diretório temporário próprio: um script isolado (`source`, `strict`
+e rastreamento; frio, morno, edição, header editado, hit e o mesmo script numa
+pasta nova), 100 e 1000 scripts independentes na mesma pasta (com um vizinho
+salvo por rename), 1k–100k diretórios irrelevantes ao lado do script, um
+repositório (`.git`, `build/`, dependências vendorizadas, header local e
+externo), scripts que compartilham um módulo e `import std`. Cada amostra é o
+tempo de uma invocação completa; as etapas de `--timings` de cada amostra e os
+contadores de `--metrics` de uma execução extra vão para o JSON, com mediana e
+p95. `--baseline` intercala outro launcher amostra a amostra.
+
+```bash
+cxx_execute benchmarks/scripting_benchmark.cpp build-release/cxx_execute \
+  --samples 10 --baseline /caminho/do/launcher-anterior \
+  --std-clang /caminho/do/clang++ --output benchmarks/scripting-results.json
+```
+
+Cada launcher usa um cache próprio (launchers do mesmo formato compartilham
+chaves), a ordem entre eles alterna a cada amostra e uma edição acontece uma vez
+por amostra, antes de todos. Os resultados estão em benchmarks/RESULTS.md.
+
 A suíte usa GCC/Clang reais, cache e configuração isolados. Inclui invalidação,
 PCH, concorrência, stdin, argumentos, sinais, caminhos especiais, bibliotecas,
 configuração inválida e artefatos corrompidos. Quando disponível, strace verifica

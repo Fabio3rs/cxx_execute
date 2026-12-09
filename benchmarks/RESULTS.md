@@ -388,3 +388,112 @@ para carregar libcurl e suas dependências.
 | CMI reprodutível no GCC | CMIs de compilações em segundos diferentes diferiam no byte 559 (`buildtime`); com `SOURCE_DATE_EPOCH` são idênticas | importadores reutilizados quando só corpos mudam |
 | Paralelismo por grafo | 8 unidades 1887 → 362 ms; módulos 272 → 144 ms | `run_graph` com `--jobs` |
 | Aquecimento intercalado no benchmark | uma 1ª versão mostrava `strict` 236 ms: o store do workspace criado por outro caso mudava o diretório de busca depois do aquecimento | aquecimento na mesma ordem das amostras; edições com conteúdo inédito (conteúdo alternado dava hit no binário) |
+
+# Scripting: baseline com fixtures — 09/12/2026
+
+Máquina: AMD Ryzen 9 5900X (24 threads), Linux 6.14.0-1020-oem. Host
+compartilhado, sem isolamento de CPU. Compiladores: GCC 14.2.0 e Clang 23.1.2
+(o `clang++` do PATH; também o do `import std`, com a libc++ e seus módulos).
+Launchers compilados em Release com o mesmo Clang 23.1.2:
+
+- **atual**: `481603d` (lookup tracking, correções do passo 1, métricas),
+  SHA-256 `a308fb88e3e01a99fc01e3f367cff7aefd52c2ee7afdd861e14d029d42a8f8c8`;
+- **baseline**: `567458f` (antes do lookup tracking: varredura recursiva dos
+  diretórios de busca), SHA-256 `6bf9acaee6480634bb56aa0becefd509edd30d452853a2eb8faab5354c12919a`.
+
+Fonte: [scripting_benchmark.cpp](scripting_benchmark.cpp); dados brutos,
+amostras, etapas e métricas por caso: [scripting-results.json](scripting-results.json).
+Dois aquecimentos e dez amostras por caso e launcher. Cada amostra é o tempo de
+parede de uma invocação completa (criação do processo até a saída, programa
+trivial incluído). Os casos de um grupo e os dois launchers são intercalados
+amostra a amostra, em ordem alternada; cada launcher tem seu próprio cache.
+Valores em ms, mediana / p95.
+
+## Script isolado (GCC 14)
+
+| Cenário | atual | baseline |
+|---|---:|---:|
+| `source` frio (cache vazio) | 411.0 / 443.6 | 393.6 / 424.2 |
+| `source` morno (`--rebuild`) | 346.2 / 371.0 | 335.1 / 359.2 |
+| `source` edição do script | 351.2 / 375.5 | 338.8 / 351.7 |
+| `source` hit | 2.78 / 2.96 | 2.90 / 3.16 |
+| `strict` frio | 419.4 / 447.0 | 588.6 / 617.5 |
+| `strict` edição do script | 361.9 / 377.1 | 539.8 / 569.9 |
+| `strict` header editado | 360.4 / 388.9 | 527.9 / 556.8 |
+| `strict` hit | 4.75 / 5.93 | 8.41 / 9.93 |
+| rastreamento: edição do script | 412.1 / 468.1 | 571.3 / 617.6 |
+| rastreamento: hit | 2.88 / 3.35 | 2.77 / 3.18 |
+| `source`, o mesmo script numa pasta nova | 413.0 / 445.8 | 394.8 / 423.5 |
+
+Com Clang 23 a forma é a mesma (`strict` hit 4.60 contra 9.09; edição em
+`strict` 295.2 contra 466.1; pasta nova 454.9 contra 441.2).
+
+## Pastas grandes e scripts vizinhos (GCC 14)
+
+| Fixture | `strict` morno | `strict` hit | rastreamento morno |
+|---|---:|---:|---:|
+| 1.000 diretórios irrelevantes | 345.6 · 554.9 | 5.01 · 9.50 | 330.3 · 336.6 |
+| 10.000 | 340.7 · 850.2 | 4.80 · 19.50 | 331.0 · 339.5 |
+| 20.000 | 354.4 · 877.6 | 5.11 · **883.5** | 354.6 · 960.0 |
+| 100.000 | 349.3 · 849.2 | 4.75 · **847.1** | 339.8 · 919.1 |
+| repositório (`.git`, `build/`, vendor) | 338.3 · 515.9 | 4.40 · 8.09 | 399.6 · 568.9 |
+| 1.000 scripts na pasta | 348.0 · 512.4 | 4.56 · 8.49 | 334.0 · 552.3 |
+
+Medianas, atual · baseline. Acima de 20.000 diretórios a baseline desiste do
+cache (`strict` "hit" = build completo). No atual, o custo não depende do tamanho
+da árvore. Salvar um script vizinho (rename) mantém o `strict` hit no atual (4.54
+com 100 scripts, 4.84 com 1.000); na baseline o hit vira build (496.4 / 505.9).
+Os hits `source` e com rastreamento ficam entre 2.5 e 3.0 ms em todas as
+fixtures, nos dois launchers.
+
+## Módulos e `import std`
+
+| Caso | atual | baseline |
+|---|---:|---:|
+| GCC: script editado, módulo compartilhado reutilizado | 149.5 / 156.7 | 365.3 / 375.7 |
+| Clang: script editado, módulo compartilhado reutilizado | 128.8 / 134.2 | 344.8 / 366.6 |
+| GCC: `strict` hit com módulos | 6.45 / 6.96 | 18.26 / 19.76 |
+| Clang: `strict` hit com módulos | 17.49 / 19.48 | 29.63 / 30.90 |
+| `import std`: frio (módulo `std` construído) | 2433.7 / 2665.6 | 2577.6 / 2705.0 |
+| `import std`: script editado (`std` em cache) | 441.9 / 511.7 | 634.9 / 685.7 |
+| `import std`: hit | 3.01 / 3.17 | 2.79 / 3.08 |
+| `import std`: o mesmo script numa pasta nova | 607.8 / 676.6 | 805.6 / 878.0 |
+
+## Para onde vai o tempo (atual, `--timings` e `--metrics`)
+
+- **Pasta nova** (`import std`, 607.8 ms): identidade do compilador 158.6 ms, dos
+  quais 105.8 ms de hash de 287 MiB da toolchain que já estava identificada em
+  outra pasta; a chave inclui o diretório do script e o cwd. Com GCC: 61.9 ms. →
+  Etapa 5.
+- **`import std` editado** (441.9 ms): compilação da unidade 340.3 ms e link 48.4 ms
+  (subprocessos: 417 ms); o launcher gasta 58 ms. Dentro disso, 12 ms de
+  identificação do `clang-scan-deps` (dois `--version`) e 7.1 ms em `Module graph`,
+  que roda `-print-library-module-manifest-path` e relê os fontes do `std` a cada
+  build. → Etapas 5 e 8.3.
+- **`strict` hit com módulos no Clang** (17.5 ms): 10.8 ms são a identificação do
+  scanner (dois subprocessos) num hit. No GCC, sem esse passo, 6.45 ms. → Etapa 5.
+- **`strict` hit** (4.75 ms): 3 manifests validados em 1.6 ms, com 206 lookups
+  positivos e 276 negativos; nenhum hash e nenhum subprocesso.
+- **Rastreamento morno no repositório** (399.6 ms, 61 ms acima de `source`): a
+  varredura leva 66.9 ms, dos quais 30.3 ms no scanner e o resto no registro
+  (hash de 329 arquivos/10.6 MiB, lookups). → Etapa 6.
+- **Builds mornos**: `Dependency validation + publication` fica entre 30 e 40 ms
+  em `strict` e também em `source` numa pasta nova (32 ms), além do compilador.
+  A limpeza do cache custa 1–3 ms com estes caches pequenos.
+
+## Erros de método encontrados e corrigidos
+
+Registrados porque mudaram os números antes de serem corrigidos:
+
+- **Cache compartilhado entre launchers.** Com o mesmo `format_version`, as chaves
+  coincidem: o atual lia manifests gravados pela baseline (registros de
+  diretório e as 10.000 entradas percorridas por ela). Isso produziu `strict` hits
+  de 18 ms e builds após salvar um vizinho que não eram do atual. Agora cada
+  launcher tem cache e configuração próprios.
+- **Edições repetidas.** Cada cenário de edição tinha seu contador; dois cenários
+  geravam o mesmo conteúdo e o segundo virava hit. Agora há um contador único, e
+  a edição acontece uma vez por amostra, antes dos dois launchers.
+- **Ordem fixa.** O atual rodava sempre antes da baseline, e os hits pareciam
+  0.25 ms mais lentos. Numa sequência de 300 hits por launcher a diferença
+  desapareceu (≈1.5 ms nos dois; 0.28 ms até o `exec` nos dois); a ordem agora
+  alterna entre as amostras, e os hits ficaram equivalentes.
