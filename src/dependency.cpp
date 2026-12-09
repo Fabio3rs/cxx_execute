@@ -1,8 +1,10 @@
 #include "internal.hpp"
 #include "sha256.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <optional>
 #include <sstream>
@@ -402,6 +404,66 @@ void Manifest::add_directory(const fs::path &path) {
     }
 }
 
+InputWindow InputWindow::open() {
+    // Stamps are quantized to the coarse clock's tick: a write in the
+    // tick the window opens in could precede or follow the opening. The
+    // window starts at the next tick instead (at most one tick later, only
+    // on paths that compile or scan): every earlier write is stamped
+    // before it, and any input is read after it.
+    timespec first{};
+    ::clock_gettime(CLOCK_REALTIME_COARSE, &first);
+    timespec now = first;
+    for (int i = 0; i < 1000 && now.tv_sec == first.tv_sec &&
+                    now.tv_nsec == first.tv_nsec;
+         ++i) {
+        timespec pause{0, 100'000};
+        ::nanosleep(&pause, nullptr);
+        ::clock_gettime(CLOCK_REALTIME_COARSE, &now);
+    }
+    // Without a tick in 100 ms, the first reading stays: writes in its
+    // tick then count as changes (false positives only).
+    return {static_cast<std::int64_t>(now.tv_sec),
+            static_cast<std::uint32_t>(now.tv_nsec)};
+}
+
+bool InputWindow::touched(const FileStat &stat) const {
+    auto at_or_after = [&](std::int64_t s, std::uint32_t ns) {
+        return s > sec || (s == sec && ns >= nsec);
+    };
+    return at_or_after(stat.mtime_sec, stat.mtime_nsec) ||
+           at_or_after(stat.ctime_sec, stat.ctime_nsec);
+}
+
+std::string Manifest::changed_in(const InputWindow &window,
+                                 const fs::path &excluded,
+                                 bool recorded) const {
+    for (const auto &f : files_) {
+        if (!excluded.empty() && within(f.path, excluded)) {
+            continue;
+        }
+        if (recorded) {
+            if (window.touched(f.stat)) {
+                return f.path;
+            }
+            continue;
+        }
+        auto now = file_stat(f.path);
+        if (!now.exists || window.touched(now) || now != f.stat) {
+            return f.path;
+        }
+    }
+    for (const auto &d : dirs_) {
+        if (!excluded.empty() && within(d.path, excluded)) {
+            continue;
+        }
+        if (recorded ? window.touched(d.stat)
+                     : window.touched(file_stat(d.path))) {
+            return d.path;
+        }
+    }
+    return {};
+}
+
 void Manifest::clear_files() {
     files_.clear();
     file_index_.clear();
@@ -556,11 +618,11 @@ Strings dependencies(std::string_view contents) {
     return result;
 }
 
-bool volatile_source(std::string_view contents, bool system) {
-    // This is a conservative cacheability filter, not an include parser.
-    // Splicing is removed before looking for tokens; false positives only
-    // disable caching.
+namespace {
+// Splicing is removed before looking for tokens.
+std::string unspliced(std::string_view contents) {
     std::string normalized;
+    normalized.reserve(contents.size());
     for (std::size_t i = 0; i < contents.size(); ++i) {
         if (contents[i] == '\\' && i + 1 < contents.size() &&
             contents[i + 1] == '\n') {
@@ -572,21 +634,96 @@ bool volatile_source(std::string_view contents, bool system) {
             normalized += contents[i];
         }
     }
+    return normalized;
+}
 
-    for (const auto *token : {"__TIME__", "__DATE__", "__TIMESTAMP__"}) {
+// Names whose expansion is not determined by the files a compilation
+// read: the clock, and lookups whose negative answer a depfile omits.
+constexpr std::array<std::string_view, 3> kClockNames{"__TIME__", "__DATE__",
+                                                      "__TIMESTAMP__"};
+constexpr std::array<std::string_view, 3> kLookupNames{
+    "__has_include", "__has_include_next", "__has_embed"};
+
+// A pasted identifier begins with its leftmost operand, an identifier
+// spelled somewhere: only a proper prefix of a name can start one.
+bool special_prefix(std::string_view identifier) {
+    auto prefix_of = [&](std::string_view name) {
+        return identifier.size() < name.size() && name.starts_with(identifier);
+    };
+    return std::ranges::any_of(kClockNames, prefix_of) ||
+           std::ranges::any_of(kLookupNames, prefix_of);
+}
+
+bool identifier_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+} // namespace
+
+void PreprocessingHazards::add(std::string_view contents, bool system,
+                               std::string_view path) {
+    // A conservative cacheability filter, not a preprocessor: false
+    // positives only disable caching.
+    if (!reason_.empty()) {
+        return;
+    }
+    const auto normalized = unspliced(contents);
+    const std::string where =
+        path.empty() ? std::string() : ": " + std::string(path);
+    for (auto token : kClockNames) {
         if (normalized.find(token) != std::string::npos) {
-            return true;
+            reason_ = "volatile (" + std::string(token) + ")" + where;
+            return;
         }
     }
-    if (!system) {
-        for (const auto *token :
-             {"__has_include", "##", "%:%:", "#embed", ".incbin"}) {
-            if (normalized.find(token) != std::string::npos) {
-                return true;
+    // System headers are trusted for the rest, as before.
+    if (system) {
+        return;
+    }
+    for (std::string_view token : {"__has_include", "__has_embed", "#embed",
+                                   "%:embed", ".incbin"}) {
+        if (normalized.find(token) != std::string::npos) {
+            reason_ = "opaque lookup (" + std::string(token) + ")" + where;
+            return;
+        }
+    }
+    if (pasting_.empty() && (normalized.find("##") != std::string::npos ||
+                             normalized.find("%:%:") != std::string::npos)) {
+        pasting_ = std::string(path.empty() ? "<source>" : path);
+    }
+    if (prefix_.empty()) {
+        for (std::size_t i = 0; i < normalized.size();) {
+            if (!identifier_char(normalized[i])) {
+                ++i;
+                continue;
             }
+            auto end = i;
+            while (end < normalized.size() && identifier_char(normalized[end])) {
+                ++end;
+            }
+            auto identifier = std::string_view(normalized).substr(i, end - i);
+            if (special_prefix(identifier)) {
+                prefix_ = std::string(identifier) + " in " +
+                          std::string(path.empty() ? "<source>" : path);
+                break;
+            }
+            i = end;
         }
     }
-    return false;
+    // Token pasting (GLM's __CASSERT__##__LINE__) can only form one of the
+    // names above from an identifier spelling the start of it.
+    if (!pasting_.empty() && !prefix_.empty()) {
+        reason_ = "opaque token pasting (" + pasting_ +
+                  ") with an identifier that could start a clock or lookup "
+                  "name (" +
+                  prefix_ + ")";
+    }
+}
+
+bool volatile_source(std::string_view contents, bool system) {
+    PreprocessingHazards hazards;
+    hazards.add(contents, system, {});
+    return hazards.found();
 }
 
 Strings DependencyScanner::compile_arguments(const fs::path &depfile,

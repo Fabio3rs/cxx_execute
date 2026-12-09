@@ -155,6 +155,9 @@ class Scanner {
 
     // A request between cache lookup and scan.
     struct Pending {
+        // Opened before the source is read: inputs stamped after it may
+        // have been scanned in another version than the one recorded.
+        InputWindow window;
         std::string text;
         ScanBackend backend = ScanBackend::Legacy;
         std::string identity;

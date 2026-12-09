@@ -140,6 +140,29 @@ int main() {
                 "negative include query");
         require(!volatile_source("int main() {}", false),
                 "ordinary source cacheable");
+        // Token pasting: opaque only with an identifier that could start a
+        // clock or lookup name, in any non-system file of the unit.
+        require(!volatile_source("#define C(a, b) a##b\nint C(v, 1);", false),
+                "pasting without special prefixes");
+        require(volatile_source("#define C(a, b) a##b\nC(__DA, TE__)", false),
+                "pasting can form __DATE__");
+        require(volatile_source("#define C(a, b) a%:%:b\nC(__has_, include)",
+                                false),
+                "digraph pasting can form __has_include");
+        require(!volatile_source("#define C(a, b) a##b\n", true),
+                "system headers trusted for pasting");
+        {
+            PreprocessingHazards unit;
+            unit.add("#define C(a, b) a##b\n", false, "paste.hpp");
+            require(!unit.found(), "pasting alone");
+            unit.add("#define P __TIM\n", true, "/usr/include/x.h");
+            require(!unit.found(), "system prefixes trusted");
+            unit.add("#define P __TIM\n", false, "prefix.hpp");
+            require(unit.found() &&
+                        unit.reason().find("paste.hpp") != std::string::npos &&
+                        unit.reason().find("prefix.hpp") != std::string::npos,
+                    "pasting and prefix in different files");
+        }
 
         require(within("/tmp/a/b", "/tmp/a") && !within("/tmp/ab", "/tmp/a"),
                 "path containment");

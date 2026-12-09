@@ -344,6 +344,63 @@ int main(){}
              }
          }},
 
+        {"input_changed_while_scanning",
+         [](Fixture &f) {
+             // A native wrapper runs the real preprocessor and then rewrites
+             // a header it read, before the launcher records the inputs:
+             // the scan saw a.hpp while the file now names b.hpp.
+             auto dep = f.file("dep.hpp", "#include \"a.hpp\"\n");
+             f.file("a.hpp", "\n");
+             auto b = f.file("b.hpp", "\n");
+             auto main = f.file("main.cpp", "#include \"dep.hpp\"\nint main(){}\n");
+             for (std::size_t i = 0; i < compilers.size(); ++i) {
+                 const auto &c = compilers[i];
+                 write(dep, "#include \"a.hpp\"\n");
+                 auto done = f.root / ("rewritten-" + std::to_string(i));
+                 // Two levels below the root: the wrapper's installation
+                 // prefix (system headers) must not contain the sources.
+                 auto wrapper =
+                     f.root / ("tool-" + std::to_string(i)) / "bin" / "cxx";
+                 fs::create_directories(wrapper.parent_path());
+                 auto source = f.root / "wrapper.cpp";
+                 write(source,
+                       "#include <cstring>\n#include <fstream>\n"
+                       "#include <sys/wait.h>\n#include <unistd.h>\n"
+                       "int main(int argc, char **argv) {\n"
+                       "  bool scan = false;\n"
+                       "  for (int i = 1; i < argc; ++i)\n"
+                       "    scan |= std::strcmp(argv[i], \"-MG\") == 0;\n"
+                       "  argv[0] = const_cast<char *>(" +
+                           q(c) +
+                           ");\n"
+                           "  if (!scan || access(" +
+                           q(done.string()) +
+                           ", F_OK) == 0) { execv(argv[0], argv); return 127; }\n"
+                           "  pid_t pid = fork();\n"
+                           "  if (pid == 0) { execv(argv[0], argv); _exit(127); }\n"
+                           "  int status = 0;\n"
+                           "  waitpid(pid, &status, 0);\n"
+                           "  std::ofstream(" +
+                           q(dep.string()) +
+                           ") << \"#include \\\"b.hpp\\\"\\n\";\n"
+                           "  std::ofstream(" +
+                           q(done.string()) +
+                           ") << 1;\n"
+                           "  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;\n"
+                           "}\n");
+                 checked({compilers[0], source.string(), "-o", wrapper.string()});
+                 auto first = f.scan(wrapper, {"--format=json", main}, 1);
+                 require(fs::exists(done), "wrapper did not rewrite");
+                 contains(first.out, "input changed while scanning");
+                 contains(first.out, "\"status\":\"inconclusive\"");
+                 // Not stored: the next scan sees the current header.
+                 auto second = f.scan(wrapper, {"--format=json", main}, 0);
+                 excludes(second.out, "\"cached\":true");
+                 contains(second.out, entry(b, "local-header"));
+                 contains(f.scan(wrapper, {main}, 0).out, "(cached)");
+             }
+         }},
+
         {"volatile_constructs_are_inconclusive",
          [](Fixture &f) {
              auto main = f.file("main.cpp", "#if __has_include(\"opt.hpp\")\n"
@@ -554,6 +611,27 @@ int main(){}
              if (!clang_compiler.empty() && !gcc_modules.empty()) {
                  auto r = f.scan(gcc_modules, {"--backend=clang", plain}, 1);
                  contains(r.out + r.err, "unsupported");
+             }
+             // The automatic selection sees through leading comments, and
+             // an import in an included header sends the unit to a module
+             // backend instead of a complete legacy scan.
+             auto commented = f.file("commented.cpp",
+                                     "/* note */ import dep;\nint main(){}\n");
+             auto dep = f.file("dep.cppm", "export module dep;\n");
+             auto importing = f.file("importing.hpp", "import dep;\n");
+             auto via_header = f.file("via_header.cpp",
+                                      "#include \"importing.hpp\"\n"
+                                      "int main(){}\n");
+             for (auto &c : module_compilers()) {
+                 auto direct = f.scan(c, {"--format=json", commented, dep}, 0);
+                 excludes(direct.out, "\"backend\":\"legacy\"");
+                 contains(direct.out, "{\"name\":\"dep\",\"kind\":\"named\"");
+                 auto r = f.scan(c, {"--format=json", via_header, dep}, 0);
+                 contains(r.out, "an included header imports modules");
+                 contains(r.out, "{\"name\":\"dep\",\"kind\":\"named\"");
+                 contains(r.out, "\"problems\":[]");
+                 contains(f.scan(c, {"--backend=legacy", via_header}, 1).out,
+                          "status: inconclusive");
              }
              f.cli({"scan", "--backend=bogus", plain}, 2);
              f.cli({"scan", "--format=yaml", plain}, 2);
@@ -780,20 +858,19 @@ int main(){}
              require(report_flags(resolved.out, "libs").empty(),
                      "header-only package with link flags: " + resolved.out);
              for (auto &c : compilers) {
-                 // Found and observed; GLM's setup.hpp pastes tokens
-                 // (__CASSERT__##__LINE__), which the conservative policy
-                 // treats as opaque: inconclusive, and runs are not cached.
+                 // Found and observed. GLM's setup.hpp pastes tokens
+                 // (__CASSERT__##__LINE__), but no file spells the start
+                 // of a clock or lookup name: complete, and runs cached.
                  auto scanned =
-                     f.scan(c, {"--format=json", "--package=glm", main}, 1, e);
+                     f.scan(c, {"--format=json", "--package=glm", main}, 0, e);
                  excludes(scanned.out, "\"missing\":[{");
                  contains(scanned.out,
                           entry(fs::path(dir) / "glm/glm.hpp", "local-header"));
-                 contains(scanned.out, "\"status\":\"inconclusive\"");
-                 contains(scanned.out, "construct in " + dir);
-                 auto ran = f.cli({"--compiler", c, "--no-pch", "--verbose",
-                                   "--cppflag=-I" + dir, main.string()},
-                                  0, e);
-                 contains(ran.err, "BYPASS (volatile or opaque header");
+                 contains(scanned.out, "\"status\":\"complete\"");
+                 Args run{"--compiler", c, "--no-pch", "--verbose",
+                          "--cppflag=-I" + dir, main.string()};
+                 excludes(f.cli(run, 0, e).err, "BYPASS");
+                 contains(f.cli(run, 0, e).err, "HIT");
              }
          }},
 

@@ -131,6 +131,13 @@ void test_declares_modules() {
     check(!declares_modules("// import x;\n/* module m;\n*/ int main(){}\n"),
           "commented out");
     check(!declares_modules("int imported = 0;\n"), "identifier import");
+    check(declares_modules("/* c */ import math;\n"), "comment, import");
+    check(declares_modules("/* a */ /* b */ export import m;\n"),
+          "comments, export import");
+    check(declares_modules("/* multi\nline */ import m;\n"),
+          "multi-line comment, import");
+    check(declares_modules("export\timport m;\n"), "export, tab");
+    check(!declares_modules("exported_value = 1;\n"), "identifier export");
 }
 
 void test_depfile(const fs::path &root) {

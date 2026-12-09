@@ -11,25 +11,6 @@
 
 namespace cxx {
 namespace {
-bool changed_since(const Manifest &manifest, const timespec &start,
-                   const fs::path &excluded) {
-    auto at_or_after = [&](std::int64_t sec, std::uint32_t nsec) {
-        return sec > start.tv_sec ||
-               (sec == start.tv_sec && nsec >= start.tv_nsec);
-    };
-    for (const auto &f : manifest.files()) {
-        if (within(f.path, excluded)) {
-            continue;
-        }
-        auto now = file_stat(f.path);
-        if (!now.exists || at_or_after(now.mtime_sec, now.mtime_nsec) ||
-            at_or_after(now.ctime_sec, now.ctime_nsec) || now != f.stat) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Canonical parent directory of each dependency, memoized: headers share
 // few parents.
 class ParentLinks {
@@ -246,8 +227,13 @@ int run(int argc, char **argv) {
     if (o.cache_mode == CacheMode::Off) {
         compiler.bypass("binary cache disabled (--cache=off)");
     }
-    if (volatile_source(source, false)) {
-        compiler.bypass("volatile or opaque preprocessing in script");
+    {
+        PreprocessingHazards hazards;
+        hazards.add(source, false, o.script);
+        if (hazards.found()) {
+            compiler.bypass("volatile or opaque preprocessing in script: " +
+                            hazards.reason());
+        }
     }
 
     auto key = hash(
@@ -344,8 +330,7 @@ int run(int argc, char **argv) {
             compiler.bypass_reason = e.what();
         }
 
-        timespec compile_start{};
-        ::clock_gettime(CLOCK_REALTIME, &compile_start);
+        const auto window = InputWindow::open();
         // Only the PCH arguments change if the PCH is rebuilt below.
         auto invocation = [&] {
             CompilerInvocation out{compiler.command,
@@ -403,6 +388,10 @@ int run(int argc, char **argv) {
                 const auto observed = observed_directories(manifest);
                 ParentLinks parent_link;
                 std::string contents;
+                // The whole translation unit: pasting in one file can use
+                // an identifier spelled in another.
+                PreprocessingHazards hazards;
+                hazards.add(source, false, o.script);
                 for (const auto &path : DependencyScanner::read(depfile)) {
                     if (within(path, cache.root)) {
                         continue;
@@ -419,11 +408,15 @@ int run(int argc, char **argv) {
                             path;
                     }
 
-                    if (volatile_source(contents,
-                                        system_header(compiler, path))) {
-                        compiler.cacheable = false;
-                        compiler.bypass_reason =
-                            "volatile or opaque header: " + path;
+                    if (!hazards.found()) {
+                        hazards.add(contents, system_header(compiler, path),
+                                    path);
+                        if (hazards.found()) {
+                            compiler.cacheable = false;
+                            compiler.bypass_reason =
+                                "volatile or opaque header: " +
+                                hazards.reason();
+                        }
                     }
                 }
 
@@ -460,7 +453,8 @@ int run(int argc, char **argv) {
                 bool refreshed = false;
                 if (o.validate_external_dependencies &&
                     (!manifest.valid(reason, refreshed, policy) ||
-                     changed_since(manifest, compile_start, cache.root))) {
+                     !manifest.changed_in(window, cache.root, false)
+                          .empty())) {
                     if (attempt != 0U) {
                         throw Error(
                             "inputs changed repeatedly during compilation", 1);

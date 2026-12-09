@@ -182,8 +182,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
     append(invocation.flags, backend.build_flags);
     const auto args = invocation.arguments();
 
-    timespec construction_start{};
-    ::clock_gettime(CLOCK_REALTIME, &construction_start);
+    const auto window = InputWindow::open();
     auto result = process(args, scratch);
     if (!result.output.empty()) {
         std::cerr << result.output;
@@ -200,6 +199,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         const auto observed = observed_directories(pch.manifest);
         std::unordered_map<std::string, std::string> parent_links;
         std::string contents;
+        PreprocessingHazards hazards;
         for (const auto &path : deps) {
             pch.manifest.add_file(path, &contents);
             if (!within(path, cache.root)) {
@@ -220,25 +220,20 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
                 // The recorded metadata was captured while hashing.
                 const auto *record =
                     pch.manifest.find_file(cxx::absolute(path).string());
-                auto after_start = [&](std::int64_t sec, std::uint32_t nsec) {
-                    return sec > construction_start.tv_sec ||
-                           (sec == construction_start.tv_sec &&
-                            nsec >= construction_start.tv_nsec);
-                };
-                if (record == nullptr ||
-                    after_start(record->stat.ctime_sec,
-                                record->stat.ctime_nsec) ||
-                    after_start(record->stat.mtime_sec,
-                                record->stat.mtime_nsec)) {
+                if (record == nullptr || window.touched(record->stat)) {
                     throw Error("PCH input changed during construction; "
                                 "using textual prefix");
                 }
 
                 bool system = system_header(compiler, path);
-                if (volatile_source(contents, system)) {
-                    compiler.cacheable = false;
-                    compiler.bypass_reason =
-                        "volatile input in PCH dependencies";
+                if (!hazards.found()) {
+                    hazards.add(contents, system, path);
+                    if (hazards.found()) {
+                        compiler.cacheable = false;
+                        compiler.bypass_reason =
+                            "volatile input in PCH dependencies: " +
+                            hazards.reason();
+                    }
                 }
             }
         }

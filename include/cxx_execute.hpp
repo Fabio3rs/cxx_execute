@@ -224,6 +224,21 @@ struct DirRecord {
     bool operator==(const DirRecord &) const = default;
 };
 
+// The start of the period in which a build step reads its inputs, on the
+// clock the kernel stamps files with (coarse realtime): a change made after
+// the start has an mtime or ctime at or after it. (A fine-grained start can
+// be later than the coarse stamp of a change made just after it.) The start
+// is the next tick boundary, so earlier changes are stamped before it.
+// Opened before any input is read; an input stamped inside the window may
+// have been read in either version, so the step's result is not reused.
+struct InputWindow {
+    std::int64_t sec = 0;
+    std::uint32_t nsec = 0;
+
+    static InputWindow open();
+    bool touched(const FileStat &stat) const;
+};
+
 // Observations of files (content digests) and directories (search
 // namespaces) whose stability makes a cached artifact reusable.
 class Manifest {
@@ -264,6 +279,13 @@ class Manifest {
     void clear_files();
     void clear_dirs();
 
+    // The first observation outside excluded stamped inside window, or
+    // empty. recorded: the metadata captured when the observation was made
+    // (made after the step ended). Otherwise each file is examined again
+    // now, and a change since the observation counts as well.
+    std::string changed_in(const InputWindow &window,
+                           const fs::path &excluded, bool recorded) const;
+
   private:
     std::vector<FileRecord> files_;
     std::vector<DirRecord> dirs_;
@@ -278,6 +300,24 @@ class Manifest {
 
 Strings dependencies(std::string_view contents);
 std::set<std::string> observed_directories(const Manifest &manifest);
+// Preprocessing whose result is not determined by the files a compilation
+// read (and its depfile reports): clock macros anywhere; outside system
+// headers, include/embed queries (negative answers are not recorded) and
+// token pasting that could form either. Pasting counts only when some
+// non-system file of the same compilation spells an identifier that is a
+// proper prefix of such a name ("__DA", "__has_"): a pasted identifier
+// starts with its leftmost operand, an identifier spelled in some file.
+class PreprocessingHazards {
+  public:
+    // One file read by the compilation (path for the reason only).
+    void add(std::string_view contents, bool system, std::string_view path);
+    bool found() const { return !reason_.empty(); }
+    const std::string &reason() const { return reason_; }
+
+  private:
+    std::string reason_, pasting_, prefix_;
+};
+// One file considered alone.
 bool volatile_source(std::string_view contents, bool system);
 
 struct Cache {

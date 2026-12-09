@@ -223,21 +223,28 @@ bool declares_modules(std::string_view source) {
     std::string line;
     bool in_comment = false;
     while (std::getline(lines, line)) {
-        auto t = trim(line);
-        if (in_comment) {
-            auto end = t.find("*/");
-            if (end == std::string::npos) {
-                continue;
+        std::string t = trim(line);
+        // Block comments before the first token ("/* x */ import m;"),
+        // possibly spanning lines.
+        for (;;) {
+            if (in_comment) {
+                auto end = t.find("*/");
+                if (end == std::string::npos) {
+                    t.clear();
+                    break;
+                }
+                in_comment = false;
+                t = trim(t.substr(end + 2));
             }
-            in_comment = false;
-            t = trim(t.substr(end + 2));
-        }
-        if (t.starts_with("/*") && t.find("*/") == std::string::npos) {
+            if (!t.starts_with("/*")) {
+                break;
+            }
             in_comment = true;
-            continue;
+            t = t.substr(2);
         }
-        if (t.starts_with("export ")) {
-            t = trim(t.substr(7));
+        if (t.starts_with("export") &&
+            (t.size() == 6 || t[6] == ' ' || t[6] == '\t')) {
+            t = trim(t.substr(6));
         }
         for (std::string_view keyword : {"module", "import"}) {
             if (t.starts_with(keyword) &&
@@ -486,7 +493,10 @@ std::string Scanner::cache_identity(const ScanRequest &request,
     }
     return hash(
         pack({std::string(format_version), std::string(kScanFormat),
-              byte(backend), scanner, cxx::absolute(request.source).string(),
+              // The request too: an automatic selection can move to a
+              // module backend that an explicit legacy request does not.
+              byte(request.backend), byte(backend), scanner,
+              cxx::absolute(request.source).string(),
               pack(flags_for(request)),
               options_.pch
                   ? (options_.pch_header.empty() ? "pch:" + hash(default_pch)
@@ -506,6 +516,7 @@ DependencyScanResult Scanner::scan(const ScanRequest &request) {
 
 std::optional<DependencyScanResult> Scanner::lookup(const ScanRequest &request,
                                                     Pending &pending) {
+    pending.window = InputWindow::open();
     pending.text = read_file(request.source);
     pending.backend = select(request, pending.text);
     pending.cacheable = request.use_cache && compiler_.cacheable;
@@ -581,6 +592,16 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
                 }
             }
             artifact.inputs.add_directories(roots, cache_.root);
+            // Recorded after the scan: a stamp inside the window means the
+            // scanner may have read another version than the one recorded.
+            if (auto changed =
+                    artifact.inputs.changed_in(pending.window, cache_.root, true);
+                !changed.empty()) {
+                result.status = ScanStatus::Inconclusive;
+                result.diagnostics.push_back(
+                    "input changed while scanning (not cached): " + changed);
+                return result;
+            }
             auto serialized = result.serialize();
             store.publish(artifact, [&](const fs::path &out) {
                 write_file(out, serialized);
@@ -785,6 +806,8 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         });
     }
     bool once_noted = false;
+    PreprocessingHazards hazards;
+    std::string importing_header;
     for (const auto &f : result.files) {
         if (f.evidence != Evidence::Observed) {
             continue;
@@ -792,12 +815,23 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         const bool system = f.role == FileRole::SystemHeader ||
                             f.role == FileRole::ToolchainResource;
         auto contents = read_file(f.path);
-        if (volatile_source(contents, system)) {
-            result.diagnostics.push_back(
-                "opaque or volatile preprocessing construct in " + f.path);
-            if (result.status == ScanStatus::Complete) {
-                result.status = ScanStatus::Inconclusive;
+        if (!hazards.found()) {
+            hazards.add(contents, system, f.path);
+            if (hazards.found()) {
+                result.diagnostics.push_back(
+                    "opaque or volatile preprocessing construct: " +
+                    hazards.reason());
+                if (result.status == ScanStatus::Complete) {
+                    result.status = ScanStatus::Inconclusive;
+                }
             }
+        }
+        // The backend was selected from the unit's own text; an included
+        // header can import too ("import m;" is valid in a header).
+        if (backend == ScanBackend::Legacy && !system &&
+            f.role != FileRole::Source && importing_header.empty() &&
+            declares_modules(contents)) {
+            importing_header = f.path;
         }
         // -fmodules-ts defines __cpp_modules, which an ordinary GCC
         // compilation does not: code testing it preprocesses differently.
@@ -818,6 +852,26 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
                 "GCC skips a #pragma once header identical (contents and "
                 "timestamp) to one already included, and does not report "
                 "it; such copies are not listed");
+        }
+    }
+    if (!importing_header.empty()) {
+        if (request.backend == ScanBackend::Auto) {
+            auto module_scan =
+                run(request,
+                    compiler_.family == "clang" ? ScanBackend::Clang
+                                                : ScanBackend::Gcc,
+                    text);
+            module_scan.diagnostics.push_back(
+                "an included header imports modules (" + importing_header +
+                "): scanned with " + module_scan.backend);
+            return module_scan;
+        }
+        result.diagnostics.push_back(
+            "an included header imports modules, which the legacy backend "
+            "does not scan: " +
+            importing_header);
+        if (result.status == ScanStatus::Complete) {
+            result.status = ScanStatus::Inconclusive;
         }
     }
     if (!result.missing.empty() && result.status != ScanStatus::Invalid) {
