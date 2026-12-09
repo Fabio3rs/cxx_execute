@@ -188,7 +188,9 @@ A PCH é um **prefixo incluído antes do script**. Isso significa que uma macro
 como `_GLIBCXX_DEBUG`, que configura um header pré-incluído, precisa ser uma
 flag `-D` ou exigir `--no-pch`; defini-la depois no fonte não reconfigura a PCH.
 Os headers do agregador também ficam implicitamente disponíveis. Para validar
-que o programa declara todos os seus includes, compile com `--no-pch`.
+que o programa declara todos os seus includes, compile com `--no-pch`. A PCH
+vale para scripts de uma unidade: com `--source`/`sources` ela é recusada com
+erro (antes era ignorada em silêncio), assim como com módulos.
 
 GCC usa `.gch` com header sentinela para impedir fallback silencioso. Clang usa
 `-include-pch`.

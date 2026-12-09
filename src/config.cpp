@@ -635,6 +635,12 @@ Options options(int argc, char **argv) {
                     "PCHs under -fmodules-ts); use --no-pch or import a "
                     "module instead");
     }
+    if (out.action == "run" && out.pch && !out.sources.empty()) {
+        throw Error("a PCH applies to a single-unit script: with sources "
+                    "each unit is compiled on its own and the prefix would "
+                    "change what every unit means; use --no-pch (or "
+                    "pch = false)");
+    }
     if (out.action == "run") {
         for (const auto &source : out.sources) {
             if (source == cxx::absolute(out.script).string()) {

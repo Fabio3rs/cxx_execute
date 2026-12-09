@@ -272,6 +272,11 @@ int main(int argc, char **argv) {
                  "auto_link = true requires dependency_tracking");
              contains(f.cli({"--modules", "--pch-default", p}, 2).err,
                       "modules cannot be combined with a PCH");
+             // A PCH is a single-unit prefix: refused, not silently dropped,
+             // with several translation units.
+             auto unit = f.file("unit.cpp", "int unit(){return 0;}\n");
+             contains(f.cli({"--pch-default", "--source", unit, p}, 2).err,
+                      "a PCH applies to a single-unit script");
              contains(f.cli({"--static", p}, 2).err,
                       "it needs packages or auto_link");
              contains(f.cli({"--artifacts=bogus", p}, 2).err,
