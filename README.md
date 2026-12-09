@@ -61,8 +61,11 @@ cxx_execute --pch prefix.hpp hello.cpp
 cxx_execute --rebuild hello.cpp
 cxx_execute --rebuild-pch hello.cpp
 cxx_execute --cxxflag=-O2 --cxxflag=-Wall --ldflag=-fuse-ld=lld --lib=-lm -- hello.cpp arg1
+cxx_execute --auto-link net.cpp                 # vincula os pacotes dos headers
+cxx_execute --source util.cpp --modules main.cpp
 cxx_execute cache stats
 cxx_execute cache clean
+cxx_execute cache clean-workspace [DIR]
 ```
 
 `--cppflag`, `--cxxflag`, `--ldflag` e `--lib` recebem **um argumento** cada e
@@ -287,9 +290,9 @@ resolução de pacotes) com identidade, toolchain, flags, entradas, artefatos
 requeridos, política de validação e caminho publicado. A identidade é o
 SHA-256 de tipo, identidade da toolchain, flags, chave das entradas e
 identidades requeridas; o caminho separa por toolchain
-(`objects/<toolchain>/<identidade>.o`). Hoje só PCH e executáveis são
-produzidos, no cache global; os demais tipos já têm local e regras definidos
-para builds de objetos e módulos.
+(`objects/<toolchain>/<identidade>.o`). PCH, executáveis, objetos, interfaces
+de módulo (BMI/CMI), varreduras e resoluções de pacotes são produzidos hoje;
+header units têm tipo definido, mas não são construídas.
 
 Além do cache global, um workspace pode ter um store local `.cxxexecute/`
 (`objects`, `modules`, `pch`, `deps`, `bin`, `metadata`, `temporary`, `locks`
@@ -303,10 +306,17 @@ diretórios cujos ancestrais outros usuários possam alterar, publica por rename
 atômico a partir de `temporary/`, usa locks por identidade, e só é removido se
 for de fato um store e nenhuma publicação estiver em andamento. Diretórios
 `.cxxexecute` nunca são observados como diretórios de busca, então publicações
-não invalidam scripts. Opções de módulos do usuário (`-fmodule*`) continuam
-desativando o cache e mantêm a semântica do compilador (por exemplo
-`gcm.cache/` no cwd); o redirecionamento para `modules/` virá com o suporte a
-módulos.
+não invalidam scripts. Opções de módulos passadas pelo usuário (`-fmodule*`)
+continuam desativando o cache e mantêm a semântica do compilador (por exemplo
+`gcm.cache/` no cwd); com `modules = true` o launcher gerencia as interfaces
+ele mesmo, sempre no store, e nunca cria `gcm.cache/`.
+
+Enquanto um artefato está em uso (um objeto sendo ligado, uma BMI sendo
+importada, uma PCH carregada), o processo mantém uma *lease*: lock
+compartilhado do store e de `locks/<tipo>-<id>.lease`. A remoção (`cache
+clean`, limite de tamanho, `clean-workspace`) toma esses locks de forma
+exclusiva e não bloqueante, e pula o que estiver em uso. Artefatos do store
+global entram na limpeza por idade (LRU) junto com os binários.
 
 Locks por chave permitem scripts diferentes em paralelo. Compilações publicam
 binários completos por rename atômico, seguidos de manifests atômicos. Entradas
@@ -329,8 +339,10 @@ apagados, para não criar duas instâncias de lock para a mesma chave.
 ## Descoberta de dependências e pacotes
 
 `scan` e `packages` inspecionam dependências **sem compilar nem executar** o
-programa. A execução normal não depende deles: continua lendo os depfiles
-escritos durante a compilação e nunca inicia um scanner.
+programa. A execução normal só os usa quando uma política pede (veja
+[Builds com políticas](#builds-com-políticas-vários-arquivos-módulos-e-pacotes));
+por padrão ela continua lendo os depfiles escritos durante a compilação e
+nunca inicia um scanner.
 
 ```sh
 cxx_execute scan app.cpp                       # texto
@@ -344,8 +356,9 @@ cxx_execute packages refresh
 ```
 
 Um script chamado `scan` ou `packages` continua executável com `--`
-(`cxx_execute -- scan`). As opções `--format`, `--backend`, `--package`,
-`--resolve`, `--static` e `--no-scan-cache` só valem para esses comandos.
+(`cxx_execute -- scan`). As opções `--format`, `--backend`, `--resolve` e
+`--no-scan-cache` só valem para esses comandos; `--package` e `--static`
+valem também para a execução.
 O código de saída é 0 quando não há problemas, 1 quando há (dependência não
 resolvida, varredura incompleta, problema no grafo de módulos ou resolução
 ambígua) e 2 para uso incorreto.
@@ -357,9 +370,22 @@ header local, header de sistema, recurso da toolchain, `-include`, `-imacros`,
 PCH) e evidência (**observado** pelo compilador ou **inferido** pelo launcher),
 módulos fornecidos e requeridos (nomeados, partições, header units), includes
 ausentes e um status: `complete`, `partial` (há includes ausentes),
-`inconclusive` (construções que um depfile não representa: `__has_include`,
-`##`, `#embed`, macros temporais — a mesma política conservadora da execução),
-`unsupported` ou `invalid`. Um depfile é o conjunto transitivo de arquivos
+`inconclusive` (construções que um depfile não representa — a mesma política
+conservadora da execução, descrita abaixo), `unsupported` ou `invalid`.
+
+A política de riscos de pré-processamento (`PreprocessingHazards`) acumula
+evidências de todos os arquivos lidos por uma unidade: macros de relógio
+(`__TIME__`, `__DATE__`, `__TIMESTAMP__`) em qualquer arquivo; `__has_include`,
+`__has_embed`, `#embed`/`%:embed` e `.incbin` em arquivos que não são de
+sistema. Colagem de tokens (`##` ou `%:%:`) só conta quando algum arquivo que
+não é de sistema escreve um identificador que é prefixo próprio de um desses
+nomes (por exemplo `__TI` ## `ME__`); sem isso a colagem não consegue formar
+uma consulta ao sistema de arquivos ou ao relógio. Assim o `##` de
+`static_assert` do GLM não impede mais o cache, e o caso duvidoso continua
+inconclusivo. Os metadados de cada entrada são coletados numa janela de tempo
+aberta antes do compilador/scanner começar; um arquivo cujo mtime ou ctime cai
+dentro da janela foi alterado durante a leitura e o resultado não é guardado
+("input changed while scanning"). Um depfile é o conjunto transitivo de arquivos
 lidos, não as arestas entre includes, e o grafo não inventa essas arestas.
 
 ### Backends
@@ -371,11 +397,15 @@ lidos, não as arestas entre includes, e o grafo não inventa essas arestas.
 | `clang` | Clang e unidades com módulos | `clang-scan-deps -format=p1689` da mesma versão (major.minor) do Clang selecionado, + depfile; várias unidades numa única compilation database |
 
 `auto` escolhe `legacy` salvo quando a unidade declara ou importa módulos (um
-teste léxico, nunca tomado como fato). Se o scanner falha, a unidade é
-pré-processada e o resultado diz que as dependências de módulo são
-desconhecidas. `-fmodules` nunca é usado no Clang. Limitações medidas no GCC 14:
+teste léxico que ignora comentários, strings e linhas de continuação, nunca
+tomado como fato). Se um header incluído importar módulos, a varredura
+`auto` é refeita com o backend de módulos; com `--backend=legacy` explícito o
+resultado fica `inconclusive`. Com `modules = true`, a execução usa sempre o
+backend de módulos. O backend pedido faz parte da identidade do resultado
+armazenado. Se o scanner falha, a unidade é pré-processada e o resultado diz
+que as dependências de módulo são desconhecidas. `-fmodules` nunca é usado no Clang. Limitações medidas no GCC 14:
 não há `--compile-std-module` nem `-fmodules` (GCC 15), então `import std` não
-tem provedor; `-fmodules-ts` define `__cpp_modules` (avisado quando um arquivo o
+tem provedor (é um erro claro na execução); `-fmodules-ts` define `__cpp_modules` (avisado quando um arquivo o
 testa); uma PCH é rejeitada ou ignorada em unidades `-fmodules-ts`, e um prefixo
 não pode preceder a declaração de módulo, por isso não é aplicado a unidades de
 módulo. O GCC também trata como o mesmo arquivo dois headers `#pragma once` de
@@ -428,6 +458,133 @@ relidas, e `packages refresh` verifica todas. Sem libsqlite3, ou com
 `CXX_EXECUTE_DPKG_INDEX=0`, as listas são lidas diretamente.
 `CXX_EXECUTE_CLANG_BATCH=0` faz o Clang varrer uma unidade por processo. Os
 números estão em [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+## Builds com políticas: vários arquivos, módulos e pacotes
+
+Sem nenhuma opção nova, a execução é a mesma de antes: uma unidade, o
+depfile do compilador como fonte de dependências, nenhum scanner, nenhuma
+thread de trabalho, nenhuma consulta a pacotes e nenhum `.cxxexecute/`. As
+chaves de cache antigas continuam válidas. As políticas são independentes e
+desligadas por padrão; valem na CLI, na configuração global e na do script
+(que a CLI sobrepõe):
+
+| Política | CLI | Configuração | Efeito |
+|---|---|---|---|
+| rastreamento | `--[no-]dependency-tracking` | `dependency_tracking = true` | varre as unidades antes do build (scan com cache) |
+| auto-link | `--[no-]auto-link` | `auto_link = true` | liga os pacotes dos headers incluídos (implica rastreamento) |
+| módulos | `--[no-]modules` | `modules = true` | constrói os módulos nomeados declarados e importados (implica rastreamento) |
+| pacotes | `--package=MOD` | `packages = ["MOD"]` | flags do pkg-config, sem varredura |
+| estático | `--static` | — | metadados `Requires.private`/`Libs.private` |
+| unidades | `--source=ARQ` | `sources = ["a.cpp"]` (só no script, relativo a ele) | mais unidades de tradução |
+| artefatos | `--artifacts=global\|workspace` | `artifacts = "workspace"` | objetos e BMIs no cache do usuário ou em `<workspace>/.cxxexecute` |
+| banco de compilação | `--[no-]compile-commands` | `compile_commands = true` | `.cxxexecute/compile_commands.json` |
+| paralelismo | `--jobs=N\|auto` | — | unidades compiladas em paralelo |
+
+Combinações inválidas são erros de uso (código 2) com a origem da escolha:
+módulos ou auto-link com rastreamento explicitamente desligado; módulos com
+PCH (o GCC rejeita PCH em unidades de módulo e um prefixo não pode preceder a
+declaração de módulo); `--static` sem pacotes nem auto-link; o próprio script
+listado em `sources`; `sources` na configuração global.
+
+### Plano de build
+
+`--verbose` mostra o plano (`BuildPlan`) antes de executá-lo, com as tarefas,
+suas dependências, os artefatos e as flags efetivas:
+
+```text
+Build plan: Scan -> Resolve -> BuildModule -> CompileObject -> Link -> Execute
+  [0] Scan main.cpp, m.cppm
+  [1] BuildModule m.cppm (after 0)
+  [2] CompileObject main.cpp (after 0 1)
+  [3] Link main.cpp (after 1 2)
+  [4] Execute main.cpp (after 3)
+```
+
+Os fluxos são: tradicional (`CompileAndLink`), PCH (`PreparePCH ->
+CompileAndLink`), rastreamento (`Scan -> ...`), pacotes (`Resolve -> ...`),
+programa de várias unidades (`CompileObject`s e `Link`) e módulos
+(`BuildModule` na ordem do grafo). Um hit direto não monta plano: lê o recibo
+do binário e executa (verificado por strace nos testes: nenhum processo além do
+programa e nenhum acesso ao store).
+
+Cada unidade vira um objeto com identidade própria (conteúdo, toolchain, ABI,
+biblioteca padrão, flags efetivas e, para importadores, os digests das BMIs de
+todo o fecho transitivo). O escalonador compila em paralelo o que não depende
+de nada pendente; um objeto já publicado e válido é reutilizado ("Object cache:
+HIT"), então editar uma unidade recompila só ela, e o link usa os demais. A
+validade de cada objeto é o manifest do seu depfile. Publicações usam rename
+atômico, lock por identidade (duas execuções concorrentes do mesmo projeto
+constroem cada artefato uma vez) e *update-if-changed* para o banco de
+compilação. O launcher nunca escreve ao lado dos fontes, salvo o store
+`.cxxexecute/` quando pedido; `cache clean-workspace [DIR]` o remove (e
+recusa um diretório que não seja um store).
+
+### Auto-link
+
+Os headers considerados são os escritos em `#include` por unidades e headers
+locais e que o compilador também observou (encontrados) ou reportou como
+ausentes. Headers da biblioteca padrão e headers dentro dos diretórios das
+próprias unidades não contam. Cada header passa pela descoberta reversa
+(dpkg → `.pc` cujo `-I` cobre o diretório); só resultados `reliable`
+contribuem. Um header encontrado em `/usr/include` também é resolvido: é o
+caso de `sqlite3.h`, que compila sem flags mas precisa de `-lsqlite3`. As
+flags dos pacotes entram na identidade de toolchain/flags e, se mudam as
+flags de compilação, a varredura é refeita (no máximo 3 rodadas). Depois do
+link, cada `-l` é confirmado pelo depfile do link (`Link: -lcurl ->
+/usr/lib/.../libcurl.so`). Nada é instalado nem baixado, e nenhuma flag de
+link é deduzida do nome do header.
+
+```cpp
+#!/usr/bin/env -S cxx_execute --auto-link
+#include <curl/curl.h>
+#include <sqlite3.h>
+```
+
+### Módulos
+
+Suporte medido (testes de integração em GCC 14 e Clang 23 com
+clang-scan-deps):
+
+| Recurso | GCC 14+ | Clang (scanner da mesma versão) |
+|---|---|---|
+| interfaces, partições de interface e internas, unidades de implementação, cadeias de módulos | sim | sim |
+| BMI reduzida | — | `-fmodules-reduced-bmi` quando aceito |
+| `import std` / `std.compat` | não (erro) | com `-stdlib=libc++` (via `-print-library-module-manifest-path`) |
+| header units (`import <x>;`) | não (erro) | não (erro) |
+| ciclos e provedores ausentes | erro com o caminho | erro com o caminho |
+
+As BMIs/CMIs ficam no store (global ou do workspace), nunca em `gcm.cache/`.
+O GCC recebe um `-fmodule-mapper` com os caminhos; o Clang recebe
+`-fmodule-file=nome=caminho` para todo o fecho transitivo, porque não valida
+uma BMI desatualizada — por isso a identidade de um importador inclui os
+digests de todas as BMIs alcançáveis. O GCC grava a hora do build na CMI; o
+launcher define `SOURCE_DATE_EPOCH=0` ao compilar interfaces (uma unidade com
+macros de relógio é recompilada sem ele), então interfaces idênticas geram
+arquivos idênticos.
+
+Invalidação incremental: com GCC 14, mudar só o corpo de uma função não
+inline numa interface gera a mesma CMI e os importadores são reutilizados. O
+Clang 23 grava o hash do conteúdo de cada entrada na BMI, então qualquer
+edição da interface recompila os importadores; para evitar isso, coloque as
+definições em unidades de implementação (`module m;`), cuja edição recompila
+só a própria unidade.
+
+`import std` com Clang e libc++ compila `std.cppm`/`std.compat.cppm` uma vez
+por toolchain e flags, no store global, compartilhados entre scripts. Use as
+mesmas flags de biblioteca padrão no link (`--cxxflag=-stdlib=libc++`); se a
+libc++ do sistema e a do toolchain forem de versões diferentes, o executável
+pode falhar ao carregar `libc++.so` — prefira o Clang e a libc++ do mesmo
+pacote.
+
+### Banco de compilação
+
+`compile_commands = true` escreve `.cxxexecute/compile_commands.json` com os
+comandos reais de cada unidade (fonte original, não a cópia interna), após
+cada build, só se o conteúdo mudou. Um hit direto não o reescreve. Para o
+clangd, use `--compile-commands-dir=.cxxexecute` ou, num `.clangd`,
+`CompileFlags: {CompilationDatabase: .cxxexecute}`. O launcher compila o script
+a partir de uma cópia sem a linha `#!` (com `#line` apontando para o
+original); o clangd lê o arquivo original e pode marcar essa linha como erro.
 
 ## Métricas, testes e benchmarks
 
@@ -492,9 +649,22 @@ SQLite, zlib, libxml2, OpenSSL, fmt, nlohmann/json e GLM; ausentes viram SKIP
 com o motivo). Com `GLM_INCLUDE_DIR` apontando para uma árvore de fontes do GLM
 (o diretório que contém `glm/glm.hpp`), um caso testa essa cópia como pacote
 header-only. Sem `.pc`, nenhum pacote a possui e a resolução não adivinha; com
-um `.pc` privado, a resolução é confiável, sem flags de link. Como
-`detail/setup.hpp` usa `##`, a política conservadora torna a varredura
-inconclusiva e a execução não é armazenada em cache. `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
+um `.pc` privado, a resolução é confiável, sem flags de link. O `##` de
+`detail/setup.hpp` não forma nenhum nome de relógio ou de consulta, então a
+varredura é completa e a execução é armazenada em cache. `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
+
+`tests/build_integration.cpp` cobre as políticas de build: validação das
+combinações; rastreamento desligado (plano tradicional, sem store) e ligado;
+pacotes explícitos e auto-link com pacotes locais determinísticos e com libcurl
+e SQLite do sistema; várias unidades com reuso por unidade; módulos com
+partições, unidade de implementação e cadeia (mudanças só de implementação e
+de interface); `import std` com libc++; falhas de link e de compilação;
+objetos adulterados, store e binário removidos; execuções concorrentes do mesmo
+projeto e de projetos diferentes; limpeza do workspace; strace do hit direto;
+argumentos, stdio e sinais; banco de compilação; uma matriz de políticas,
+modos de cache e stores; e interrupção sem publicação. Com
+`CXX_EXECUTE_REQUIRE_SCANNERS=1` (usado na CI) a ausência de GCC 14 ou de um
+clang-scan-deps compatível é erro, não SKIP.
 
 A validação local anterior passou nos testes unitários e em 25 testes de integração
 sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
@@ -508,14 +678,15 @@ estilo e interoperabilidade com APIs POSIX a tratar. O registro está em
 `src/config.cpp` trata CLI/configuração; `compiler.cpp` identifica toolchains e
 classifica flags; `pch.cpp` implementa os dois backends; `dependency.cpp` lê
 depfiles e manifests; `cache.cpp` cuida de armazenamento/limpeza; `process.cpp`
-isola subprocessos e execução; `runner.cpp` coordena o fluxo. `util.cpp` reúne
+isola subprocessos e execução; `runner.cpp` coordena o fluxo em estágios
+(lookup rápido, toolchain, pacotes, varredura, plano, build); `build.cpp`
+contém o plano, o escalonador e o build de programas e módulos. `util.cpp` reúne
 hash, serialização, arquivos e locks. `scan.cpp` (backends), `graph.cpp`,
 `scan_cli.cpp`, `packages.cpp`, `dpkg_index.cpp` e `json.cpp` implementam a
 descoberta de dependências e pacotes.
 
-A execução suporta uma unidade de tradução principal. Módulos são descobertos
-e ordenados por `scan`, mas ainda não compilados pela execução, e pacotes
-resolvidos não são aplicados automaticamente a ela. Não implementa REPL,
+Header units e `import std` no GCC não são suportados, e não há build de
+módulos sem rastreamento. Não implementa REPL,
 daemon, cache remoto ou outros sistemas operacionais. Uma PCH grande
 pode custar mais que uma compilação simples; a prioridade é cache hit correto.
 Perfis de headers menores e redução dos custos de validação são próximos passos

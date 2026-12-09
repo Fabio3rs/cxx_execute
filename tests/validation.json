@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-08",
+  "date": "2026-12-09",
   "builds": [
     "GCC 14.2 Release (build-gxx14)",
     "Clang 23.1.2 Release (build-clang23)",
@@ -7,26 +7,29 @@
     "Clang with ThreadSanitizer"
   ],
   "ctest": {
-    "command": "ctest --test-dir build-gxx14 && ctest --test-dir build-clang23",
+    "command": "ctest --test-dir build-gxx14 && ctest --test-dir build-clang23 (GLM_INCLUDE_DIR set, CXX_EXECUTE_REQUIRE_SCANNERS=1)",
     "unit": "passed",
     "scan": "passed",
     "process": "passed",
     "integration_cases": 36,
     "integration": "passed on both builds",
-    "scan_integration_cases": 12,
-    "scan_integration": "passed on both builds; 1 skip: GLM not installed (no pkg-config module), the other 7 installed libraries resolved, compiled and ran",
+    "scan_integration_cases": 14,
+    "scan_integration": "passed on both builds; 1 skip: GLM has no pkg-config module locally (the GLM_INCLUDE_DIR source-tree case runs and is cached)",
     "skipped": 1,
-    "elapsed_seconds": 71
+    "elapsed_seconds": 71,
+    "build_integration_cases": 20,
+    "build_integration": "passed on both builds without skips (GCC 14 and Clang 23 module cases, import std with libc++, strace direct hit, libcurl/SQLite auto-link)"
   },
   "ptrace": "strace integration passed via NativeLab: one launcher execve and one binary execveat, no compiler execution on cache hit",
-  "sanitizers": "all five suites (unit, scan, process, integration 36 cases, scan_integration 12 cases) passed under ASan+UBSan (300 s) and under TSan (270 s); 6 concurrent dpkg index builds left an index passing integrity_check without duplicates",
-  "format": "clang-format --dry-run --Werror passes on src/, include/ and the unit tests; the C++ scripts differ only in their shebang line (clang-format cannot express it)",
+  "sanitizers": "unit, scan, process, integration (36) and build_integration (20) passed under ASan+UBSan; all six suites passed under TSan with no reports, after fixing the race between the signal handler and the scheduler's workers (atomic interrupt state)",
+  "format": "clang-format --dry-run --Werror passes on src/, include/ and the unit tests; the C++ scripts are formatted without their shebang line (clang-format cannot express it)",
   "tidy": "clang-analyzer, bugprone, performance and concurrency checks over src/: one actionable finding (sigprocmask in a multithreaded process) fixed; remaining are intentional (empty catch with comments, MT-safe strerror on glibc >= 2.32, signed bitwise on mode masks)",
   "benchmarks": [
     "benchmarks/results.json",
     "benchmarks/flags-results.json",
     "benchmarks/goal1-before.json",
     "benchmarks/goal1-after.json",
-    "benchmarks/goal2-results.json"
+    "benchmarks/goal2-results.json",
+    "benchmarks/goal3-results.json"
   ]
 }

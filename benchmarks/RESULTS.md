@@ -304,3 +304,87 @@ cada. Uma rodada anterior, com 3 amostras, deu os mesmos valores (±3%).
 | Concorrência do índice | 6 construções simultâneas | uma escreve, as outras esperam o lock e não reescrevem; `integrity_check` ok, sem duplicatas |
 | Lote do Clang | 17 unidades: 1 processo 129 ms (`-j1`) contra 17 processos 415 ms; 57 ms com 8 jobs nos dois | compilation database para unidades Clang não armazenadas |
 | Modos de cache da execução | hit `source` 2.15 ms (2.21 antes), `exists` 2.08, `strict` 7.22 (7.26 antes) | `--cache=off|exists|source|strict`, sem regressão no hit padrão |
+
+# GOAL 3 — políticas de build na execução — 09/12/2026
+
+Mesma máquina (Ryzen 9 5900X, 24 threads). Launcher Release (GCC 14.2).
+Compiladores: `g++-14` (14.2) e `clang++`/`clang-scan-deps` 23.1.2. Cada valor
+é a mediana de 15 amostras do tempo de parede de uma invocação completa (do
+spawn ao fim do programa trivial), com os casos de cada grupo intercalados após
+dois aquecimentos também intercalados. "Linha de base" é o launcher do commit
+anterior ao GOAL 3 (`0ed1213`), compilado igual e intercalado com o atual.
+Reproduzir: `cxx_execute benchmarks/build_benchmark.cpp <cxx_execute> 15
+out.json [launcher-base]`. Dados brutos: [goal3-results.json](goal3-results.json).
+
+## Hit direto (ms)
+
+| Caso | GCC 14 | Clang 23 |
+|---|---:|---:|
+| Uma unidade, sem política | 2.20 | 2.23 |
+| Uma unidade, linha de base (antes do GOAL 3) | 2.15 | 2.27 |
+| Uma unidade, `--dependency-tracking` | 2.22 | 2.09 |
+| Uma unidade, `--cache=strict` | 7.60 | 7.37 |
+| 8 unidades (`--source`) | 2.49 | 2.45 |
+| 8 unidades, store do workspace | 2.34 | 2.26 |
+| 7 módulos + importador (`--modules`) | 1.89 | 2.34 |
+
+Sem regressão no caminho padrão: a diferença para a linha de base (±0.05 ms)
+está dentro da variação entre amostras. Um hit com políticas custa o mesmo: o
+recibo direto é lido antes de qualquer estágio, e nenhum scanner, compilador,
+thread ou consulta a pacote é iniciado (verificado por strace na suíte). O
+modo `strict` continua em ≈7.5 ms (7.22 no GOAL 2).
+
+## Builds completos (ms, `--rebuild`: sem reuso de objetos; varredura e
+toolchain vindos do store)
+
+| Caso | GCC 14 | Clang 23 |
+|---|---:|---:|
+| Uma unidade, sem política | 300.26 | 285.53 |
+| Uma unidade, com rastreamento | 307.19 | 304.63 |
+| 8 unidades, `--jobs 1` | 1887.19 | 1469.78 |
+| 8 unidades, `--jobs auto` | 361.86 | 312.00 |
+| 7 módulos + importador, `--jobs 1` | 271.77 | 354.90 |
+| 7 módulos + importador, `--jobs auto` | 143.79 | 199.18 |
+
+O rastreamento com a varredura armazenada custa 7–19 ms (validação do
+resultado e plano). O escalonador compila unidades independentes em paralelo:
+5.2× (GCC) e 4.7× (Clang) com 8 unidades; com módulos, a cadeia m0 → m1 → m2
+limita o ganho a 1.9×.
+
+## Builds incrementais (ms, uma edição nova a cada amostra)
+
+| Edição | GCC 14 | Clang 23 |
+|---|---:|---:|
+| 1 de 8 unidades | 338.86 | 308.75 |
+| Corpo de função numa interface folha | 263.56 | 338.26 |
+| Interface na raiz da cadeia (3 interfaces + importador) | 321.07 | 371.57 |
+
+Uma unidade editada recompila só ela e liga os demais objetos do store. Com o
+GCC, mudar só o corpo da interface gera a mesma CMI (com `SOURCE_DATE_EPOCH`
+fixo) e o importador é reutilizado; o Clang grava o hash do fonte na BMI e
+recompila o importador (+75 ms). Antes do `SOURCE_DATE_EPOCH`, o GCC também
+recompilava os importadores sempre que a recompilação caía em outro segundo.
+
+## Auto-link (ms, libcurl e SQLite do sistema)
+
+| Caso | Mediana |
+|---|---:|
+| `--auto-link`, build (varredura e resoluções armazenadas) | 216.48 |
+| `--package=libcurl --package=sqlite3`, build | 194.18 |
+| `--lib=-lcurl --lib=-lsqlite3`, build | 194.01 |
+| `--auto-link`, hit direto | 5.18 |
+
+O auto-link custa ≈22 ms num build (varredura validada, duas consultas
+armazenadas, confirmação pelo depfile do link). O hit de 5 ms é o do próprio
+programa: numa medição separada de 30 execuções, o hit com auto-link (4.27 ms)
+e com as flags manuais (4.30 ms) são iguais, e o binário sozinho leva 3.18 ms
+para carregar libcurl e suas dependências.
+
+## Decisões medidas
+
+| Decisão | Medição | Resultado |
+|---|---|---|
+| Recibo direto antes dos estágios | hit com políticas 2.1–2.5 ms, igual ao padrão | políticas não custam nada num hit |
+| CMI reprodutível no GCC | CMIs de compilações em segundos diferentes diferiam no byte 559 (`buildtime`); com `SOURCE_DATE_EPOCH` são idênticas | importadores reutilizados quando só corpos mudam |
+| Paralelismo por grafo | 8 unidades 1887 → 362 ms; módulos 272 → 144 ms | `run_graph` com `--jobs` |
+| Aquecimento intercalado no benchmark | uma 1ª versão mostrava `strict` 236 ms: o store do workspace criado por outro caso mudava o diretório de busca depois do aquecimento | aquecimento na mesma ordem das amostras; edições com conteúdo inédito (conteúdo alternado dava hit no binário) |
