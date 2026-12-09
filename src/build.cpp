@@ -1,0 +1,756 @@
+#include "build.hpp"
+#include "internal.hpp"
+#include "json.hpp"
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+namespace cxx {
+
+std::string_view task_name(TaskKind kind) {
+    switch (kind) {
+    case TaskKind::Scan:
+        return "Scan";
+    case TaskKind::Resolve:
+        return "Resolve";
+    case TaskKind::PreparePch:
+        return "PreparePCH";
+    case TaskKind::CompileAndLink:
+        return "CompileAndLink";
+    case TaskKind::BuildModule:
+        return "BuildModule";
+    case TaskKind::CompileObject:
+        return "CompileObject";
+    case TaskKind::Link:
+        return "Link";
+    case TaskKind::Execute:
+        return "Execute";
+    }
+    return "?";
+}
+
+std::size_t BuildPlan::add(TaskKind kind, std::string subject,
+                           std::vector<std::size_t> after) {
+    tasks.push_back({kind, std::move(subject), std::move(after)});
+    return tasks.size() - 1;
+}
+
+std::string BuildPlan::describe() const {
+    std::vector<TaskKind> flow;
+    for (const auto &t : tasks) {
+        if (std::ranges::find(flow, t.kind) == flow.end()) {
+            flow.push_back(t.kind);
+        }
+    }
+    std::string out = "Build plan:";
+    for (std::size_t i = 0; i < flow.size(); ++i) {
+        out += (i == 0 ? " " : " -> ") + std::string(task_name(flow[i]));
+    }
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        const auto &t = tasks[i];
+        out += "\n  [" + std::to_string(i) + "] " +
+               std::string(task_name(t.kind));
+        if (!t.subject.empty()) {
+            out += " " + t.subject;
+        }
+        if (!t.after.empty()) {
+            out += " (after";
+            for (auto a : t.after) {
+                out += " " + std::to_string(a);
+            }
+            out += ")";
+        }
+    }
+    if (!artifacts.empty()) {
+        out += "\n  artifacts:";
+        for (const auto &a : artifacts) {
+            out += " " + a + ";";
+        }
+        out.pop_back();
+    }
+    if (!effective_flags.empty()) {
+        out += "\n  flags:";
+        for (const auto &f : effective_flags) {
+            out += " " + f;
+        }
+    }
+    return out;
+}
+
+void run_graph(const std::vector<std::vector<std::size_t>> &after,
+               unsigned limit, const std::function<void(std::size_t)> &work) {
+    const auto count = after.size();
+    if (count == 0) {
+        return;
+    }
+    std::vector<std::vector<std::size_t>> users(count);
+    std::vector<std::size_t> waiting(count);
+    std::deque<std::size_t> ready;
+    for (std::size_t i = 0; i < count; ++i) {
+        waiting[i] = after[i].size();
+        for (auto d : after[i]) {
+            if (d >= count) {
+                throw Error("invalid task dependency");
+            }
+            users[d].push_back(i);
+        }
+        if (waiting[i] == 0) {
+            ready.push_back(i);
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t running = 0, finished = 0;
+    std::map<std::size_t, std::exception_ptr> errors;
+    auto worker = [&] {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] {
+                return (errors.empty() && !ready.empty()) || running == 0;
+            });
+            if (!errors.empty() || ready.empty()) {
+                return; // nothing will become ready for this worker
+            }
+            const auto i = ready.front();
+            ready.pop_front();
+            ++running;
+            lock.unlock();
+            std::exception_ptr error;
+            try {
+                work(i);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            --running;
+            ++finished;
+            if (error) {
+                errors.emplace(i, error);
+            } else {
+                for (auto u : users[i]) {
+                    if (--waiting[u] == 0) {
+                        ready.push_back(u);
+                    }
+                }
+            }
+            changed.notify_all();
+        }
+    };
+
+    const auto threads =
+        std::max<std::size_t>(1, std::min<std::size_t>(limit, count));
+    {
+        std::vector<std::jthread> pool;
+        for (std::size_t t = 1; t < threads; ++t) {
+            pool.emplace_back(worker);
+        }
+        worker();
+    }
+    if (!errors.empty()) {
+        std::rethrow_exception(errors.begin()->second);
+    }
+    if (finished != count) {
+        throw Error("task dependencies contain a cycle");
+    }
+}
+
+std::vector<BuildUnit> standard_library_modules(const Compiler &compiler) {
+    std::vector<BuildUnit> out;
+    if (compiler.family != "clang" ||
+        std::ranges::find(compiler.compile_flags, "-stdlib=libc++") ==
+            compiler.compile_flags.end()) {
+        return out;
+    }
+    Strings args = compiler.command;
+    append(args, {"-stdlib=libc++", "-print-library-module-manifest-path"});
+    auto r = process(ProcessSpec{args, {}, false});
+    auto manifest = trim(r.output);
+    if (r.code != 0 || manifest.empty() || manifest.front() != '/' ||
+        !safe_file(manifest)) {
+        return out;
+    }
+    const auto base = fs::path(manifest).parent_path();
+    auto document = json::parse(read_file(manifest));
+    const auto *modules = document.find("modules");
+    if (modules == nullptr || !modules->is_array()) {
+        return out;
+    }
+    for (const auto &m : modules->array()) {
+        const auto *name = m.find("logical-name");
+        const auto *source = m.find("source-path");
+        if (name == nullptr || source == nullptr || !name->is_string() ||
+            !source->is_string()) {
+            continue;
+        }
+        BuildUnit unit;
+        unit.source = (base / source->string()).lexically_normal();
+        if (!safe_file(unit.source)) {
+            continue;
+        }
+        unit.display = unit.source.string();
+        unit.text = read_file(unit.source);
+        unit.stamp = file_stat(unit.source);
+        unit.std_module = true;
+        unit.provides = {name->string()};
+        if (name->string() == "std.compat") {
+            unit.imports = {"std"};
+        }
+        // libc++'s module sources use reserved module names and include
+        // their own headers.
+        unit.extra_flags = {"-Wno-reserved-module-identifier"};
+        if (const auto *local = m.find("local-arguments");
+            local != nullptr) {
+            if (const auto *dirs = local->find("system-include-directories");
+                dirs != nullptr && dirs->is_array()) {
+                for (const auto &d : dirs->array()) {
+                    if (d.is_string()) {
+                        append(unit.extra_flags,
+                               {"-isystem",
+                                (base / d.string()).lexically_normal()});
+                    }
+                }
+            }
+        }
+        out.push_back(std::move(unit));
+    }
+    return out;
+}
+
+void write_compile_commands(ArtifactStore &store,
+                            const std::vector<CompileCommand> &commands,
+                            Log &log) {
+    std::string text = "[\n";
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto &c = commands[i];
+        text += "  {\"directory\": " + json::quote(c.directory) +
+                ", \"file\": " + json::quote(c.file) + ", \"arguments\": [";
+        for (std::size_t a = 0; a < c.arguments.size(); ++a) {
+            text += (a != 0 ? ", " : "") + json::quote(c.arguments[a]);
+        }
+        text += "]}" + std::string(i + 1 < commands.size() ? "," : "") + "\n";
+    }
+    text += "]\n";
+    store.ensure();
+    const auto path = store.root() / "compile_commands.json";
+    if (safe_file(path) && read_file(path) == text) {
+        return;
+    }
+    atomic_write(path, text);
+    log.message("Compilation database: " + path.string());
+}
+
+// ---------------------------------------------------------------------------
+
+namespace {
+std::mutex output_mutex;
+
+void show(const Result &r) {
+    if (!r.output.empty()) {
+        std::lock_guard lock(output_mutex);
+        std::cerr << r.output;
+    }
+}
+
+// A unit's depfile. Under -fmodules-ts GCC appends module bookkeeping
+// rules ("m.c++m: m.gcm", ".PHONY: m.c++m", "CXX_IMPORTS += ...",
+// order-only "m.gcm:| obj") after the first rule; only those are accepted
+// there, anything else stays ambiguous.
+Strings unit_dependencies(const fs::path &depfile, bool gcc_modules) {
+    auto text = read_file(depfile);
+    if (!gcc_modules) {
+        return dependencies(text);
+    }
+    std::size_t end = 0;
+    for (;;) {
+        auto newline = text.find('\n', end);
+        if (newline == std::string::npos) {
+            return dependencies(text);
+        }
+        const bool continued =
+            newline > 0 && (text[newline - 1] == '\\' ||
+                            (text[newline - 1] == '\r' && newline > 1 &&
+                             text[newline - 2] == '\\'));
+        end = newline + 1;
+        if (!continued) {
+            break;
+        }
+    }
+    std::string joined;
+    for (std::size_t i = end; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+            ++i;
+            joined += ' ';
+        } else {
+            joined += text[i];
+        }
+    }
+    std::istringstream rest(joined);
+    std::string line;
+    while (std::getline(rest, line)) {
+        line = trim(line);
+        if (line.empty() || line.find(".c++m") != std::string::npos ||
+            line.starts_with(".PHONY:") || line.starts_with("CXX_IMPORTS") ||
+            line.find(":|") != std::string::npos) {
+            continue;
+        }
+        throw Error("ambiguous dependency file: " + line);
+    }
+    return dependencies(text.substr(0, end));
+}
+
+// Options that change what the driver links (the rest of the compilation
+// flags are meaningless, and some warned about, for objects).
+bool link_relevant(const std::string &f) {
+    return f.starts_with("-stdlib=") || f == "-pthread" ||
+           f.starts_with("-fsanitize=") || f.starts_with("-fno-sanitize=") ||
+           f.starts_with("-fopenmp") || f == "-static" ||
+           f.starts_with("-static-") || f == "-pie" || f == "-no-pie" ||
+           f.starts_with("-fuse-ld=") || f.starts_with("--sysroot=") ||
+           (f.starts_with("-m") && f != "-m");
+}
+} // namespace
+
+struct ProgramBuilder::State {
+    fs::path input;  // the file given to the compiler
+    fs::path object; // what the link reads
+    fs::path bmi;    // what importers read
+    std::string bmi_digest;
+    Manifest inputs;
+    CompileCommand command;
+};
+
+ProgramBuilder::ProgramBuilder(const Options &options, Compiler &compiler,
+                               Cache &cache, Log &log, ExecutionPolicy policy,
+                               ArtifactStore &store, const fs::path &temp)
+    : options_(options), compiler_(compiler), cache_(cache), log_(log),
+      policy_(policy), store_(store), temp_(temp) {}
+
+ProgramBuilder::~ProgramBuilder() = default;
+
+Strings ProgramBuilder::unit_flags(const BuildUnit &unit) const {
+    Strings flags = compiler_.compile_flags;
+    if (flags.size() > 1 && flags[0] == "-iquote") {
+        if (unit.std_module) {
+            // Shared by every script: no script directory in its identity.
+            flags.erase(flags.begin(), flags.begin() + 2);
+        } else {
+            // Each unit's own directory leads quote lookup, as for the
+            // script.
+            flags[1] = unit.source.parent_path().string();
+        }
+    }
+    append(flags, unit.extra_flags);
+    return flags;
+}
+
+Strings ProgramBuilder::module_flags(const BuildUnit &unit) {
+    if (!options_.modules) {
+        return {};
+    }
+    if (compiler_.family == "gcc") {
+        return {"-fmodules-ts"};
+    }
+    if (unit.provides.empty()) {
+        return {};
+    }
+    // Without timestamps the interface does not depend on file times; the
+    // reduced form omits what importers do not need (implementation-only
+    // changes then often leave it identical).
+    Strings flags{"-Xclang", "-fno-pch-timestamp"};
+    if (*reduced_bmi_) {
+        flags.push_back("-fmodules-reduced-bmi");
+    }
+    return flags;
+}
+
+LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
+                                    Manifest base) {
+    const auto count = units.size();
+    const bool clang = compiler_.family == "clang";
+    if (options_.modules && clang && !reduced_bmi_) {
+        auto probe = compiler_.command;
+        append(probe, {"-fmodules-reduced-bmi", "-E", "-x", "c++", "/dev/null",
+                       "-o", "/dev/null"});
+        reduced_bmi_ = process(ProcessSpec{probe, temp_, true}).code == 0;
+    }
+    reduced_bmi_ = reduced_bmi_.value_or(false);
+
+    std::map<std::string, std::size_t> provider;
+    for (std::size_t i = 0; i < count; ++i) {
+        for (const auto &name : units[i].provides) {
+            if (!provider.emplace(name, i).second) {
+                throw Error("module " + name + " is provided by " +
+                                units[provider[name]].display + " and " +
+                                units[i].display,
+                            2);
+            }
+        }
+    }
+    // Direct providers, and every module each unit's compilation reads
+    // (Clang needs the transitive closure named explicitly).
+    std::vector<std::vector<std::size_t>> after(count);
+    std::vector<std::set<std::string>> needed(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        for (const auto &name : units[i].imports) {
+            auto p = provider.find(name);
+            if (p == provider.end()) {
+                throw Error(units[i].display + " imports " + name +
+                                ", which no unit provides",
+                            2);
+            }
+            if (p->second >= i) {
+                throw Error("module dependencies are not ordered (cycle "
+                            "through " +
+                                name + ")",
+                            2);
+            }
+            after[i].push_back(p->second);
+            needed[i].insert(name);
+            needed[i].insert(needed[p->second].begin(),
+                             needed[p->second].end());
+        }
+    }
+
+    std::vector<State> states(count);
+    std::mutex leases_mutex;
+    // compiler_ is read by every unit: a bypass is applied after them.
+    std::string bypass;
+    const auto strict = options_.validate_external_dependencies;
+    const auto unit_policy = ExecutionPolicy{1, 1};
+
+    auto build_unit = [&](std::size_t i) {
+        check_interrupted();
+        const auto &unit = units[i];
+        auto &state = states[i];
+        // The standard library's modules serve every project: always in
+        // the user cache.
+        auto store = unit.std_module ? ArtifactStore::global(cache_) : store_;
+        const auto dir = temp_ / ("unit-" + std::to_string(i));
+        private_dir(dir);
+
+        // The script, and any unit starting with "#!", compile from a copy
+        // naming the original (#line) without that line.
+        if (unit.main || unit.text.starts_with("#!")) {
+            state.input = dir / unit.source.filename();
+            write_file(state.input, effective_source(unit.text, unit.display));
+        } else {
+            state.input = unit.source;
+        }
+        const bool interface = !unit.provides.empty();
+        const std::string language =
+            interface && clang ? "c++-module" : "c++";
+        Strings flags = unit_flags(unit);
+        append(flags, module_flags(unit));
+        append(flags, {"-x", language});
+
+        Strings requires_modules;
+        Strings maps;
+        for (const auto &name : needed[i]) {
+            const auto &p = states[provider.at(name)];
+            requires_modules.push_back(name + "=" + p.bmi_digest);
+            maps.push_back(name + "=" + p.bmi.string());
+        }
+        const auto input_key =
+            hash(pack({unit.source.string(), unit.display, unit.text}));
+        const auto object_id =
+            artifact_identity(ArtifactKind::ObjectFile, compiler_.identity,
+                              flags, input_key, requires_modules);
+        const auto bmi_id =
+            artifact_identity(ArtifactKind::ModuleInterface,
+                              compiler_.identity, flags, input_key,
+                              requires_modules);
+
+        // Arguments that name module interfaces of this build.
+        Strings module_arguments;
+        fs::path mapper;
+        if (clang) {
+            for (const auto &m : maps) {
+                module_arguments.push_back("-fmodule-file=" + m);
+            }
+        } else if (options_.modules) {
+            mapper = dir / "module.map";
+            module_arguments.push_back("-fmodule-mapper=" + mapper.string());
+        }
+        auto record_command = [&] {
+            state.command.directory = fs::current_path().string();
+            state.command.file = unit.source.string();
+            state.command.arguments = compiler_.command;
+            append(state.command.arguments, flags);
+            append(state.command.arguments, module_arguments);
+            append(state.command.arguments, {"-c", unit.source.string()});
+        };
+
+        auto reuse = [&]() -> bool {
+            if (!compiler_.cacheable || options_.rebuild) {
+                return false;
+            }
+            auto object = store.acquire(ArtifactKind::ObjectFile,
+                                        compiler_.identity, object_id,
+                                        unit_policy);
+            if (!object) {
+                return false;
+            }
+            std::optional<ArtifactLease> bmi;
+            if (interface) {
+                bmi = store.acquire(ArtifactKind::ModuleInterface,
+                                    compiler_.identity, bmi_id, unit_policy);
+                if (!bmi) {
+                    return false;
+                }
+                const auto *record =
+                    bmi->artifact.inputs.find_file(bmi->artifact.path.string());
+                if (record == nullptr) {
+                    return false;
+                }
+                state.bmi = bmi->artifact.path;
+                state.bmi_digest = hex(record->digest);
+            }
+            state.object = object->artifact.path;
+            state.inputs = object->artifact.inputs;
+            std::lock_guard lock(leases_mutex);
+            leases_.push_back(std::move(*object));
+            if (bmi) {
+                leases_.push_back(std::move(*bmi));
+            }
+            return true;
+        };
+        if (reuse()) {
+            log_.message("Object cache: HIT " + unit.display);
+            record_command();
+            return;
+        }
+        // One build per identity at a time (concurrent runs, projects
+        // sharing the standard library module): the others then reuse it.
+        Lock building(cache_.lock_path("build-" + object_id));
+        if (reuse()) {
+            log_.message("Object cache: HIT " + unit.display +
+                         " (built concurrently)");
+            record_command();
+            return;
+        }
+
+        const auto object_out = dir / "object.o";
+        const auto bmi_out =
+            dir / (clang ? "interface.pcm" : "interface.gcm");
+        const auto depfile = dir / "unit.d";
+        if (!mapper.empty()) {
+            std::string lines;
+            for (const auto &name : needed[i]) {
+                lines +=
+                    name + " " + states[provider.at(name)].bmi.string() + "\n";
+            }
+            for (const auto &name : unit.provides) {
+                lines += name + " " + bmi_out.string() + "\n";
+            }
+            write_file(mapper, lines);
+        }
+
+        Manifest manifest;
+        bool cacheable = compiler_.cacheable;
+        std::string reason;
+        if (cacheable && strict) {
+            // Search namespaces before compiling (a header created during
+            // the compilation is not mistaken for the one used).
+            Strings roots = compiler_.include_roots;
+            roots.push_back(unit.source.parent_path().string());
+            manifest.add_directories(roots, cache_.root);
+        }
+
+        CompilerInvocation invocation{
+            compiler_.command,
+            flags,
+            {state.input.string()},
+            DependencyScanner::compile_arguments(depfile, "cxx_execute_unit"),
+            {},
+            object_out};
+        append(invocation.flags, module_arguments);
+        invocation.flags.push_back("-c");
+        if (interface && clang) {
+            invocation.flags.push_back("-fmodule-output=" + bmi_out.string());
+        }
+        log_.message(std::string(interface ? "Building module " : "Compiling ") +
+                     unit.display);
+        const auto window = InputWindow::open();
+        auto result = process(invocation.arguments(), dir);
+        show(result);
+        if (result.code != 0) {
+            throw Error("compilation failed: " + unit.display, result.code);
+        }
+        if (!safe_file(object_out) || (interface && !safe_file(bmi_out))) {
+            throw Error("the compiler did not produce the outputs of " +
+                            unit.display,
+                        1);
+        }
+
+        try {
+            PreprocessingHazards hazards;
+            hazards.add(unit.text, unit.std_module, unit.display);
+            if (state.input != unit.source) {
+                manifest.add_file(unit.source);
+            }
+            const auto observed = observed_directories(manifest);
+            std::string contents;
+            for (const auto &path : unit_dependencies(
+                     depfile, options_.modules && !clang)) {
+                // Module interfaces of this build (identified by digest)
+                // and GCC's module targets ("m.c++-module") are not inputs.
+                if (within(path, cache_.root) || within(path, store.root()) ||
+                    within(path, store_.root()) ||
+                    !fs::is_regular_file(path)) {
+                    continue;
+                }
+                manifest.add_file(path, &contents);
+                if (strict && !observed.contains(link_fingerprint(
+                                  cxx::absolute(path).parent_path()))) {
+                    cacheable = false;
+                    reason = "header outside observed search directories: " +
+                             path;
+                }
+                if (!hazards.found()) {
+                    hazards.add(contents,
+                                unit.std_module ||
+                                    system_header(compiler_, path),
+                                path);
+                }
+            }
+            if (hazards.found()) {
+                cacheable = false;
+                reason = "volatile or opaque header: " + hazards.reason();
+            }
+            if (auto changed = manifest.changed_in(window, cache_.root, false);
+                !changed.empty()) {
+                cacheable = false;
+                reason = "input changed during compilation: " + changed;
+            }
+        } catch (const Error &e) {
+            cacheable = false;
+            reason = e.what();
+        }
+
+        if (!cacheable) {
+            if (compiler_.cacheable) {
+                log_.message("Object cache: BYPASS " + unit.display + " (" +
+                             reason + ")");
+                std::lock_guard lock(leases_mutex);
+                if (bypass.empty()) {
+                    bypass = reason;
+                }
+            }
+            state.object = object_out;
+            if (interface) {
+                state.bmi = bmi_out;
+                state.bmi_digest = hex(digest_of(read_file(bmi_out)));
+            }
+            state.inputs = std::move(manifest);
+            record_command();
+            return;
+        }
+
+        auto publish = [&](ArtifactKind kind, const std::string &identity,
+                           const fs::path &produced) {
+            Artifact artifact;
+            artifact.kind = kind;
+            artifact.identity = identity;
+            artifact.toolchain = compiler_.identity;
+            artifact.flags = flags;
+            artifact.inputs = manifest;
+            artifact.requires_artifacts = requires_modules;
+            artifact.validation =
+                strict ? ValidationPolicy::External : ValidationPolicy::Direct;
+            // A copy: the store may be on another filesystem (workspace).
+            return store.publish(artifact, [&](const fs::path &out) {
+                fs::copy_file(produced, out);
+            });
+        };
+        auto object = publish(ArtifactKind::ObjectFile, object_id, object_out);
+        state.object = object.artifact.path;
+        std::optional<ArtifactLease> bmi;
+        if (interface) {
+            bmi = publish(ArtifactKind::ModuleInterface, bmi_id, bmi_out);
+            state.bmi = bmi->artifact.path;
+            const auto *record =
+                bmi->artifact.inputs.find_file(state.bmi.string());
+            state.bmi_digest = record != nullptr
+                                   ? hex(record->digest)
+                                   : hex(digest_of(read_file(state.bmi)));
+        }
+        state.inputs = std::move(manifest);
+        record_command();
+        std::lock_guard lock(leases_mutex);
+        leases_.push_back(std::move(object));
+        if (bmi) {
+            leases_.push_back(std::move(*bmi));
+        }
+    };
+
+    auto begin = Clock::now();
+    run_graph(after, std::max(1U, policy_.max_subprocesses), build_unit);
+    log_.timing("Unit compilation", begin);
+    if (!bypass.empty()) {
+        compiler_.bypass(bypass);
+    }
+
+    // Link: one driver invocation over every object.
+    begin = Clock::now();
+    LinkedProgram linked;
+    linked.executable = temp_ / "program";
+    const auto linkdeps = temp_ / "link.d";
+    Strings link_flags;
+    for (const auto &f : compiler_.compile_flags) {
+        if (link_relevant(f)) {
+            link_flags.push_back(f);
+        }
+    }
+    CompilerInvocation invocation{compiler_.command, link_flags, {}, {},
+                                  options_.flags.ld, linked.executable};
+    for (const auto &s : states) {
+        invocation.inputs.push_back(s.object.string());
+    }
+    append(invocation.link, options_.flags.libs);
+    if (compiler_.link_dependencies()) {
+        append(invocation.link, DependencyScanner::link_arguments(linkdeps));
+    }
+    log_.message("Linking " + std::to_string(count) + " objects");
+    auto result = process(invocation.arguments(), temp_);
+    show(result);
+    if (result.code != 0) {
+        throw Error("link failed", result.code);
+    }
+    if (!safe_file(linked.executable)) {
+        throw Error("the linker did not produce a regular executable", 1);
+    }
+
+    linked.manifest = std::move(base);
+    const auto global_root = ArtifactStore::global(cache_).root();
+    for (const auto &s : states) {
+        for (const auto &f : s.inputs.files()) {
+            if (!within(f.path, cache_.root) && !within(f.path, store_.root())) {
+                linked.manifest.add_record(f);
+            }
+        }
+        for (const auto &d : s.inputs.dirs()) {
+            linked.manifest.add_record(d);
+        }
+        linked.commands.push_back(s.command);
+    }
+    if (compiler_.link_dependencies()) {
+        for (const auto &path : DependencyScanner::read(linkdeps)) {
+            if (within(path, cache_.root) || within(path, store_.root()) ||
+                within(path, global_root) || within(path, temp_)) {
+                continue;
+            }
+            linked.manifest.add_file(path, nullptr, &compiler_.toolchain);
+            linked.libraries.push_back(path);
+        }
+    }
+    log_.timing("Link", begin);
+    return linked;
+}
+
+} // namespace cxx

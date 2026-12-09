@@ -18,7 +18,7 @@ configure_file(src/default_pch.hpp.in generated/default_pch.hpp @ONLY)
 add_library(cxx_execute_lib STATIC
   src/util.cpp src/sha256.cpp src/execution.cpp src/process.cpp
   src/config.cpp src/dependency.cpp src/cache.cpp src/artifact_store.cpp src/flags.cpp src/toolchain.cpp src/pch.cpp
-  src/runner.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp)
+  src/runner.cpp src/build.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp)
 target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(cxx_execute_lib PRIVATE -Wall -Wextra -Wpedantic)

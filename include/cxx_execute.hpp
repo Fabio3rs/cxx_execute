@@ -189,8 +189,26 @@ struct Options {
     // scan: translation units; packages: operation and its arguments.
     Strings inputs;
     std::string format = "text", backend = "auto";
-    Strings packages; // --package, in order
+    Strings packages; // --package / config "packages", in order
     bool resolve_packages = false, static_link = false, scan_cache = true;
+
+    // Build policies (config keys of the same names), each independent:
+    //   dependency_tracking  scan the units before building (P1689 or the
+    //                        preprocessor); implied by auto_link/modules
+    //   auto_link            link the packages owning the headers the
+    //                        units include (needs tracking)
+    //   modules              build named modules declared by the units
+    //                        (needs tracking; not with pch)
+    //   compile_commands     write .cxxexecute/compile_commands.json
+    //   artifacts            where objects and module interfaces are kept:
+    //                        global (the user cache) or workspace
+    //                        (<workspace>/.cxxexecute)
+    // Internal depfiles and manifests are kept whatever these say.
+    bool dependency_tracking = false, auto_link = false, modules = false,
+         compile_commands = false, workspace_artifacts = false;
+    // Additional translation units (script config "sources", --source),
+    // absolute, in order: module interfaces, implementation files...
+    Strings sources;
     std::uint64_t cache_limit = 2048ULL * 1024 * 1024;
 };
 
