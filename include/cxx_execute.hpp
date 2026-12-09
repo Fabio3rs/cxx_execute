@@ -465,6 +465,24 @@ std::string artifact_identity(ArtifactKind kind, std::string_view toolchain,
                               const Strings &flags, std::string_view input_key,
                               const Strings &requires_artifacts = {});
 
+// A published artifact held for use, e.g. a module interface while its
+// importers compile. Removal (eviction, "cache clean", a workspace store's
+// deletion) skips a leased artifact. Publication of the same identity is
+// not excluded: it renames an equivalent file into place, and a reader that
+// opened the previous one keeps it.
+struct ArtifactLease {
+    Artifact artifact;
+    std::unique_ptr<Lock> store, entry; // shared, until destruction
+};
+
+// One stored artifact, as listed for eviction.
+struct StoredArtifact {
+    fs::path metadata, path;
+    std::string lock_name; // entry name: "<kind>-<identity>"
+    std::uint64_t size = 0;
+    fs::file_time_type time;
+};
+
 // A directory of published artifacts: the global cache, or a workspace's
 // ".cxxexecute/" store. A workspace store is created on first use only;
 // scripts that never publish there leave nothing beside their sources.
@@ -488,13 +506,24 @@ class ArtifactStore {
 
     // Writes the artifact through produce(temporary) and publishes it with
     // an atomic rename, followed by its metadata; the caller holds no lock.
-    void publish(Artifact &artifact,
-                 const std::function<void(const fs::path &)> &produce);
+    // The result leases the published artifact (ignored: released).
+    ArtifactLease publish(Artifact &artifact,
+                          const std::function<void(const fs::path &)> &produce);
     // The stored artifact if its file and recorded inputs are still valid.
     std::optional<Artifact> lookup(ArtifactKind kind,
                                    const std::string &toolchain,
                                    const std::string &identity,
                                    const ExecutionPolicy &policy = {}) const;
+    // lookup(), leased before validation: once returned, the artifact
+    // stays until the lease ends. Never creates the store.
+    std::optional<ArtifactLease>
+    acquire(ArtifactKind kind, const std::string &toolchain,
+            const std::string &identity,
+            const ExecutionPolicy &policy = {}) const;
+    // Every published artifact, for eviction.
+    std::vector<StoredArtifact> stored() const;
+    // Removes one, unless it is being published or leased.
+    bool evict(const StoredArtifact &entry) const;
     // Removes temporaries abandoned by interrupted publications.
     void collect_temporaries() const;
     // Removes every stored artifact of one kind (not locked by a writer).

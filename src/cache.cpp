@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include <algorithm>
+#include <optional>
 #include <cerrno>
 #include <fcntl.h>
 #include <iostream>
@@ -74,6 +75,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
         fs::file_time_type time;
         bool binary;
         std::string lock_name;
+        std::optional<StoredArtifact> artifact; // in the global store
     };
 
     std::vector<Entry> entries;
@@ -114,7 +116,7 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
                     lock_name = key.substr(0, suffix);
                     entries.push_back({entry.path(), key, size,
                                        entry.last_write_time(), false,
-                                       lock_name});
+                                       lock_name, std::nullopt});
                     total += size;
                     continue;
                 }
@@ -142,9 +144,18 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
                 lock_name = (binary ? "bin-" : "pch-") + key;
             }
             entries.push_back({entry.path(), key, size, entry.last_write_time(),
-                               binary, lock_name});
+                               binary, lock_name, std::nullopt});
             total += size;
         }
+    }
+
+    // Objects, module interfaces, scans...: least recently published first,
+    // with the rest; leased ones (in use by a build) stay.
+    const auto store = ArtifactStore::global(*this);
+    for (auto &stored : store.stored()) {
+        total += stored.size;
+        entries.push_back({stored.metadata, stored.lock_name, stored.size,
+                           stored.time, false, {}, std::move(stored)});
     }
 
     std::ranges::sort(
@@ -152,6 +163,13 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     for (const auto &entry : entries) {
         if (!all && total <= limit) {
             break;
+        }
+        if (entry.artifact) {
+            if (store.evict(*entry.artifact)) {
+                total -= std::min(total, entry.size);
+                log.message("Cache eviction: " + entry.key);
+            }
+            continue;
         }
 
         Fd temporary_lease;

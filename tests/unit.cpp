@@ -468,6 +468,39 @@ int main() {
             require(!store.lookup(ArtifactKind::ObjectFile, tc_a, id),
                     "modified artifact accepted");
 
+            // Eviction skips a leased artifact (one in use by a build).
+            {
+                object.inputs = {};
+                object.inputs.add_file(workspace / "input.hpp");
+                auto published = store.publish(
+                    object, [](const fs::path &out) { write_file(out, "v3"); });
+                require(published.artifact.path == object.path &&
+                            published.entry && published.store,
+                        "publication lease");
+                auto lease = store.acquire(ArtifactKind::ObjectFile, tc_a, id);
+                require(lease && lease->artifact.path == object.path,
+                        "lease acquired");
+                auto entries = store.stored();
+                auto entry = std::ranges::find_if(entries, [&](const auto &e) {
+                    return e.lock_name == "object-" + id;
+                });
+                require(entry != entries.end() && entry->path == object.path &&
+                            entry->size > 2,
+                        "stored artifact listed");
+                published = {};
+                require(!store.evict(*entry) && fs::exists(object.path),
+                        "leased artifact evicted");
+                lease.reset();
+                require(store.evict(*entry) && !fs::exists(object.path) &&
+                            !store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                        "eviction");
+                require(!store.acquire(ArtifactKind::ObjectFile, tc_a, id),
+                        "lease of an evicted artifact");
+                require(!ArtifactStore::workspace(temporary.path / "none")
+                             .acquire(ArtifactKind::ObjectFile, tc_a, id),
+                        "lease without a store");
+            }
+
             // A failed production publishes nothing and leaves no temporary.
             Artifact failing = object;
             failing.identity = hash("failing");

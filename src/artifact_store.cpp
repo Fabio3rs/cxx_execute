@@ -240,11 +240,23 @@ fs::path ArtifactStore::metadata_path(ArtifactKind kind,
            entry_name(kind, identity);
 }
 
-void ArtifactStore::publish(
+namespace {
+fs::path lease_path(const fs::path &root, const std::string &entry) {
+    return root / "locks" / (entry + ".lease");
+}
+} // namespace
+
+ArtifactLease ArtifactStore::publish(
     Artifact &artifact, const std::function<void(const fs::path &)> &produce) {
     ensure();
-    // Shared: publications proceed concurrently; remove() excludes them.
-    Lock store(root_ / "locks" / "store.lock", false);
+    ArtifactLease lease;
+    // Shared: publications and leases proceed concurrently; remove()
+    // excludes them.
+    lease.store =
+        std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    lease.entry = std::make_unique<Lock>(
+        lease_path(root_, entry_name(artifact.kind, artifact.identity)),
+        false);
     Lock lock(lock_path(artifact));
 
     const auto destination = path_of(artifact);
@@ -288,6 +300,92 @@ void ArtifactStore::publish(
     artifact.path = destination;
     artifact.inputs.add_file(destination);
     atomic_write(metadata, artifact.serialize());
+    lease.artifact = artifact;
+    return lease;
+}
+
+std::optional<ArtifactLease>
+ArtifactStore::acquire(ArtifactKind kind, const std::string &toolchain,
+                       const std::string &identity,
+                       const ExecutionPolicy &policy) const {
+    struct stat s{};
+    if (::lstat((root_ / "locks").c_str(), &s) != 0 || !S_ISDIR(s.st_mode) ||
+        s.st_uid != ::geteuid()) {
+        return std::nullopt;
+    }
+    ArtifactLease lease;
+    lease.store =
+        std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    lease.entry = std::make_unique<Lock>(
+        lease_path(root_, entry_name(kind, identity)), false);
+    auto found = lookup(kind, toolchain, identity, policy);
+    if (!found) {
+        return std::nullopt;
+    }
+    lease.artifact = std::move(*found);
+    return lease;
+}
+
+std::vector<StoredArtifact> ArtifactStore::stored() const {
+    std::vector<StoredArtifact> out;
+    if (!exists()) {
+        return out;
+    }
+    std::error_code ec;
+    for (fs::directory_iterator toolchains(root_ / "metadata", ec), end;
+         !ec && toolchains != end; toolchains.increment(ec)) {
+        if (toolchains->is_symlink(ec) || !toolchains->is_directory(ec)) {
+            continue;
+        }
+        std::error_code inner;
+        for (fs::directory_iterator it(toolchains->path(), inner), stop;
+             !inner && it != stop; it.increment(inner)) {
+            auto name = it->path().filename().string();
+            if (name.find(".tmp-") != std::string::npos ||
+                it->is_symlink(inner) || !it->is_regular_file(inner)) {
+                continue;
+            }
+            StoredArtifact entry;
+            entry.metadata = it->path();
+            entry.lock_name = name;
+            entry.time = it->last_write_time(inner);
+            entry.size = it->file_size(inner);
+            try {
+                auto artifact = Artifact::parse(read_file(it->path()));
+                if (artifact.path == path_of(artifact) &&
+                    entry_name(artifact.kind, artifact.identity) == name) {
+                    entry.path = artifact.path;
+                    std::error_code size_error;
+                    auto bytes = fs::file_size(entry.path, size_error);
+                    if (!size_error) {
+                        entry.size += bytes;
+                    }
+                }
+            } catch (const Error &) {
+            }
+            out.push_back(std::move(entry));
+        }
+    }
+    return out;
+}
+
+bool ArtifactStore::evict(const StoredArtifact &entry) const {
+    if (entry.lock_name.find('/') != std::string::npos ||
+        entry.metadata.parent_path().parent_path() != root_ / "metadata" ||
+        (!entry.path.empty() && !within(entry.path, root_))) {
+        return false;
+    }
+    Lock lock(root_ / "locks" / (entry.lock_name + ".lock"), true, false);
+    Lock lease(lease_path(root_, entry.lock_name), true, false);
+    if (!lock.acquired || !lease.acquired) {
+        return false;
+    }
+    std::error_code ec;
+    if (!entry.path.empty()) {
+        fs::remove(entry.path, ec);
+    }
+    fs::remove(entry.metadata, ec);
+    return !ec;
 }
 
 std::optional<Artifact>
@@ -356,7 +454,8 @@ void ArtifactStore::remove_kind(ArtifactKind kind) const {
                 continue;
             }
             Lock lock(root_ / "locks" / (name + ".lock"), true, false);
-            if (!lock.acquired) {
+            Lock lease(lease_path(root_, name), true, false);
+            if (!lock.acquired || !lease.acquired) {
                 continue;
             }
             try {
