@@ -195,8 +195,8 @@ Packages greet_package(Fixture &f, const std::string &compiler) {
 // ---------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: build_integration.cpp <cxx_execute>\n";
+    if (argc != 2 && argc != 3) {
+        std::cerr << "Usage: build_integration.cpp <cxx_execute> [filter]\n";
         return 2;
     }
     exe = fs::absolute(argv[1]);
@@ -919,6 +919,27 @@ int main(int argc, char **argv) {
              }
          }},
 
+        {"huge_source_tree_strict_modules",
+         [&](Fixture &f) {
+             // A script beside many unrelated projects: the build must not
+             // fail, whatever the size of its directory.
+             for (int i = 0; i < 20100; ++i) {
+                 fs::create_directories(f.src /
+                                        ("p" + std::to_string(i / 100)) /
+                                        ("d" + std::to_string(i % 100)));
+             }
+             for (auto &c : module_compilers()) {
+                 auto iface = f.file("h.cppm", "export module h;\n"
+                                               "export int h(){return 14;}\n");
+                 auto user = f.file("h.cpp", "import h;\nint main(){return "
+                                             "h();}\n");
+                 Args flags{"--modules", "--cache=strict", "--source",
+                            iface.string()};
+                 f.script(c, flags, user, 14);
+                 f.script(c, flags, user, 14);
+             }
+         }},
+
         {"interruption_publishes_nothing", [](Fixture &f) {
              auto wrapper = f.root / "tool/bin/cxx";
              fs::create_directories(wrapper.parent_path());
@@ -963,6 +984,10 @@ int main(int argc, char **argv) {
 
     int failures = 0;
     int skips = 0;
+    const std::string filter = argc == 3 ? argv[2] : "";
+    std::erase_if(tests, [&](const Test &t) {
+        return t.first.find(filter) == std::string::npos;
+    });
     for (auto &[name, test] : tests) {
         std::cout << name << " ... " << std::flush;
         try {

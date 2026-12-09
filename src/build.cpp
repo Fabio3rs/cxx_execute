@@ -555,7 +555,14 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             // the compilation is not mistaken for the one used).
             Strings roots = compiler_.include_roots;
             roots.push_back(unit.source.parent_path().string());
-            manifest.add_directories(roots, cache_.root);
+            try {
+                manifest.add_directories(roots, cache_.root);
+            } catch (const Error &e) {
+                // Unobservable search namespaces make the unit uncacheable,
+                // not the build impossible.
+                cacheable = false;
+                reason = e.what();
+            }
         }
 
         CompilerInvocation invocation{
@@ -613,8 +620,9 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                     continue;
                 }
                 manifest.add_file(path, &contents);
-                if (strict && !observed.contains(link_fingerprint(
-                                  cxx::absolute(path).parent_path()))) {
+                if (strict && cacheable &&
+                    !observed.contains(
+                        link_fingerprint(cxx::absolute(path).parent_path()))) {
                     cacheable = false;
                     reason =
                         "header outside observed search directories: " + path;
