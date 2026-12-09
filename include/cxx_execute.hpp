@@ -303,8 +303,8 @@ class Manifest {
     // empty. recorded: the metadata captured when the observation was made
     // (made after the step ended). Otherwise each file is examined again
     // now, and a change since the observation counts as well.
-    std::string changed_in(const InputWindow &window,
-                           const fs::path &excluded, bool recorded) const;
+    std::string changed_in(const InputWindow &window, const fs::path &excluded,
+                           bool recorded) const;
 
   private:
     std::vector<FileRecord> files_;

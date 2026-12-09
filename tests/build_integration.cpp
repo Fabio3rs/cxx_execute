@@ -18,9 +18,9 @@ struct Skip : std::runtime_error {
 };
 
 std::string exe;
-Args compilers;          // g++ and clang++ found in PATH
-std::string gcc_modules; // a GCC with P1689 scanning (14+)
-std::string clang_modules; // clang++ with a matching clang-scan-deps
+Args compilers;              // g++ and clang++ found in PATH
+std::string gcc_modules;     // a GCC with P1689 scanning (14+)
+std::string clang_modules;   // clang++ with a matching clang-scan-deps
 bool libcxx_modules = false; // clang_modules can build import std
 
 struct Fixture {
@@ -48,23 +48,24 @@ struct Fixture {
             e[k] = v;
         }
         auto r = run(cmd, e, src, input);
-        require(r.code == code, "Expected exit " + std::to_string(code) +
-                                    ", got " + std::to_string(r.code) +
-                                    "\ncommand:" + [&] {
-                                        std::string s;
-                                        for (auto &a : cmd) {
-                                            s += " " + a;
-                                        }
-                                        return s;
-                                    }() + "\nstdout:\n" + r.out +
-                                    "\nstderr:\n" + r.err);
+        require(
+            r.code == code, "Expected exit " + std::to_string(code) + ", got " +
+                                std::to_string(r.code) + "\ncommand:" +
+                                [&] {
+                                    std::string s;
+                                    for (auto &a : cmd) {
+                                        s += " " + a;
+                                    }
+                                    return s;
+                                }() +
+                                "\nstdout:\n" + r.out + "\nstderr:\n" + r.err);
         return r;
     }
 
     // cxx_execute --compiler c --no-pch --verbose <flags> script <args>
-    Result script(const std::string &compiler, Args flags,
-                  const fs::path &path, int code, Args args = {},
-                  Env overrides = {}, const std::string &input = "") {
+    Result script(const std::string &compiler, Args flags, const fs::path &path,
+                  int code, Args args = {}, Env overrides = {},
+                  const std::string &input = "") {
         Args cmd{"--compiler", compiler, "--no-pch", "--verbose"};
         cmd.insert(cmd.end(), flags.begin(), flags.end());
         cmd.push_back(path.string());
@@ -233,8 +234,8 @@ int main(int argc, char **argv) {
             auto manifest = run({clang, "-stdlib=libc++",
                                  "-print-library-module-manifest-path"});
             auto path = trimmed(manifest.out);
-            libcxx_modules = manifest.code == 0 && path.starts_with('/') &&
-                             fs::exists(path);
+            libcxx_modules =
+                manifest.code == 0 && path.starts_with('/') && fs::exists(path);
         } else if (require_scanners) {
             std::cerr << "no clang-scan-deps matching " << clang << "\n";
             return 1;
@@ -263,12 +264,12 @@ int main(int argc, char **argv) {
          [](Fixture &f) {
              auto p = f.file("p.cpp", "int main(){}\n");
              auto &c = compilers[0];
-             contains(f.cli({"--modules", "--no-dependency-tracking", p}, 2)
-                          .err,
-                      "modules = true requires dependency_tracking");
-             contains(f.cli({"--auto-link", "--no-dependency-tracking", p}, 2)
-                          .err,
-                      "auto_link = true requires dependency_tracking");
+             contains(
+                 f.cli({"--modules", "--no-dependency-tracking", p}, 2).err,
+                 "modules = true requires dependency_tracking");
+             contains(
+                 f.cli({"--auto-link", "--no-dependency-tracking", p}, 2).err,
+                 "auto_link = true requires dependency_tracking");
              contains(f.cli({"--modules", "--pch-default", p}, 2).err,
                       "modules cannot be combined with a PCH");
              contains(f.cli({"--static", p}, 2).err,
@@ -304,10 +305,9 @@ int main(int argc, char **argv) {
                                       "int main(){return V;}\n");
              f.file("v.hpp", "#define V 3\n");
              for (auto &c : compilers) {
-                 for (const Args &flags :
-                      std::vector<Args>{{"--rebuild"},
-                                        {"--rebuild",
-                                         "--no-dependency-tracking"}}) {
+                 for (const Args &flags : std::vector<Args>{
+                          {"--rebuild"},
+                          {"--rebuild", "--no-dependency-tracking"}}) {
                      auto r = f.script(c, flags, p, 3);
                      contains(r.err, "Build plan: CompileAndLink -> Execute");
                      excludes(r.err, "Scan");
@@ -335,14 +335,12 @@ int main(int argc, char **argv) {
                  // Strict revalidation sees the header; the scan is redone
                  // (its cached result is invalid) and the build too.
                  write(h, "#define V 5\n");
-                 auto strict =
-                     f.script(c, {"--dependency-tracking", "--cache=strict"},
-                              p, 5);
+                 auto strict = f.script(
+                     c, {"--dependency-tracking", "--cache=strict"}, p, 5);
                  excludes(strict.err, "Scan cache: HIT " + p.string());
                  // A missing include: the scan says so, the compiler fails.
-                 auto broken =
-                     f.file("broken.cpp", "#include \"absent.hpp\"\n"
-                                          "int main(){}\n");
+                 auto broken = f.file("broken.cpp", "#include \"absent.hpp\"\n"
+                                                    "int main(){}\n");
                  auto failed =
                      f.script(c, {"--dependency-tracking"}, broken, 1);
                  contains(failed.err, "missing: absent.hpp");
@@ -370,13 +368,14 @@ int main(int argc, char **argv) {
              f.script(c, {}, p, 42, {}, pkg.env);
              fs::remove(p.string() + ".cxx.conf");
              // An unknown module is an error, not a guess.
-             contains(f.script(c, {"--package=nonexistent"}, p, 2, {}, pkg.env)
-                          .err,
-                      "package resolution failed");
+             contains(
+                 f.script(c, {"--package=nonexistent"}, p, 2, {}, pkg.env).err,
+                 "package resolution failed");
              // Without the package the link fails.
-             f.script(c, {"--cppflag=-I" +
-                          (pkg.prefix / "include/greet-1").string()},
-                      p, 1, {}, pkg.env);
+             f.script(
+                 c,
+                 {"--cppflag=-I" + (pkg.prefix / "include/greet-1").string()},
+                 p, 1, {}, pkg.env);
          }},
 
         {"auto_link_local_packages",
@@ -384,9 +383,9 @@ int main(int argc, char **argv) {
              auto &c = compilers[0];
              auto pkg = greet_package(f, c);
              // Found: the include directory is given, the library is not.
-             auto found = f.file("found.cpp",
-                                 "#include <greet/greet.h>\n"
-                                 "int main(){return greet_value();}\n");
+             auto found =
+                 f.file("found.cpp", "#include <greet/greet.h>\n"
+                                     "int main(){return greet_value();}\n");
              auto r = f.script(
                  c,
                  {"--auto-link",
@@ -457,7 +456,8 @@ int main(int argc, char **argv) {
                  auto r = f.script(c, {"--jobs=2"}, main, 8);
                  contains(r.err, "CompileObject -> Link -> Execute");
                  // Independent units: no dependency between their tasks.
-                 contains(r.err, "CompileObject " + (f.src / "twice.cpp").string() + "\n");
+                 contains(r.err, "CompileObject " +
+                                     (f.src / "twice.cpp").string() + "\n");
                  require(count(r.err, "Compiling ") == 3, r.err);
                  contains(f.script(c, {}, main, 8).err,
                           "HIT (external validation disabled)");
@@ -466,8 +466,8 @@ int main(int argc, char **argv) {
                  auto inc = f.script(c, {}, main, 4);
                  contains(inc.err, "Compiling " + half.string());
                  contains(inc.err, "Object cache: HIT " + main.string());
-                 contains(inc.err,
-                          "Object cache: HIT " + (f.src / "twice.cpp").string());
+                 contains(inc.err, "Object cache: HIT " +
+                                       (f.src / "twice.cpp").string());
                  require(count(inc.err, "Compiling ") == 1, inc.err);
                  write(half, "int half(int x){return x/2;}\n");
              }
@@ -538,10 +538,9 @@ int main(int argc, char **argv) {
                  write(impl, "module m;\nimport :detail;\n"
                              "int total(){return part()+detail();}\n");
              }
-             no_stray_files(f.src,
-                            {"main.cpp", "main.cpp.cxx.conf", "a.cppm",
-                             "b.cppm", "c.cppm", "m.cppm", "m-part.cppm",
-                             "m-detail.cppm", "m-impl.cpp"});
+             no_stray_files(f.src, {"main.cpp", "main.cpp.cxx.conf", "a.cppm",
+                                    "b.cppm", "c.cppm", "m.cppm", "m-part.cppm",
+                                    "m-detail.cppm", "m-impl.cpp"});
          }},
 
         {"gcc_interface_body_change_keeps_importers",
@@ -572,8 +571,7 @@ int main(int argc, char **argv) {
              auto b = f.file("b.cppm", "export module b;\nimport a;\n");
              auto cyc = f.file("cyc.cpp", "import a;\nint main(){}\n");
              auto hu = f.file("hu.cpp", "import <vector>;\nint main(){}\n");
-             auto plain_iface =
-                 f.file("iface.cppm", "export module iface;\n");
+             auto plain_iface = f.file("iface.cppm", "export module iface;\n");
              auto plain = f.file("plain.cpp", "int main(){}\n");
              for (auto &c : module_compilers()) {
                  contains(f.script(c, {"--modules"}, user, 2).err,
@@ -621,9 +619,9 @@ int main(int argc, char **argv) {
              contains(second.err, "Object cache: HIT ");
              contains(second.err, "std.cppm");
              // std.compat brings std with it.
-             auto compat = f.file("compat.cpp",
-                                  "import std.compat;\nint main(){"
-                                  "::printf(\"c\");}\n");
+             auto compat =
+                 f.file("compat.cpp", "import std.compat;\nint main(){"
+                                      "::printf(\"c\");}\n");
              require(f.script(clang_modules, flags, compat, 0).out == "c",
                      "std.compat");
          }},
@@ -635,8 +633,7 @@ int main(int argc, char **argv) {
              auto other = f.file("other.cpp", "int present(){return 1;}\n");
              for (auto &c : compilers) {
                  auto published = files(f.cache() / "binaries", ".bin").size();
-                 auto r =
-                     f.script(c, {"--source", other.string()}, main, 1);
+                 auto r = f.script(c, {"--source", other.string()}, main, 1);
                  contains(r.err, "link failed");
                  require(files(f.cache() / "binaries", ".bin").size() ==
                              published,
@@ -647,7 +644,8 @@ int main(int argc, char **argv) {
                  auto err = f.script(c, {"--source", other.string()}, main, 1);
                  contains(err.err, "compilation failed");
                  write(other, "int missing(){return 5;}\n");
-                 auto fixed = f.script(c, {"--source", other.string()}, main, 5);
+                 auto fixed =
+                     f.script(c, {"--source", other.string()}, main, 5);
                  contains(fixed.err, "Object cache: HIT " + main.string());
                  write(other, "int present(){return 1;}\n");
              }
@@ -730,11 +728,11 @@ int main(int argc, char **argv) {
                              std::to_string(r.code) + "\n" + r.err);
              }
              require(files(f.cache() / "temporary").empty() ||
-                         std::ranges::all_of(
-                             files(f.cache() / "temporary"),
-                             [](const fs::path &p) {
-                                 return p.filename() == ".lease";
-                             }),
+                         std::ranges::all_of(files(f.cache() / "temporary"),
+                                             [](const fs::path &p) {
+                                                 return p.filename() ==
+                                                        ".lease";
+                                             }),
                      "temporaries left");
          }},
 
@@ -755,9 +753,9 @@ int main(int argc, char **argv) {
              // Never anything that is not a store.
              fs::create_directories(f.src / ".cxxexecute");
              write(f.src / ".cxxexecute/mine", "user data");
-             contains(f.cli({"cache", "clean-workspace", f.src.string()}, 2)
-                          .err,
-                      "not a cxx_execute workspace store");
+             contains(
+                 f.cli({"cache", "clean-workspace", f.src.string()}, 2).err,
+                 "not a cxx_execute workspace store");
              require(fs::exists(f.src / ".cxxexecute/mine"), "user data lost");
          }},
 
@@ -770,8 +768,9 @@ int main(int argc, char **argv) {
              auto main = f.file("main.cpp", "int v();\nint main(){return v();}"
                                             "\n");
              auto other = f.file("v.cpp", "int v(){return 0;}\n");
-             Args flags{"--compiler", compilers[0], "--no-pch",
-                        "--artifacts=workspace", "--auto-link", "--source",
+             Args flags{"--compiler",  compilers[0],
+                        "--no-pch",    "--artifacts=workspace",
+                        "--auto-link", "--source",
                         other.string()};
              if (!gcc_modules.empty() || !clang_modules.empty()) {
                  flags[1] = gcc_modules.empty() ? clang_modules : gcc_modules;
@@ -783,8 +782,8 @@ int main(int argc, char **argv) {
              // The same working directory (part of every key).
              require(run(first, f.env, f.src).code == 0, "first run");
              auto trace = f.root / "trace.log";
-             Args traced{tracer, "-f", "-e", "trace=%file,%process", "-o",
-                         trace.string(), exe, "--verbose"};
+             Args traced{tracer, "-f",           "-e", "trace=%file,%process",
+                         "-o",   trace.string(), exe,  "--verbose"};
              append(traced, flags);
              traced.push_back(main.string());
              auto r = run(traced, f.env, f.src);
@@ -821,10 +820,10 @@ int main(int argc, char **argv) {
                              r.out == main.string() + "|2|a b|input",
                          r.out);
                  contains(r.err, "err");
-                 auto killed = run({exe, "--compiler", c, "--no-pch",
-                                    "--source", other.string(),
-                                    main.string(), "x", "y"},
-                                   f.env, f.src, "\n");
+                 auto killed =
+                     run({exe, "--compiler", c, "--no-pch", "--source",
+                          other.string(), main.string(), "x", "y"},
+                         f.env, f.src, "\n");
                  // The launcher execs the program: its signal is the
                  // child's own (no shell maps it to 128 + n).
                  require(killed.code == -SIGTERM ||
@@ -873,8 +872,7 @@ int main(int argc, char **argv) {
              for (auto &c : compilers) {
                  for (bool tracking : {false, true}) {
                      for (bool workspace : {false, true}) {
-                         for (const auto *cache :
-                              {"source", "strict", "off"}) {
+                         for (const auto *cache : {"source", "strict", "off"}) {
                              Args flags{std::string("--cache=") + cache};
                              if (tracking) {
                                  flags.push_back("--dependency-tracking");
@@ -921,30 +919,30 @@ int main(int argc, char **argv) {
              }
          }},
 
-        {"interruption_publishes_nothing",
-         [](Fixture &f) {
+        {"interruption_publishes_nothing", [](Fixture &f) {
              auto wrapper = f.root / "tool/bin/cxx";
              fs::create_directories(wrapper.parent_path());
              auto marker = f.root / "started";
              auto source = f.root / "wrapper.cpp";
-             write(source,
-                   "#include <cstring>\n#include <fcntl.h>\n#include <unistd.h>\n"
-                   "int main(int argc,char** argv){bool unit=false;"
-                   "for(int i=1;i<argc;++i)unit|=std::strcmp(argv[i],"
-                   "\"cxx_execute_unit\")==0;"
-                   "if(unit){close(open(" +
-                       Json::quote(marker.string()) +
-                       ",O_WRONLY|O_CREAT,0600));sleep(30);}"
-                       "argv[0]=const_cast<char*>(" +
-                       Json::quote(compilers[0]) +
-                       ");execv(argv[0],argv);return 127;}\n");
+             write(
+                 source,
+                 "#include <cstring>\n#include <fcntl.h>\n#include <unistd.h>\n"
+                 "int main(int argc,char** argv){bool unit=false;"
+                 "for(int i=1;i<argc;++i)unit|=std::strcmp(argv[i],"
+                 "\"cxx_execute_unit\")==0;"
+                 "if(unit){close(open(" +
+                     Json::quote(marker.string()) +
+                     ",O_WRONLY|O_CREAT,0600));sleep(30);}"
+                     "argv[0]=const_cast<char*>(" +
+                     Json::quote(compilers[0]) +
+                     ");execv(argv[0],argv);return 127;}\n");
              checked({compilers[0], source.string(), "-o", wrapper.string()});
              auto main = f.file("main.cpp", "int v();\nint main(){return v();}"
                                             "\n");
              auto other = f.file("v.cpp", "int v(){return 0;}\n");
              Process child({exe, "--compiler", wrapper.string(), "--no-pch",
-                            "--artifacts=workspace", "--source",
-                            other.string(), main.string()},
+                            "--artifacts=workspace", "--source", other.string(),
+                            main.string()},
                            f.env);
              auto deadline = Clock::now() + 20s;
              while (!fs::exists(marker) && Clock::now() < deadline) {

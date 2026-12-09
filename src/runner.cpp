@@ -149,8 +149,8 @@ class Invocation {
     PackageResolver &resolver();
     void apply_packages(const Strings &modules);
     void scan_dependencies();
-    Strings found_header_packages(
-        const std::vector<DependencyScanResult> &results);
+    Strings
+    found_header_packages(const std::vector<DependencyScanResult> &results);
     // Stage 3.
     void plan_build();
     void order_module_units();
@@ -233,8 +233,9 @@ void Invocation::fast_lookup() {
         pack(o_.flags.ordered),
         pack(o_.flags.ld),
         pack(o_.flags.libs),
-        o_.pch ? (o_.pch_header.empty() ? "pch-default" : "pch:" + o_.pch_header)
-               : "no-pch",
+        o_.pch
+            ? (o_.pch_header.empty() ? "pch-default" : "pch:" + o_.pch_header)
+            : "no-pch",
         fs::current_path().string(),
         environment_identity()};
     if (auto policies = policy_fields(); !policies.empty()) {
@@ -528,10 +529,10 @@ void Invocation::scan_dependencies() {
     auto begin = Clock::now();
     // With modules enabled the module-aware backend is used whatever the
     // units look like (the lexical selection is only a hint).
-    const auto backend =
-        o_.modules ? (compiler_.family == "clang" ? ScanBackend::Clang
-                                                  : ScanBackend::Gcc)
-                   : ScanBackend::Auto;
+    const auto backend = o_.modules
+                             ? (compiler_.family == "clang" ? ScanBackend::Clang
+                                                            : ScanBackend::Gcc)
+                             : ScanBackend::Auto;
     Scanner scanner(o_, compiler_, cache_, log_, policy_);
     auto scan = [&](const Strings &extra) {
         std::vector<ScanRequest> requests;
@@ -733,11 +734,11 @@ void Invocation::plan_build() {
         previous = plan_.add(TaskKind::Scan, joined(names));
     }
     if (!linked_packages_.empty() || o_.auto_link) {
-        previous = plan_.add(TaskKind::Resolve,
-                             linked_packages_.empty()
-                                 ? "(no package)"
-                                 : joined(linked_packages_),
-                             after_previous());
+        previous =
+            plan_.add(TaskKind::Resolve,
+                      linked_packages_.empty() ? "(no package)"
+                                               : joined(linked_packages_),
+                      after_previous());
     }
 
     const bool uses_modules = std::ranges::any_of(units_, [](const auto &u) {
@@ -768,15 +769,14 @@ void Invocation::plan_build() {
                 }
             }
             const bool provides = !u.provides.empty();
-            auto task = plan_.add(
-                provides ? TaskKind::BuildModule : TaskKind::CompileObject,
-                u.display, after);
+            auto task = plan_.add(provides ? TaskKind::BuildModule
+                                           : TaskKind::CompileObject,
+                                  u.display, after);
             for (const auto &p : u.provides) {
                 provider_task.emplace(p, task);
                 plan_.artifacts.push_back("module " + p);
             }
-            plan_.artifacts.push_back("object " +
-                                      u.source.filename().string());
+            plan_.artifacts.push_back("object " + u.source.filename().string());
             objects.push_back(task);
         }
         last = plan_.add(TaskKind::Link, o_.script, objects);
@@ -1070,8 +1070,7 @@ int Invocation::build_single() {
                 bool refreshed = false;
                 if (o.validate_external_dependencies &&
                     (!manifest.valid(reason, refreshed, policy) ||
-                     !manifest.changed_in(window, cache.root, false)
-                          .empty())) {
+                     !manifest.changed_in(window, cache.root, false).empty())) {
                     if (attempt != 0U) {
                         throw Error(
                             "inputs changed repeatedly during compilation", 1);
@@ -1100,8 +1099,8 @@ int Invocation::build_single() {
         if (o.compile_commands) {
             // The script as clangd sees it: its "#!" line is not C++ to a
             // compiler reading the file itself (see README).
-            CompileCommand command{fs::current_path().string(),
-                                   script.string(), compiler.command};
+            CompileCommand command{fs::current_path().string(), script.string(),
+                                   compiler.command};
             append(command.arguments, consuming_flags(compiler, pch));
             append(command.arguments, pch.use_flags);
             append(command.arguments, {"-c", script.string()});

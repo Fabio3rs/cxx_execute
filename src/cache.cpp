@@ -1,9 +1,9 @@
 #include "internal.hpp"
 #include <algorithm>
-#include <optional>
 #include <cerrno>
 #include <fcntl.h>
 #include <iostream>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -154,8 +154,13 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     const auto store = ArtifactStore::global(*this);
     for (auto &stored : store.stored()) {
         total += stored.size;
-        entries.push_back({stored.metadata, stored.lock_name, stored.size,
-                           stored.time, false, {}, std::move(stored)});
+        entries.push_back({stored.metadata,
+                           stored.lock_name,
+                           stored.size,
+                           stored.time,
+                           false,
+                           {},
+                           std::move(stored)});
     }
 
     std::ranges::sort(

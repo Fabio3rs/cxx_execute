@@ -1,9 +1,9 @@
 #include "cxx_execute.hpp"
 #include <charconv>
-#include <optional>
-#include <tuple>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <tuple>
 
 namespace cxx {
 namespace {
@@ -407,8 +407,7 @@ Options options(int argc, char **argv) {
                 }
                 cli_sources.push_back(cxx::absolute(source).string());
             } else if (name == "--artifacts") {
-                cli_policies.workspace_artifacts =
-                    artifacts_placement(value());
+                cli_policies.workspace_artifacts = artifacts_placement(value());
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -532,8 +531,7 @@ Options options(int argc, char **argv) {
          {std::pair{&policies.tracking, &cli_policies.tracking},
           std::pair{&policies.auto_link, &cli_policies.auto_link},
           std::pair{&policies.modules, &cli_policies.modules},
-          std::pair{&policies.compile_commands,
-                    &cli_policies.compile_commands},
+          std::pair{&policies.compile_commands, &cli_policies.compile_commands},
           std::pair{&policies.workspace_artifacts,
                     &cli_policies.workspace_artifacts}}) {
         if (cli_setting->has_value()) {

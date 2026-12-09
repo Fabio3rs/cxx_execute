@@ -246,17 +246,16 @@ fs::path lease_path(const fs::path &root, const std::string &entry) {
 }
 } // namespace
 
-ArtifactLease ArtifactStore::publish(
-    Artifact &artifact, const std::function<void(const fs::path &)> &produce) {
+ArtifactLease
+ArtifactStore::publish(Artifact &artifact,
+                       const std::function<void(const fs::path &)> &produce) {
     ensure();
     ArtifactLease lease;
     // Shared: publications and leases proceed concurrently; remove()
     // excludes them.
-    lease.store =
-        std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
     lease.entry = std::make_unique<Lock>(
-        lease_path(root_, entry_name(artifact.kind, artifact.identity)),
-        false);
+        lease_path(root_, entry_name(artifact.kind, artifact.identity)), false);
     Lock lock(lock_path(artifact));
 
     const auto destination = path_of(artifact);
@@ -314,8 +313,7 @@ ArtifactStore::acquire(ArtifactKind kind, const std::string &toolchain,
         return std::nullopt;
     }
     ArtifactLease lease;
-    lease.store =
-        std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
     lease.entry = std::make_unique<Lock>(
         lease_path(root_, entry_name(kind, identity)), false);
     auto found = lookup(kind, toolchain, identity, policy);

@@ -53,8 +53,8 @@ std::string BuildPlan::describe() const {
     }
     for (std::size_t i = 0; i < tasks.size(); ++i) {
         const auto &t = tasks[i];
-        out += "\n  [" + std::to_string(i) + "] " +
-               std::string(task_name(t.kind));
+        out +=
+            "\n  [" + std::to_string(i) + "] " + std::string(task_name(t.kind));
         if (!t.subject.empty()) {
             out += " " + t.subject;
         }
@@ -204,8 +204,7 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler) {
         // libc++'s module sources use reserved module names and include
         // their own headers.
         unit.extra_flags = {"-Wno-reserved-module-identifier"};
-        if (const auto *local = m.find("local-arguments");
-            local != nullptr) {
+        if (const auto *local = m.find("local-arguments"); local != nullptr) {
             if (const auto *dirs = local->find("system-include-directories");
                 dirs != nullptr && dirs->is_array()) {
                 for (const auto &d : dirs->array()) {
@@ -443,8 +442,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             state.input = unit.source;
         }
         const bool interface = !unit.provides.empty();
-        const std::string language =
-            interface && clang ? "c++-module" : "c++";
+        const std::string language = interface && clang ? "c++-module" : "c++";
         Strings flags = unit_flags(unit);
         append(flags, module_flags(unit));
         append(flags, {"-x", language});
@@ -462,9 +460,8 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             artifact_identity(ArtifactKind::ObjectFile, compiler_.identity,
                               flags, input_key, requires_modules);
         const auto bmi_id =
-            artifact_identity(ArtifactKind::ModuleInterface,
-                              compiler_.identity, flags, input_key,
-                              requires_modules);
+            artifact_identity(ArtifactKind::ModuleInterface, compiler_.identity,
+                              flags, input_key, requires_modules);
 
         // Arguments that name module interfaces of this build.
         Strings module_arguments;
@@ -490,9 +487,9 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             if (!compiler_.cacheable || options_.rebuild) {
                 return false;
             }
-            auto object = store.acquire(ArtifactKind::ObjectFile,
-                                        compiler_.identity, object_id,
-                                        unit_policy);
+            auto object =
+                store.acquire(ArtifactKind::ObjectFile, compiler_.identity,
+                              object_id, unit_policy);
             if (!object) {
                 return false;
             }
@@ -536,8 +533,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         }
 
         const auto object_out = dir / "object.o";
-        const auto bmi_out =
-            dir / (clang ? "interface.pcm" : "interface.gcm");
+        const auto bmi_out = dir / (clang ? "interface.pcm" : "interface.gcm");
         const auto depfile = dir / "unit.d";
         if (!mapper.empty()) {
             std::string lines;
@@ -574,8 +570,9 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         if (interface && clang) {
             invocation.flags.push_back("-fmodule-output=" + bmi_out.string());
         }
-        log_.message(std::string(interface ? "Building module " : "Compiling ") +
-                     unit.display);
+        log_.message(
+            std::string(interface ? "Building module " : "Compiling ") +
+            unit.display);
         const auto window = InputWindow::open();
         // GCC writes its build time into a CMI unless SOURCE_DATE_EPOCH is
         // set: fixed, identical interfaces are identical files (importers
@@ -607,21 +604,20 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             }
             const auto observed = observed_directories(manifest);
             std::string contents;
-            for (const auto &path : unit_dependencies(
-                     depfile, options_.modules && !clang)) {
+            for (const auto &path :
+                 unit_dependencies(depfile, options_.modules && !clang)) {
                 // Module interfaces of this build (identified by digest)
                 // and GCC's module targets ("m.c++-module") are not inputs.
                 if (within(path, cache_.root) || within(path, store.root()) ||
-                    within(path, store_.root()) ||
-                    !fs::is_regular_file(path)) {
+                    within(path, store_.root()) || !fs::is_regular_file(path)) {
                     continue;
                 }
                 manifest.add_file(path, &contents);
                 if (strict && !observed.contains(link_fingerprint(
                                   cxx::absolute(path).parent_path()))) {
                     cacheable = false;
-                    reason = "header outside observed search directories: " +
-                             path;
+                    reason =
+                        "header outside observed search directories: " + path;
                 }
                 if (!hazards.found()) {
                     hazards.add(contents,
@@ -726,7 +722,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             link_flags.push_back(f);
         }
     }
-    CompilerInvocation invocation{compiler_.command, link_flags, {}, {},
+    CompilerInvocation invocation{compiler_.command, link_flags,       {}, {},
                                   options_.flags.ld, linked.executable};
     for (const auto &s : states) {
         invocation.inputs.push_back(s.object.string());
@@ -749,7 +745,8 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
     const auto global_root = ArtifactStore::global(cache_).root();
     for (const auto &s : states) {
         for (const auto &f : s.inputs.files()) {
-            if (!within(f.path, cache_.root) && !within(f.path, store_.root())) {
+            if (!within(f.path, cache_.root) &&
+                !within(f.path, store_.root())) {
                 linked.manifest.add_record(f);
             }
         }

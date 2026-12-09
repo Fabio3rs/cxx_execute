@@ -496,8 +496,7 @@ std::string Scanner::cache_identity(const ScanRequest &request,
               // The request too: an automatic selection can move to a
               // module backend that an explicit legacy request does not.
               byte(request.backend), byte(backend), scanner,
-              cxx::absolute(request.source).string(),
-              pack(flags_for(request)),
+              cxx::absolute(request.source).string(), pack(flags_for(request)),
               options_.pch
                   ? (options_.pch_header.empty() ? "pch:" + hash(default_pch)
                                                  : "pch:" + options_.pch_header)
@@ -594,8 +593,8 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
             artifact.inputs.add_directories(roots, cache_.root);
             // Recorded after the scan: a stamp inside the window means the
             // scanner may have read another version than the one recorded.
-            if (auto changed =
-                    artifact.inputs.changed_in(pending.window, cache_.root, true);
+            if (auto changed = artifact.inputs.changed_in(pending.window,
+                                                          cache_.root, true);
                 !changed.empty()) {
                 result.status = ScanStatus::Inconclusive;
                 result.diagnostics.push_back(

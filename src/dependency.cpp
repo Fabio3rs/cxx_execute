@@ -413,8 +413,8 @@ InputWindow InputWindow::open() {
     timespec first{};
     ::clock_gettime(CLOCK_REALTIME_COARSE, &first);
     timespec now = first;
-    for (int i = 0; i < 1000 && now.tv_sec == first.tv_sec &&
-                    now.tv_nsec == first.tv_nsec;
+    for (int i = 0;
+         i < 1000 && now.tv_sec == first.tv_sec && now.tv_nsec == first.tv_nsec;
          ++i) {
         timespec pause{0, 100'000};
         ::nanosleep(&pause, nullptr);
@@ -680,8 +680,8 @@ void PreprocessingHazards::add(std::string_view contents, bool system,
     if (system) {
         return;
     }
-    for (std::string_view token : {"__has_include", "__has_embed", "#embed",
-                                   "%:embed", ".incbin"}) {
+    for (std::string_view token :
+         {"__has_include", "__has_embed", "#embed", "%:embed", ".incbin"}) {
         if (normalized.find(token) != std::string::npos) {
             reason_ = "opaque lookup (" + std::string(token) + ")" + where;
             return;
@@ -698,7 +698,8 @@ void PreprocessingHazards::add(std::string_view contents, bool system,
                 continue;
             }
             auto end = i;
-            while (end < normalized.size() && identifier_char(normalized[end])) {
+            while (end < normalized.size() &&
+                   identifier_char(normalized[end])) {
                 ++end;
             }
             auto identifier = std::string_view(normalized).substr(i, end - i);
