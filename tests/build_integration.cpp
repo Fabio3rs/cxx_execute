@@ -483,6 +483,39 @@ int main(int argc, char **argv) {
                      "objects not in the workspace store");
          }},
 
+        {"cache_policy_transitions",
+         [](Fixture &f) {
+             // Objects validated under --cache=source carry no lookup
+             // evidence: --cache=strict must not reuse them, while strict
+             // objects serve source runs.
+             auto a = f.src / "a", b = f.src / "b";
+             fs::create_directories(a);
+             fs::create_directories(b);
+             auto main = f.file("main.cpp", "#include <cfg.hpp>\nint other();\n"
+                                            "int main(){return value*10+"
+                                            "other();}\n");
+             auto other = f.file("other.cpp", "int other(){return 2;}\n");
+             for (auto &c : compilers) {
+                 fs::remove(a / "cfg.hpp");
+                 write(b / "cfg.hpp", "constexpr int value = 1;\n");
+                 Args flags{"--cppflag=-I" + a.string(),
+                            "--cppflag=-I" + b.string(), "--source",
+                            other.string()};
+                 f.script(c, with(flags, "--cache=source"), main, 12);
+                 // A header created earlier in the search path.
+                 write(a / "cfg.hpp", "constexpr int value = 3;\n");
+                 auto strict =
+                     f.script(c, with(flags, "--cache=strict"), main, 32);
+                 contains(strict.err, "Compiling " + main.string());
+                 // strict -> source: the strict objects are reused.
+                 remove_binaries(f.cache());
+                 auto source =
+                     f.script(c, with(flags, "--cache=source"), main, 32);
+                 contains(source.err, "Object cache: HIT " + main.string());
+                 contains(source.err, "Object cache: HIT " + other.string());
+             }
+         }},
+
         {"named_modules_partitions_and_chains",
          [&](Fixture &f) {
              // c <- b <- a (a chain), m with an interface partition, an

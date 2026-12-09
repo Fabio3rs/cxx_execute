@@ -306,7 +306,8 @@ ArtifactStore::publish(Artifact &artifact,
 std::optional<ArtifactLease>
 ArtifactStore::acquire(ArtifactKind kind, const std::string &toolchain,
                        const std::string &identity,
-                       const ExecutionPolicy &policy) const {
+                       const ExecutionPolicy &policy,
+                       ValidationPolicy required) const {
     struct stat s{};
     if (::lstat((root_ / "locks").c_str(), &s) != 0 || !S_ISDIR(s.st_mode) ||
         s.st_uid != ::geteuid()) {
@@ -316,7 +317,7 @@ ArtifactStore::acquire(ArtifactKind kind, const std::string &toolchain,
     lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
     lease.entry = std::make_unique<Lock>(
         lease_path(root_, entry_name(kind, identity)), false);
-    auto found = lookup(kind, toolchain, identity, policy);
+    auto found = lookup(kind, toolchain, identity, policy, required);
     if (!found) {
         return std::nullopt;
     }
@@ -386,10 +387,11 @@ bool ArtifactStore::evict(const StoredArtifact &entry) const {
     return !ec;
 }
 
-std::optional<Artifact>
-ArtifactStore::lookup(ArtifactKind kind, const std::string &toolchain,
-                      const std::string &identity,
-                      const ExecutionPolicy &policy) const {
+std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
+                                              const std::string &toolchain,
+                                              const std::string &identity,
+                                              const ExecutionPolicy &policy,
+                                              ValidationPolicy required) const {
     const auto metadata = metadata_path(kind, toolchain, identity);
     if (!safe_file(metadata)) {
         return std::nullopt;
@@ -399,7 +401,7 @@ ArtifactStore::lookup(ArtifactKind kind, const std::string &toolchain,
         std::string reason;
         bool refreshed = false;
         if (artifact.kind != kind || artifact.identity != identity ||
-            artifact.toolchain != toolchain ||
+            artifact.toolchain != toolchain || artifact.validation < required ||
             artifact.path != path_of(artifact) ||
             !artifact.inputs.contains_file(artifact.path.string()) ||
             !safe_file(artifact.path) ||

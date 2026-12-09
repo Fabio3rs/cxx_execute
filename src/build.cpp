@@ -421,6 +421,8 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
     // compiler_ is read by every unit: a bypass is applied after them.
     std::string bypass;
     const auto strict = options_.validate_external_dependencies;
+    const auto validation =
+        strict ? ValidationPolicy::External : ValidationPolicy::Direct;
     const auto unit_policy = ExecutionPolicy{1, 1};
 
     auto build_unit = [&](std::size_t i) {
@@ -489,14 +491,15 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             }
             auto object =
                 store.acquire(ArtifactKind::ObjectFile, compiler_.identity,
-                              object_id, unit_policy);
+                              object_id, unit_policy, validation);
             if (!object) {
                 return false;
             }
             std::optional<ArtifactLease> bmi;
             if (interface) {
                 bmi = store.acquire(ArtifactKind::ModuleInterface,
-                                    compiler_.identity, bmi_id, unit_policy);
+                                    compiler_.identity, bmi_id, unit_policy,
+                                    validation);
                 if (!bmi) {
                     return false;
                 }
@@ -682,8 +685,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             artifact.flags = flags;
             artifact.inputs = manifest;
             artifact.requires_artifacts = requires_modules;
-            artifact.validation =
-                strict ? ValidationPolicy::External : ValidationPolicy::Direct;
+            artifact.validation = validation;
             // A copy: the store may be on another filesystem (workspace).
             return store.publish(artifact, [&](const fs::path &out) {
                 fs::copy_file(produced, out);

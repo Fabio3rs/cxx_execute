@@ -615,17 +615,19 @@ class ArtifactStore {
     // The result leases the published artifact (ignored: released).
     ArtifactLease publish(Artifact &artifact,
                           const std::function<void(const fs::path &)> &produce);
-    // The stored artifact if its file and recorded inputs are still valid.
-    std::optional<Artifact> lookup(ArtifactKind kind,
-                                   const std::string &toolchain,
-                                   const std::string &identity,
-                                   const ExecutionPolicy &policy = {}) const;
+    // The stored artifact if its file and recorded inputs are still valid
+    // and it was validated at least as strictly as required: one recorded
+    // without lookup evidence (Direct) never serves an External request.
+    std::optional<Artifact>
+    lookup(ArtifactKind kind, const std::string &toolchain,
+           const std::string &identity, const ExecutionPolicy &policy = {},
+           ValidationPolicy required = ValidationPolicy::Direct) const;
     // lookup(), leased before validation: once returned, the artifact
     // stays until the lease ends. Never creates the store.
     std::optional<ArtifactLease>
     acquire(ArtifactKind kind, const std::string &toolchain,
-            const std::string &identity,
-            const ExecutionPolicy &policy = {}) const;
+            const std::string &identity, const ExecutionPolicy &policy = {},
+            ValidationPolicy required = ValidationPolicy::Direct) const;
     // Every published artifact, for eviction.
     std::vector<StoredArtifact> stored() const;
     // Removes one, unless it is being published or leased.

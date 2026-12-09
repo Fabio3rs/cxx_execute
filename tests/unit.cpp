@@ -557,6 +557,12 @@ int main() {
                     "artifact lookup");
             require(!store.lookup(ArtifactKind::ObjectFile, tc_b, id),
                     "lookup ignores the toolchain");
+            // Validation strength: Direct evidence never serves External.
+            require(!store.lookup(ArtifactKind::ObjectFile, tc_a, id, {},
+                                  ValidationPolicy::External) &&
+                        !store.acquire(ArtifactKind::ObjectFile, tc_a, id, {},
+                                       ValidationPolicy::External),
+                    "direct artifact served a strict lookup");
             require(Artifact::parse(object.serialize()).identity == id,
                     "artifact record round trip");
 
@@ -567,11 +573,15 @@ int main() {
             atomic_write(workspace / "input.hpp", "int x;\n");
             object.inputs = {};
             object.inputs.add_file(workspace / "input.hpp");
+            object.validation = ValidationPolicy::External;
             store.publish(object,
                           [](const fs::path &out) { write_file(out, "v2"); });
             require(
-                store.lookup(ArtifactKind::ObjectFile, tc_a, id).has_value(),
-                "republication");
+                store.lookup(ArtifactKind::ObjectFile, tc_a, id).has_value() &&
+                    store.lookup(ArtifactKind::ObjectFile, tc_a, id, {},
+                                 ValidationPolicy::External),
+                "republication (external evidence serves both)");
+            object.validation = ValidationPolicy::Direct;
             atomic_write(object.path, "tampered");
             require(!store.lookup(ArtifactKind::ObjectFile, tc_a, id),
                     "modified artifact accepted");

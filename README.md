@@ -140,7 +140,11 @@ contra ≈2 ms por hit nas medições deste projeto). A antiga chave
 `validate_external_dependencies = true|false` equivale a `cache = "strict"` ou
 `"source"`. Mudanças nas flags, na seleção de compilador/PCH, no cwd e no
 ambiente relevante à compilação alteram a chave em todos os modos. Argumentos
-do programa não alteram essa chave.
+do programa não alteram essa chave. Cada artefato intermediário (objeto,
+interface de módulo) guarda o nível de validação com que foi registrado: um
+artefato de `source`, sem as consultas de include observadas, nunca é
+reutilizado por `strict`, que o reconstrói; um de `strict` serve aos dois
+modos.
 
 | Variável | Uso |
 | --- | --- |
