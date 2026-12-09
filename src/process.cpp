@@ -1,5 +1,5 @@
-#include <algorithm>
 #include "cxx_execute.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -22,8 +22,13 @@ constexpr unsigned kForwardedCount = 4;
 constexpr int kForwarded[kForwardedCount] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 constexpr std::size_t kMaxTrackedPgids = 256;
 
-volatile sig_atomic_t interrupted = 0;
-std::array<volatile sig_atomic_t, kMaxTrackedPgids> active_pgids{};
+// Read and written by every thread that runs processes (the build
+// scheduler's workers too) and by the signal handler: lock-free atomics,
+// which are both race-free and async-signal-safe.
+std::atomic<int> interrupted{0};
+std::array<std::atomic<pid_t>, kMaxTrackedPgids> active_pgids{};
+static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<pid_t>::is_always_lock_free);
 bool signals_installed = false;
 struct sigaction original_actions[kForwardedCount]{};
 sigset_t original_mask{};
@@ -31,9 +36,9 @@ sigset_t forwarded_mask{};
 std::mutex spawn_mutex;
 
 void signal_handler(int signal) {
-    interrupted = signal;
+    interrupted.store(signal);
     for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        pid_t pgid = active_pgids[i];
+        pid_t pgid = active_pgids[i].load();
         if (pgid > 0) {
             ::kill(-pgid, signal);
         }
@@ -52,8 +57,8 @@ void restore_signals() {
 
 void register_pgid(pid_t pid) {
     for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        if (active_pgids[i] == 0) {
-            active_pgids[i] = pid;
+        pid_t empty = 0;
+        if (active_pgids[i].compare_exchange_strong(empty, pid)) {
             return;
         }
     }
@@ -61,8 +66,8 @@ void register_pgid(pid_t pid) {
 
 void unregister_pgid(pid_t pid) {
     for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        if (active_pgids[i] == pid) {
-            active_pgids[i] = 0;
+        pid_t expected = pid;
+        if (active_pgids[i].compare_exchange_strong(expected, 0)) {
             return;
         }
     }
@@ -342,8 +347,8 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
         throw Error("posix_spawnp failed: " + std::string(std::strerror(rc)));
     }
 
-    if (interrupted != 0) {
-        ::kill(-pid, interrupted);
+    if (const int sig = interrupted.load(); sig != 0) {
+        ::kill(-pid, sig);
     }
 
     child.index = index;
@@ -358,8 +363,8 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
 } // namespace
 
 void check_interrupted() {
-    if (interrupted != 0) {
-        throw Error("interrupted", 128 + interrupted);
+    if (const int sig = interrupted.load(); sig != 0) {
+        throw Error("interrupted", 128 + sig);
     }
 }
 
@@ -426,7 +431,8 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
         }
 
         if (interrupted != 0 || cancel_all) {
-            const int sig = interrupted != 0 ? interrupted : SIGTERM;
+            const int caught = interrupted.load();
+            const int sig = caught != 0 ? caught : SIGTERM;
             terminate_active(sig);
             // Queued work never starts; counting it as complete is required
             // for the loop to finish once the active children are reaped.

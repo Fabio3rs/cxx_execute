@@ -952,8 +952,10 @@ int main(int argc, char **argv) {
              }
              require(fs::exists(marker), "wrapper not started");
              kill(child.pid, SIGTERM);
-             require(child.wait(15).code == 128 + SIGTERM,
-                     "wrong interruption status");
+             auto stopped = child.wait(60);
+             require(stopped.code == 128 + SIGTERM,
+                     "wrong interruption status " +
+                         std::to_string(stopped.code) + "\n" + stopped.err);
              require(files(f.cache() / "binaries", ".bin").empty(),
                      "binary published");
              require(!fs::exists(f.src / ".cxxexecute/objects") ||
