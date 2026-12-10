@@ -7,6 +7,7 @@
 // compilation database. Cases needing an absent tool are SKIPped with the
 // reason (CXX_EXECUTE_REQUIRE_SCANNERS=1 makes a missing scanner fatal).
 #include <algorithm>
+#include <fstream>
 #include <future>
 
 #include "../tools/script_support.hpp"
@@ -649,6 +650,63 @@ int main(int argc, char **argv) {
                  contains(f.script(gcc_modules, {"--modules"}, s, 2).err,
                           "import std");
              }
+         }},
+
+        {"scanner_identity_kept",
+         [](Fixture &f) {
+             // clang-scan-deps is identified once per toolchain, and again
+             // when a directory it was looked up in changes.
+             if (clang_modules.empty()) {
+                 throw Skip("Clang with a matching clang-scan-deps required");
+             }
+             f.file("m.cppm", "export module m;\nexport int m(){return 4;}\n");
+             auto main = f.file("main.cpp", "import m;\n"
+                                            "int main(){return m();}\n");
+             write(main.string() + ".cxx.conf",
+                   "modules = true\nsources = [\"m.cppm\"]\n");
+             auto bin = f.root / "bin";
+             fs::create_directories(bin);
+             Env e{{"PATH", bin.string() + ":" + f.env["PATH"]}};
+             // "Scanner: <path> (<version>) (identity HIT|MISS)"
+             contains(f.script(clang_modules, {}, main, 4, {}, e).err,
+                      ") (identity MISS)");
+             auto hit = f.script(clang_modules, {"--rebuild"}, main, 4, {}, e);
+             contains(hit.err, "clang-scan-deps");
+             contains(hit.err, ") (identity HIT)");
+             require(!hit.err.contains("Scanner identity MISS"), hit.err);
+             write(bin / "unrelated", "");
+             auto again =
+                 f.script(clang_modules, {"--rebuild"}, main, 4, {}, e);
+             contains(again.err, "Scanner identity MISS: search directory "
+                                 "changed: " +
+                                     bin.string());
+
+             // The scanner itself changes (here, a wrapper beside a link to
+             // the driver, found first): identified again.
+             auto tc = f.root / "toolchain";
+             fs::create_directories(tc);
+             fs::create_symlink(fs::canonical(clang_modules), tc / "clang++");
+             auto real =
+                 fs::canonical(clang_modules).parent_path() / "clang-scan-deps";
+             if (!fs::exists(real)) {
+                 return; // the matching scanner is elsewhere on PATH
+             }
+             auto wrapper = tc / "clang-scan-deps";
+             write(wrapper, "#!/bin/sh\nexec '" + real.string() + "' \"$@\"\n");
+             fs::permissions(wrapper, fs::perms::owner_all);
+             auto linked = (tc / "clang++").string();
+             auto own = f.script(linked, {}, main, 4, {}, e);
+             contains(own.err, "Scanner: " + wrapper.string());
+             contains(f.script(linked, {"--rebuild"}, main, 4, {}, e).err,
+                      ") (identity HIT)");
+             {
+                 // In place: the directory is unchanged.
+                 std::ofstream out(wrapper, std::ios::app);
+                 out << "# second\n";
+             }
+             contains(f.script(linked, {"--rebuild"}, main, 4, {}, e).err,
+                      "Scanner identity MISS: search directory changed: " +
+                          wrapper.string());
          }},
 
         {"import_std_with_libcxx",

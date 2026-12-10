@@ -296,6 +296,7 @@ enum Probe : std::size_t {
     Specs,
     ClangConfig,
     PchContentValidation,
+    LibraryModules,
     ProbeCount
 };
 
@@ -386,13 +387,14 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             auto m = Manifest::parse(read_file(meta));
             std::string reason;
             bool refreshed = false;
-            if (m.extra.size() == 6 && m.valid(reason, refreshed, policy)) {
+            if (m.extra.size() == 7 && m.valid(reason, refreshed, policy)) {
                 c.family = m.extra[0];
                 c.identity = m.extra[1];
                 c.include_roots = unpack(m.extra[2]);
                 c.library_roots = unpack(m.extra[3]);
                 c.compile_flags = unpack(m.extra[4]);
                 c.capabilities = CompilerCapabilities::decode(m.extra[5]);
+                c.std_module_manifest = m.extra[6];
                 if (refreshed) {
                     atomic_write(meta, m.serialize());
                 }
@@ -500,6 +502,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         });
     }
 
+    // Where libc++ installed its module sources (import std); read only by
+    // Clang, but the family is not known yet.
+    specs[LibraryModules] =
+        spec({"-stdlib=libc++", "-print-library-module-manifest-path"}, false);
     specs[PchContentValidation] =
         spec({"-fpch-validate-input-files-content", "-fsyntax-only", "-x",
               "c++", "/dev/null"},
@@ -548,6 +554,14 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     }
 
     Strings files;
+    if (c.family == "clang" && results[LibraryModules].code == 0) {
+        c.std_module_manifest = trim(results[LibraryModules].output);
+        // A change of the manifest is a change of the toolchain.
+        if (c.std_module_manifest.starts_with('/') &&
+            fs::is_regular_file(c.std_module_manifest)) {
+            files.push_back(c.std_module_manifest);
+        }
+    }
     if (c.family == "gcc") {
         auto path = trim(results[Specs].output);
         if (results[Specs].code == 0 && fs::is_regular_file(path)) {
@@ -704,6 +718,16 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             c.toolchain.add_directory(trim(line.substr(9)));
         }
     }
+    if (c.family == "clang" && !c.std_module_manifest.empty() &&
+        !c.std_module_manifest.starts_with('/')) {
+        // Not installed: libc++'s modules installed later (in a library
+        // directory) are a change of the toolchain.
+        for (const auto &directory : c.library_roots) {
+            if (fs::path(directory).is_absolute()) {
+                c.toolchain.add_directory(directory);
+            }
+        }
+    }
     for (const auto &p : paths(env("PATH"))) {
         c.toolchain.add_directory(p.empty() ? "." : p);
     }
@@ -842,7 +866,8 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
                          pack(c.include_roots),
                          pack(c.library_roots),
                          pack(c.compile_flags),
-                         c.capabilities.encode()};
+                         c.capabilities.encode(),
+                         c.std_module_manifest};
     if (c.cacheable) {
         atomic_write(meta, c.toolchain.serialize());
     }

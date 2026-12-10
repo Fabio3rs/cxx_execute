@@ -175,15 +175,14 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
               "--cxxflag=-stdlib=libc++ (libstdc++ installs none)";
         return out;
     }
-    Strings args = compiler.command;
-    append(args, {"-stdlib=libc++", "-print-library-module-manifest-path"});
-    auto r = process(ProcessSpec{args, {}, false});
-    auto manifest = trim(r.output);
-    if (r.code != 0 || manifest.empty() || manifest.front() != '/') {
+    // Asked once, with the toolchain's identity.
+    const auto &manifest = compiler.std_module_manifest;
+    if (manifest.empty() || manifest.front() != '/') {
         why = "the compiler names no libc++.modules.json (" +
-              std::string(r.code != 0 ? "-print-library-module-manifest-path "
-                                        "is not supported"
-                                      : "not installed: " + manifest) +
+              std::string(manifest.empty()
+                              ? "-print-library-module-manifest-path "
+                                "is not supported"
+                              : "not installed: " + manifest) +
               "); install libc++'s modules for this Clang";
         return out;
     }

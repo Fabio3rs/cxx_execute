@@ -795,17 +795,13 @@ int main() {
             struct stat st{};
             if (::stat(installed.c_str(), &st) == 0 && st.st_uid == 0) {
                 TempDir temporary(fs::temp_directory_path());
-                auto fake = temporary.path / "clang++";
-                auto prints = [&](const std::string &line) {
-                    fs::remove(fake);
-                    write_file(fake, "#!/bin/sh\necho '" + line + "'\n");
-                    ::chmod(fake.c_str(), 0700);
-                };
-                prints(installed.string());
                 Compiler compiler;
                 compiler.family = "clang";
-                compiler.command = {fake.string()};
+                compiler.command = {"clang++"};
                 compiler.compile_flags = {"-stdlib=libc++"};
+                // As -print-library-module-manifest-path printed it, during
+                // the toolchain's discovery.
+                compiler.std_module_manifest = installed.string();
                 std::string why;
                 auto units = standard_library_modules(compiler, why);
                 require(units.size() == 2 && why.empty() &&
@@ -817,16 +813,19 @@ int main() {
                 auto manifest = temporary.path / "libc++.modules.json";
                 write_file(manifest, read_file(installed));
                 ::chmod(manifest.c_str(), 0666);
-                prints(manifest.string());
+                compiler.std_module_manifest = manifest.string();
                 require(standard_library_modules(compiler, why).empty() &&
                             why.find("not a trusted toolchain file") !=
                                 std::string::npos,
                         "untrusted module manifest: " + why);
-                prints("<NOT PRESENT>");
+                compiler.std_module_manifest = "<NOT PRESENT>";
                 require(standard_library_modules(compiler, why).empty() &&
-                            why.find("libc++.modules.json") !=
-                                std::string::npos,
+                            why.find("not installed") != std::string::npos,
                         "missing module manifest: " + why);
+                compiler.std_module_manifest.clear();
+                require(standard_library_modules(compiler, why).empty() &&
+                            why.find("not supported") != std::string::npos,
+                        "unsupported option: " + why);
                 compiler.compile_flags = {};
                 require(standard_library_modules(compiler, why).empty() &&
                             why.find("-stdlib=libc++") != std::string::npos,

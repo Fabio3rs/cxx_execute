@@ -546,3 +546,36 @@ Hipótese descartada: guardar também as sondagens independentes das flags
 (`--version`, `-dumpmachine`, `specs`, configuração do Clang). Elas rodam em
 paralelo com as dependentes, que formam o caminho crítico; o ganho de parede
 seria próximo de zero.
+
+# Passo 3.3: identidade do `clang-scan-deps` e manifesto da libc++ guardados — 09/12/2026
+
+A cada execução que consultava resultados de scan com Clang, o launcher
+identificava o `clang-scan-deps` (`clang++ --version` e `clang-scan-deps
+--version`, 10.8 ms), inclusive em `strict` hits. A cada build com `import
+std`, perguntava `-print-library-module-manifest-path` ao Clang (7 ms em
+`Module graph`). A escolha do scanner passou a ser guardada por identidade da
+toolchain, revalidada pelo `stat` das pastas consultadas e do scanner. O
+caminho do manifesto virou uma sondagem paralela da descoberta do compilador.
+
+Grupos `modules` e `std`, 8 amostras, 2 aquecimentos; atual contra o passo 3.2,
+mediana / p95 em ms (host mais carregado que nas medições anteriores):
+
+| Caso | atual | passo 3.2 |
+|---|---:|---:|
+| Clang: `strict` hit com módulos | 7.27 / 9.88 | 20.25 / 24.15 |
+| GCC: `strict` hit com módulos (referência) | 6.82 / 7.28 | 6.65 / 7.14 |
+| Clang: script editado, módulo reutilizado | 127.0 / 145.3 | 141.6 / 160.1 |
+| `import std`: script editado | 499.7 / 520.0 | 515.3 / 542.2 |
+| `import std`: pasta nova | 496.3 / 516.5 | 533.6 / 558.5 |
+| `import std`: frio | 2826.3 / 2915.7 | 2787.5 / 2934.1 |
+
+O `strict` hit com módulos no Clang agora custa o mesmo que no GCC. No caso
+frio, a diferença está em `Unit compilation` (2531 contra 2485 ms, o Clang
+compilando o módulo `std`). As etapas do launcher ficaram iguais ou menores, e
+`Module graph` caiu de 8.6 para 0.1 ms.
+
+Hipótese descartada: registrar o `clang-scan-deps` pelo conteúdo. O binário do
+LLVM 23 tem 72 MB. Pela taxa de hash medida no caso frio (331 MiB em 226 ms),
+seriam cerca de 45 ms a cada identificação. É uma estimativa: a diferença no
+caso frio da primeira medição (+46 ms) não foi isolada desse custo. Basta o `stat`: qualquer mudança só repete a sondagem
+(11 ms), e a checagem de versão decide.

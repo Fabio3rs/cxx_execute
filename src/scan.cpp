@@ -570,16 +570,75 @@ std::optional<std::string> Scanner::clang_scanner() {
     if (compiler_.family != "clang") {
         return std::nullopt;
     }
+
+    // The scanner must come from the same LLVM release: the one beside the
+    // driver first, then versioned and unversioned names on PATH. The
+    // choice is kept per toolchain identity (PATH is part of it) and
+    // revalidated by the directories searched and the scanner chosen; a
+    // relative PATH entry depends on the working directory: never kept.
+    const auto driver_dir = fs::path(compiler_.command.front()).parent_path();
+    Strings search_path;
+    {
+        const auto path = env("PATH");
+        std::size_t begin = 0;
+        while (begin <= path.size()) {
+            auto end = path.find(':', begin);
+            if (end == std::string::npos) {
+                end = path.size();
+            }
+            search_path.push_back(path.substr(begin, end - begin));
+            begin = end + 1;
+        }
+    }
+    const bool persistent =
+        compiler_.cacheable && !compiler_.identity.empty() &&
+        std::ranges::none_of(search_path, [](const std::string &entry) {
+            return entry.empty() || entry.front() != '/';
+        });
+    const auto name = "compiler-scanner-" +
+                      hash(pack({std::string(format_version),
+                                 compiler_.identity, pack(compiler_.command)}));
+    const auto meta = cache_.root / "metadata" / name;
+    std::optional<Lock> lock;
+    if (persistent) {
+        lock.emplace(cache_.lock_path(name));
+        if (safe_file(meta)) {
+            try {
+                auto m = Manifest::parse(read_file(meta));
+                std::string reason;
+                bool refreshed = false;
+                if (m.extra.size() == 1 &&
+                    m.valid(reason, refreshed, policy_)) {
+                    if (refreshed) {
+                        atomic_write(meta, m.serialize());
+                    }
+                    if (!m.extra[0].empty()) {
+                        clang_scanner_.emplace(m.extra[0]);
+                    }
+                    log_.message("Scanner: " + m.extra[0] + " (identity HIT)");
+                    return *clang_scanner_;
+                }
+                log_.message("Scanner identity MISS: " + reason);
+            } catch (const Error &e) {
+                log_.message("Scanner identity ignored: " +
+                             std::string(e.what()));
+            }
+        }
+    }
+
     metrics::Scope timed(metrics::Timer::ScannerIdentification);
+    Manifest observed;
+    observed.add_directory(driver_dir);
+    for (const auto &entry : search_path) {
+        if (!entry.empty()) {
+            observed.add_directory(entry);
+        }
+    }
     auto version =
         version_of(process({compiler_.command.front(), "--version"}).output);
     auto major = version.substr(0, version.find('.'));
-    // The scanner must come from the same LLVM release: the one beside the
-    // driver first, then versioned and unversioned names on PATH.
-    Strings candidates{
-        (fs::path(compiler_.command.front()).parent_path() / "clang-scan-deps")
-            .string(),
-        "clang-scan-deps-" + major, "clang-scan-deps"};
+    Strings candidates{(driver_dir / "clang-scan-deps").string(),
+                       "clang-scan-deps-" + major, "clang-scan-deps"};
     for (const auto &candidate : candidates) {
         std::string path;
         try {
@@ -597,12 +656,22 @@ std::optional<std::string> Scanner::clang_scanner() {
         if (r.code == 0 && !found.empty() &&
             major_minor(found) == major_minor(version)) {
             clang_scanner_.emplace(path + " (" + found + ")");
-            return *clang_scanner_;
+            // Its metadata, not its digest (tens of MiB): any change to
+            // the file only repeats this probe, whose version check
+            // decides.
+            observed.add_directory(path);
+            break;
         }
         log_.message("Scanner " + path + " (" + found +
                      ") does not match the compiler (" + version + ")");
     }
-    return std::nullopt;
+    if (lock) {
+        observed.extra = {clang_scanner_->value_or("")};
+        atomic_write(meta, observed.serialize());
+    }
+    log_.message("Scanner: " + clang_scanner_->value_or("") +
+                 " (identity MISS)");
+    return *clang_scanner_;
 }
 
 bool Scanner::gcc_p1689() {

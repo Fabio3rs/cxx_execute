@@ -439,6 +439,13 @@ lidos, não as arestas entre includes, e o grafo não inventa essas arestas.
 | `gcc` | GCC 14+ e unidades com `module`/`import` | `-fmodules-ts -fdeps-format=p1689r5` + depfile no mesmo processo |
 | `clang` | Clang e unidades com módulos | `clang-scan-deps -format=p1689` da mesma versão (major.minor) do Clang selecionado, + depfile; várias unidades numa única compilation database |
 
+O `clang-scan-deps` escolhido (ao lado do driver, depois `clang-scan-deps-<major>`
+e `clang-scan-deps` no `PATH`) fica registrado por identidade da toolchain
+(`metadata/compiler-scanner-*`) e é revalidado pelo `stat` das pastas
+consultadas e do próprio scanner; uma mudança em qualquer um deles repete a
+identificação (dois `--version`). Com uma entrada relativa no `PATH`, a escolha
+depende do cwd e não é guardada.
+
 `auto` escolhe `legacy` salvo quando a unidade declara ou importa módulos. Isso
 é um teste léxico, nunca tomado como fato. Ele junta linhas de continuação e
 ignora comentários, strings, raw strings, literais de caractere e linhas `#`.
@@ -607,7 +614,10 @@ O manifesto `libc++.modules.json` e os fontes que ele lista (`std.cppm`,
 ao root ou ao usuário e nem eles nem o diretório são graváveis por outros (o
 caso de uma libc++ instalada pela distribuição). Quando o `import std` não tem
 provedor, o erro diz o motivo: GCC, libstdc++ selecionada, manifesto ausente ou
-não confiável.
+não confiável. O caminho do manifesto é perguntado ao Clang uma vez, junto com
+a identificação da toolchain, e o manifesto entra nos arquivos dela: mudá-lo
+muda a toolchain. Ausente, as pastas de biblioteca do Clang são observadas, e
+instalar os módulos da libc++ depois também muda a toolchain.
 
 As BMIs/CMIs ficam no store (global ou do workspace), nunca em `gcm.cache/`.
 O GCC recebe um `-fmodule-mapper` com os caminhos; o Clang recebe
