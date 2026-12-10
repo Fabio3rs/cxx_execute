@@ -65,14 +65,15 @@ cxx_execute: modules cannot be built:
 | 1 | diretório do script (sem script, o diretório atual) | `script` | projeto |
 | 2 | `--module-path DIR` (repetível, na ordem dada) | `cli` | projeto |
 | 3 | `CXX_MODULE_PATH` (separado por `:`) | `env` | projeto |
-| 4 | `module_paths = [...]` no `.cxx.conf` do script (relativo a ele) | `script-config` | projeto |
-| 5 | `module_paths = [...]` na configuração global (relativo a ela) | `config` | projeto |
-| 6 | `$XDG_DATA_HOME/cxx/modules` | `default` | instalado |
-| 7 | registro do `cxx_make_module` (`$XDG_DATA_HOME/cxx_execute/packages/*`) | `registry` | instalado |
-| 8 | `$XDG_DATA_DIRS/cxx/modules` (padrão `/usr/local/share:/usr/share`) | `default` | instalado |
-| 9 | pacotes pkg-config que declaram módulos | `pkg-config` | instalado |
-| 10 | manifestos nos diretórios de biblioteca da toolchain | `toolchain` | instalado |
-| 11 | BMIs pré-compiladas (`<nome>.pcm`, `<nome>.gcm`) nos diretórios acima | `prebuilt` | conforme o diretório |
+| 4 | `module_paths = [...]` no `script.cpp.cxx.conf` (relativo a ele) | `script-config` | projeto |
+| 5 | `module_paths = [...]` no `.cxx.conf` do diretório do script (relativo a ele) | `directory-config` | projeto |
+| 6 | `module_paths = [...]` na configuração global (relativo a ela) | `config` | projeto |
+| 7 | `$XDG_DATA_HOME/cxx/modules` | `default` | instalado |
+| 8 | registro do `cxx_make_module` (`$XDG_DATA_HOME/cxx_execute/packages/*`) | `registry` | instalado |
+| 9 | `$XDG_DATA_DIRS/cxx/modules` (padrão `/usr/local/share:/usr/share`) | `default` | instalado |
+| 10 | pacotes pkg-config que declaram módulos | `pkg-config` | instalado |
+| 11 | manifestos nos diretórios de biblioteca da toolchain | `toolchain` | instalado |
+| 12 | BMIs pré-compiladas (`<nome>.pcm`, `<nome>.gcm`) nos diretórios acima | `prebuilt` | conforme o diretório |
 
 - **Defaults:** `--no-default-module-paths` (ou `default_module_paths = false`)
   remove os níveis 6 a 8.

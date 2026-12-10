@@ -1,4 +1,5 @@
 #include "build.hpp"
+#include "config_file.hpp"
 #include "cxx_execute.hpp"
 #include "sha256.hpp"
 #include <algorithm>
@@ -879,6 +880,32 @@ int main() {
                         out.str().find("Metric launcher own time") !=
                             std::string::npos,
                     "metrics report: " + out.str());
+        }
+
+        {
+            // Configuration strings: what quote writes, scalar reads back,
+            // and value_extent ends the value before a trailing comment.
+            for (const std::string text :
+                 {"", "plain", "a \"b\" c", "back\\slash", "tab\tnl\ncr\r",
+                  "# not a comment", "'single'", "x = y", "ação"}) {
+                auto written = config::quote(text);
+                require(config::scalar(written) == text,
+                        "config quote round trip: " + written);
+                auto line = written + "   # comment \"x\"";
+                require(config::value_extent(line) == written.size(),
+                        "config value extent: " + line);
+                Strings list{text, "-DX=" + text};
+                auto array = "[" + config::quote(list[0]) + ", " +
+                             config::quote(list[1]) + "]";
+                require(config::array(array + " # c") == list,
+                        "config array round trip: " + array);
+                require(config::value_extent(array + "#c") == array.size(),
+                        "config array extent");
+            }
+            require(config::value_extent("auto  # c") == 4,
+                    "config bare word extent");
+            require(config::value_extent("'a#b' # c") == 5,
+                    "config literal string extent");
         }
 
         std::cout << "unit tests passed\n";

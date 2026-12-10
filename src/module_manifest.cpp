@@ -230,6 +230,9 @@ std::vector<ModulePathEntry> module_search_path(const Options &o) {
     for (const auto &d : o.module_paths_script) {
         add(d, "script-config");
     }
+    for (const auto &d : o.module_paths_directory) {
+        add(d, "directory-config");
+    }
     for (const auto &d : o.module_paths_config) {
         add(d, "config");
     }

@@ -17,7 +17,7 @@ configure_file(src/default_pch.hpp.in generated/default_pch.hpp @ONLY)
 
 add_library(cxx_execute_lib STATIC
   src/util.cpp src/sha256.cpp src/execution.cpp src/process.cpp
-  src/config.cpp src/dependency.cpp src/lookup.cpp
+  src/config.cpp src/config_ops.cpp src/dependency.cpp src/lookup.cpp
   src/metrics.cpp src/cache.cpp src/artifact_store.cpp src/flags.cpp src/toolchain.cpp src/pch.cpp
   src/runner.cpp src/build.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp
   src/ast_prefix.cpp src/clang_ast.cpp src/module_facade.cpp src/project_inspect.cpp src/make_module.cpp
@@ -79,6 +79,13 @@ if(ENABLE_TESTS)
     $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.cpp $<TARGET_FILE:cxx_execute>)
   set_tests_properties(integration PROPERTIES TIMEOUT 600
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME config_integration COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_integration.cpp $<TARGET_FILE:cxx_execute>)
+  set_tests_properties(config_integration PROPERTIES TIMEOUT 600
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME scan_integration COMMAND ${CMAKE_COMMAND} -E env
     "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"

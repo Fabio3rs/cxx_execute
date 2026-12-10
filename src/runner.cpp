@@ -9,6 +9,7 @@
 //      without modules, otherwise objects and module interfaces (stored
 //      artifacts) linked together; publication; execution.
 #include "build.hpp"
+#include "config_file.hpp"
 #include "cxx_execute.hpp"
 #include "default_pch.hpp"
 #include "modules.hpp"
@@ -255,10 +256,10 @@ std::string Invocation::policy_fields() const {
     // The module search path as configured (not what exists there: a
     // module found by the search is part of the receipt instead).
     const auto module_path = env("CXX_MODULE_PATH");
-    const bool module_paths = !o_.module_paths_cli.empty() ||
-                              !o_.module_paths_script.empty() ||
-                              !o_.module_paths_config.empty() ||
-                              !module_path.empty() || !o_.default_module_paths;
+    const bool module_paths =
+        !o_.module_paths_cli.empty() || !o_.module_paths_script.empty() ||
+        !o_.module_paths_directory.empty() || !o_.module_paths_config.empty() ||
+        !module_path.empty() || !o_.default_module_paths;
     const bool no_auto_link = o_.auto_link_policy == FeaturePolicy::Disabled;
     if (!o_.dependency_tracking && !o_.auto_link && !o_.modules &&
         o_.packages.empty() && o_.sources.empty() && !o_.static_link &&
@@ -279,10 +280,17 @@ std::string Invocation::policy_fields() const {
                    pack(o_.sources)};
     // Appended only when set: keys of scripts without them are unchanged.
     if (module_paths) {
-        fields.push_back(
-            pack({"module-paths", pack(o_.module_paths_cli), module_path,
-                  pack(o_.module_paths_script), pack(o_.module_paths_config),
-                  o_.default_module_paths ? "defaults" : ""}));
+        Strings paths{"module-paths",
+                      pack(o_.module_paths_cli),
+                      module_path,
+                      pack(o_.module_paths_script),
+                      pack(o_.module_paths_config),
+                      o_.default_module_paths ? "defaults" : ""};
+        // Only when set: keys without a directory .cxx.conf are unchanged.
+        if (!o_.module_paths_directory.empty()) {
+            paths.push_back(pack(o_.module_paths_directory));
+        }
+        fields.push_back(pack(paths));
     }
     if (no_auto_link) {
         fields.emplace_back("auto-link-off");
@@ -1971,6 +1979,10 @@ int run(int argc, char **argv) {
     }
     if (o.action == "modules") {
         return modules_command(o);
+    }
+    if (o.action == "dump-config" || o.action == "save-config" ||
+        o.action == "edit-config") {
+        return config_command(argc, argv);
     }
 
     Log log;

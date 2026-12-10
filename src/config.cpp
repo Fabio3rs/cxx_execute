@@ -1,3 +1,4 @@
+#include "config_file.hpp"
 #include "cxx_execute.hpp"
 #include <charconv>
 #include <fstream>
@@ -62,6 +63,37 @@ void finish(std::string_view text, std::size_t i) {
     }
 }
 
+// Advances i past the array that starts at text[i] ('[').
+Strings parse_array(std::string_view text, std::size_t &i) {
+    if (i == text.size() || text[i] != '[') {
+        throw Error("expected array of quoted strings");
+    }
+
+    ++i;
+    Strings result;
+    for (;;) {
+        space(text, i);
+        if (i < text.size() && text[i] == ']') {
+            ++i;
+            return result;
+        }
+        result.push_back(parse_string(text, i));
+        space(text, i);
+        if (i < text.size() && text[i] == ',') {
+            ++i;
+            continue;
+        }
+        if (i < text.size() && text[i] == ']') {
+            ++i;
+            return result;
+        }
+        throw Error("expected ',' or ']' in array");
+    }
+}
+
+} // namespace
+
+namespace config {
 std::string scalar(std::string_view text) {
     std::size_t i = 0;
     space(text, i);
@@ -73,33 +105,52 @@ std::string scalar(std::string_view text) {
 Strings array(std::string_view text) {
     std::size_t i = 0;
     space(text, i);
-    if (i == text.size() || text[i] != '[') {
-        throw Error("expected array of quoted strings");
-    }
-
-    ++i;
-    Strings result;
-    for (;;) {
-        space(text, i);
-        if (i < text.size() && text[i] == ']') {
-            finish(text, i + 1);
-            return result;
-        }
-        result.push_back(parse_string(text, i));
-        space(text, i);
-        if (i < text.size() && text[i] == ',') {
-            ++i;
-            continue;
-        }
-        if (i < text.size() && text[i] == ']') {
-            finish(text, i + 1);
-            return result;
-        }
-        throw Error("expected ',' or ']' in array");
-    }
+    auto result = parse_array(text, i);
+    finish(text, i);
+    return result;
 }
 
-} // namespace
+std::size_t value_extent(std::string_view text) {
+    std::size_t i = 0;
+    space(text, i);
+    if (i < text.size() && (text[i] == '"' || text[i] == '\'')) {
+        parse_string(text, i);
+    } else if (i < text.size() && text[i] == '[') {
+        parse_array(text, i);
+    } else {
+        while (i < text.size() && text[i] != ' ' && text[i] != '\t' &&
+               text[i] != '\r' && text[i] != '#') {
+            ++i;
+        }
+    }
+    return i;
+}
+
+std::string quote(std::string_view text) {
+    std::string out = "\"";
+    for (char c : text) {
+        switch (c) {
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        case '\\':
+        case '"':
+            out += '\\';
+            out += c;
+            break;
+        default:
+            out += c;
+        }
+    }
+    return out + '"';
+}
+} // namespace config
 
 CacheMode parse_cache_mode(std::string_view value) {
     if (value == "off") {
@@ -145,7 +196,7 @@ std::string_view cache_mode_name(CacheMode mode) {
     return "source";
 }
 
-namespace {
+namespace config {
 // "auto" (0) or 1..256.
 unsigned parse_jobs(std::string_view value) {
     if (value == "auto") {
@@ -161,17 +212,16 @@ unsigned parse_jobs(std::string_view value) {
     return n;
 }
 
-void merge(Flags &a, const Flags &b) {
-    append(a.cpp, b.cpp);
-    append(a.cxx, b.cxx);
-    append(a.ld, b.ld);
-    append(a.libs, b.libs);
-    if (!b.ordered.empty()) {
-        append(a.ordered, b.ordered);
-    } else {
-        append(a.ordered, b.cpp);
-        append(a.ordered, b.cxx);
+std::string_view policy_name(FeaturePolicy policy) {
+    switch (policy) {
+    case FeaturePolicy::Enabled:
+        return "true";
+    case FeaturePolicy::Disabled:
+        return "false";
+    case FeaturePolicy::Automatic:
+        return "auto";
     }
+    return "auto";
 }
 
 // A boolean policy as written in a configuration file.
@@ -188,6 +238,53 @@ std::string word(std::string value) {
     return value.starts_with('"') ? scalar(value) : value;
 }
 
+std::string_view layer_name(Layer layer) {
+    switch (layer) {
+    case Layer::Global:
+        return "global";
+    case Layer::Directory:
+        return "local";
+    case Layer::Script:
+        return "script";
+    }
+    return "global";
+}
+
+fs::path global_path() {
+    return xdg("XDG_CONFIG_HOME", ".config") / "cxx_execute/config.conf";
+}
+
+fs::path directory_path(const fs::path &directory) {
+    return cxx::absolute(directory) / ".cxx.conf";
+}
+
+fs::path script_path(const std::string &script) {
+    return cxx::absolute(script + ".cxx.conf");
+}
+} // namespace config
+
+namespace {
+using config::array;
+using config::boolean;
+using config::Layer;
+using config::parse_jobs;
+using config::Policies;
+using config::scalar;
+using config::word;
+
+void merge(Flags &a, const Flags &b) {
+    append(a.cpp, b.cpp);
+    append(a.cxx, b.cxx);
+    append(a.ld, b.ld);
+    append(a.libs, b.libs);
+    if (!b.ordered.empty()) {
+        append(a.ordered, b.ordered);
+    } else {
+        append(a.ordered, b.cpp);
+        append(a.ordered, b.cxx);
+    }
+}
+
 bool artifacts_placement(std::string_view value) {
     if (value == "global") {
         return false;
@@ -198,24 +295,13 @@ bool artifacts_placement(std::string_view value) {
     throw Error("artifacts must be global or workspace");
 }
 
-// Explicit settings, applied after both configuration files and the command
-// line: unset ones keep the defaults.
-struct Policies {
-    std::optional<FeaturePolicy> tracking, modules, auto_link;
-    std::optional<bool> compile_commands, workspace_artifacts;
-};
+} // namespace
 
-void config(const fs::path &path, Options &out, bool local,
-            Policies &policies) {
-    std::error_code ec;
-    if (!fs::exists(path, ec)) {
-        if (ec) {
-            throw Error("cannot access config " + path.string());
-        }
-        return;
-    }
-
-    std::istringstream input(read_file(path));
+namespace config {
+void parse(std::string_view text, const fs::path &path, Layer layer,
+           Options &out, Policies &policies) {
+    const bool local = layer != Layer::Global;
+    std::istringstream input{std::string(text)};
     std::string line;
     unsigned number = 0;
     std::set<std::string> seen;
@@ -253,8 +339,9 @@ void config(const fs::path &path, Options &out, bool local,
                         : cxx::absolute(path.parent_path() / header).string();
             } else if (key == "workspace") {
                 if (!local) {
-                    throw Error("workspace is only allowed in script "
-                                "configuration");
+                    throw Error("workspace is not allowed in the global "
+                                "configuration (only allowed in script "
+                                "configuration or .cxx.conf)");
                 }
                 auto directory = scalar(value);
                 out.workspace =
@@ -270,33 +357,30 @@ void config(const fs::path &path, Options &out, bool local,
                 flags.ld = array(value);
             } else if (key == "ldlibs") {
                 flags.libs = array(value);
-            } else if (key == "pch" ||
-                       key == "validate_external_dependencies") {
-                value = trim(value.substr(0, value.find('#')));
-                if (value != "true" && value != "false") {
-                    throw Error(key + " must be true or false");
-                }
-                if (key == "pch") {
-                    out.pch = value == "true";
-                } else {
-                    // Former name of cache = strict | source.
-                    out.cache_mode =
-                        value == "true" ? CacheMode::Strict : CacheMode::Source;
-                }
+            } else if (key == "pch") {
+                out.pch = boolean(key, value);
+            } else if (key == "validate_external_dependencies") {
+                // Former name of cache = strict | source.
+                out.cache_mode =
+                    boolean(key, value) ? CacheMode::Strict : CacheMode::Source;
             } else if (key == "dependency_tracking") {
                 policies.tracking = parse_feature_policy(key, word(value));
             } else if (key == "auto_link") {
                 policies.auto_link = parse_feature_policy(key, word(value));
             } else if (key == "module_paths") {
                 // Relative to the configuration file's directory.
+                auto &target = layer == Layer::Script ? out.module_paths_script
+                               : layer == Layer::Directory
+                                   ? out.module_paths_directory
+                                   : out.module_paths_config;
                 for (const auto &directory : array(value)) {
                     if (directory.empty()) {
                         throw Error("empty module path");
                     }
-                    (local ? out.module_paths_script : out.module_paths_config)
-                        .push_back(cxx::absolute(path.parent_path() / directory)
-                                       .lexically_normal()
-                                       .string());
+                    target.push_back(
+                        cxx::absolute(path.parent_path() / directory)
+                            .lexically_normal()
+                            .string());
                 }
             } else if (key == "default_module_paths") {
                 out.default_module_paths = boolean(key, value);
@@ -314,9 +398,9 @@ void config(const fs::path &path, Options &out, bool local,
                     out.packages.push_back(std::move(module));
                 }
             } else if (key == "sources") {
-                if (!local) {
+                if (layer != Layer::Script) {
                     throw Error("sources is only allowed in script "
-                                "configuration");
+                                "configuration (script.cpp.cxx.conf)");
                 }
                 for (const auto &source : array(value)) {
                     if (source.empty()) {
@@ -326,13 +410,9 @@ void config(const fs::path &path, Options &out, bool local,
                         cxx::absolute(path.parent_path() / source).string());
                 }
             } else if (key == "cache") {
-                value = trim(value.substr(0, value.find('#')));
-                out.cache_mode = parse_cache_mode(
-                    value.starts_with('"') ? scalar(value) : value);
+                out.cache_mode = parse_cache_mode(word(value));
             } else if (key == "jobs") {
-                value = trim(value.substr(0, value.find('#')));
-                out.jobs =
-                    parse_jobs(value.starts_with('"') ? scalar(value) : value);
+                out.jobs = parse_jobs(word(value));
             } else if (key == "cache_size_mb") {
                 if (local) {
                     throw Error("cache_size_mb is only allowed in global "
@@ -359,20 +439,26 @@ void config(const fs::path &path, Options &out, bool local,
     merge(out.flags, flags);
 }
 
-} // namespace
+bool load(const fs::path &path, Layer layer, Options &out, Policies &policies) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        if (ec) {
+            throw Error("cannot access config " + path.string());
+        }
+        return false;
+    }
+    parse(read_file(path), path, layer, out, policies);
+    return true;
+}
 
-Options options(int argc, char **argv) {
-    Options cli;
-    Flags flags;
-    std::optional<bool> pch;
-    std::optional<unsigned> cli_jobs;
-    std::optional<CacheMode> cli_cache;
+CommandLine parse_command_line(int argc, char **argv) {
+    CommandLine cl;
+    Options &cli = cl.cli;
+    Flags &flags = cl.flags;
+    auto &pch = cl.pch;
+    auto &default_pch = cl.default_pch;
+    Policies &cli_policies = cl.policies;
     std::string scan_option;
-    Policies cli_policies;
-    Strings cli_sources, cli_packages, cli_module_paths;
-    std::string cli_for_script; // modules --script FILE
-    bool no_default_module_paths = false;
-    bool default_pch = false;
     bool ended = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -408,9 +494,9 @@ Options options(int argc, char **argv) {
                 flags.cxx.push_back(v);
                 flags.ordered.push_back(v);
             } else if (name == "--jobs") {
-                cli_jobs = parse_jobs(value());
+                cl.jobs = parse_jobs(value());
             } else if (name == "--cache") {
-                cli_cache = parse_cache_mode(value());
+                cl.cache = parse_cache_mode(value());
             } else if (name == "--workspace") {
                 auto directory = value();
                 if (directory.empty()) {
@@ -428,13 +514,13 @@ Options options(int argc, char **argv) {
                 if (module.empty() || module.starts_with('-')) {
                     throw Error("invalid pkg-config module: " + module);
                 }
-                cli_packages.push_back(module);
+                cl.packages.push_back(module);
             } else if (name == "--source") {
                 auto source = value();
                 if (source.empty()) {
                     throw Error("--source requires a file");
                 }
-                cli_sources.push_back(cxx::absolute(source).string());
+                cl.sources.push_back(cxx::absolute(source).string());
             } else if (name == "--artifacts") {
                 cli_policies.workspace_artifacts = artifacts_placement(value());
             } else if ((name == "--modules" ||
@@ -451,15 +537,28 @@ Options options(int argc, char **argv) {
                 if (directory.empty()) {
                     throw Error("--module-path requires a directory");
                 }
-                cli_module_paths.push_back(
+                cl.module_paths.push_back(
                     cxx::absolute(directory).lexically_normal().string());
             } else if (name == "--script") {
-                cli_for_script = cxx::absolute(value()).string();
-                scan_option = name;
+                auto script = value();
+                if (script.empty()) {
+                    throw Error("--script requires a file");
+                }
+                cl.for_script = cxx::absolute(script).string();
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
                 flags.libs.push_back(value());
+            } else if (name == "--dump-config" || name == "--save-config" ||
+                       name == "--edit-config") {
+                // Optional layer, only as --save-config=LAYER.
+                if (!cl.config_action.empty()) {
+                    throw Error("--dump-config, --save-config and "
+                                "--edit-config are exclusive");
+                }
+                cl.config_action = name.substr(2);
+                cl.config_layer =
+                    eq == std::string::npos ? "" : arg.substr(eq + 1);
             } else {
                 if (eq != std::string::npos) {
                     throw Error("option does not take a value: " + name);
@@ -472,10 +571,13 @@ Options options(int argc, char **argv) {
                     cli.pch_header.clear();
                 } else if (name == "--time-trace") {
                     cli.time_trace = true;
+                    cl.transient.push_back(name);
                 } else if (name == "--rebuild") {
                     cli.rebuild = true;
+                    cl.transient.push_back(name);
                 } else if (name == "--rebuild-pch") {
                     cli.rebuild_pch = cli.rebuild = true;
+                    cl.transient.push_back(name);
                     if (!pch.has_value()) {
                         pch = true;
                     }
@@ -484,6 +586,7 @@ Options options(int argc, char **argv) {
                     scan_option = name;
                 } else if (name == "--static") {
                     cli.static_link = true;
+                    cl.without_key.push_back(name);
                 } else if (name == "--dependency-tracking" ||
                            name == "--no-dependency-tracking") {
                     cli_policies.tracking = name.starts_with("--no-")
@@ -494,7 +597,7 @@ Options options(int argc, char **argv) {
                                                  ? FeaturePolicy::Disabled
                                                  : FeaturePolicy::Enabled;
                 } else if (name == "--no-default-module-paths") {
-                    no_default_module_paths = true;
+                    cl.no_default_module_paths = true;
                 } else if (name == "--modules" || name == "--no-modules") {
                     cli_policies.modules = name.starts_with("--no-")
                                                ? FeaturePolicy::Disabled
@@ -507,16 +610,19 @@ Options options(int argc, char **argv) {
                     scan_option = name;
                 } else if (name == "--verbose") {
                     cli.verbose = true;
+                    cl.transient.push_back(name);
                 } else if (name == "--timings") {
                     cli.timings = true;
+                    cl.transient.push_back(name);
                 } else if (name == "--metrics") {
                     cli.metrics = true;
+                    cl.transient.push_back(name);
                 } else if (name == "--help" || name == "-h") {
                     cli.action = "help";
-                    return cli;
+                    return cl;
                 } else if (name == "--version") {
                     cli.action = "version";
-                    return cli;
+                    return cl;
                 } else {
                     throw Error("unknown option: " + name);
                 }
@@ -528,6 +634,14 @@ Options options(int argc, char **argv) {
             if (subcommand) {
                 cli.inputs.push_back(arg);
                 continue;
+            }
+            if (!cl.config_action.empty()) {
+                throw Error("--" + cl.config_action +
+                            " takes no script, subcommand or program "
+                            "arguments (" +
+                            arg +
+                            "): select a script's configuration with "
+                            "--script FILE");
             }
             // Subcommands only as the first positional argument: a script
             // named "scan" still runs as "cxx_execute -- scan".
@@ -560,6 +674,28 @@ Options options(int argc, char **argv) {
         }
     }
 
+    if (!cl.config_action.empty()) {
+        if (cli.action != "run" || !cli.script.empty()) {
+            throw Error("--" + cl.config_action +
+                        " cannot be combined with a script or subcommand: "
+                        "select a script's configuration with --script FILE");
+        }
+        const auto &layer = cl.config_layer;
+        const bool dump = cl.config_action == "dump-config";
+        if (!layer.empty() && layer != "local" && layer != "global" &&
+            layer != "script" && !(dump && layer == "effective")) {
+            throw Error("--" + cl.config_action + " accepts " +
+                        (dump ? "local, global, script or effective"
+                              : "local, global or script") +
+                        ", not '" + layer + "'");
+        }
+        if (layer == "script" && cl.for_script.empty()) {
+            throw Error("--" + cl.config_action +
+                        "=script requires --script FILE");
+        }
+        cli.action = cl.config_action;
+        cli.script = cl.for_script;
+    }
     if (cli.script.empty() && cli.action == "run") {
         throw Error("a script is required; use --help");
     }
@@ -568,8 +704,10 @@ Options options(int argc, char **argv) {
         throw Error(scan_option +
                     " is only valid with scan, packages or modules");
     }
-    if (!cli_for_script.empty() && cli.action != "modules") {
-        throw Error("--script is only valid with modules");
+    if (!cl.for_script.empty() && cli.action != "modules" &&
+        cl.config_action.empty()) {
+        throw Error("--script is only valid with modules, --dump-config, "
+                    "--save-config or --edit-config");
     }
     if (cli.action == "scan") {
         if (cli.inputs.empty()) {
@@ -592,105 +730,25 @@ Options options(int argc, char **argv) {
         }
         // The search path and configuration of a script (its directory
         // first), otherwise of the working directory.
-        cli.script = cli_for_script;
+        cli.script = cl.for_script;
     }
+    return cl;
+}
 
-    Options out;
-    Policies policies;
-    config(xdg("XDG_CONFIG_HOME", ".config") / "cxx_execute/config.conf", out,
-           false, policies);
-    if (!cli.script.empty()) {
-        config(cxx::absolute(cli.script + ".cxx.conf"), out, true, policies);
+Layers layers_for(const CommandLine &cl) {
+    Layers layers;
+    layers.global = global_path();
+    const auto &script = cl.cli.script;
+    if (!script.empty()) {
+        layers.directory = directory_path(cxx::absolute(script).parent_path());
+        layers.script = script_path(script);
+    } else if (!cl.config_action.empty()) {
+        layers.directory = directory_path(fs::current_path());
     }
-    for (auto [setting, cli_setting] :
-         {std::pair{&policies.tracking, &cli_policies.tracking},
-          std::pair{&policies.modules, &cli_policies.modules},
-          std::pair{&policies.auto_link, &cli_policies.auto_link}}) {
-        if (cli_setting->has_value()) {
-            *setting = *cli_setting;
-        }
-    }
-    for (auto [setting, cli_setting] :
-         {std::pair{&policies.compile_commands, &cli_policies.compile_commands},
-          std::pair{&policies.workspace_artifacts,
-                    &cli_policies.workspace_artifacts}}) {
-        if (cli_setting->has_value()) {
-            *setting = *cli_setting;
-        }
-    }
+    return layers;
+}
 
-    auto cxx = env("CXX");
-    if (!cxx.empty()) {
-        auto parts = split_args(cxx);
-        if (parts.empty() || parts[0].empty()) {
-            throw Error("CXX has no executable");
-        }
-        out.compiler = parts[0];
-        out.compiler_args.assign(parts.begin() + 1, parts.end());
-    }
-    if (!cli.compiler.empty()) {
-        out.compiler = cli.compiler;
-        out.compiler_args.clear();
-    }
-
-    Flags environment;
-    environment.cpp = split_args(env("CPPFLAGS"));
-    environment.cxx = split_args(env("CXXFLAGS"));
-    environment.ld = split_args(env("LDFLAGS"));
-    environment.libs = split_args(env("LDLIBS"));
-    if (!out.compiler_args.empty() &&
-        out.compiler_args.front().starts_with('-')) {
-        environment.ordered = out.compiler_args;
-        out.compiler_args.clear();
-        append(environment.ordered, environment.cpp);
-        append(environment.ordered, environment.cxx);
-    }
-    merge(out.flags, environment);
-    merge(out.flags, flags);
-
-    if (!cli.pch_header.empty()) {
-        out.pch_header = cli.pch_header;
-    } else if (default_pch) {
-        out.pch_header.clear();
-    }
-    if (pch) {
-        out.pch = *pch;
-    }
-    if (cli_jobs) {
-        out.jobs = *cli_jobs;
-    }
-    if (cli_cache) {
-        out.cache_mode = *cli_cache;
-    }
-    out.validate_external_dependencies = out.cache_mode == CacheMode::Strict;
-    if (!cli.workspace.empty()) {
-        out.workspace = cli.workspace;
-    }
-
-    out.action = cli.action;
-    out.script = cli.script;
-    out.program_args = cli.program_args;
-    out.verbose = cli.verbose;
-    out.timings = cli.timings;
-    out.metrics = cli.metrics;
-    out.time_trace = cli.time_trace;
-    out.rebuild = cli.rebuild;
-    out.rebuild_pch = cli.rebuild_pch;
-    out.inputs = cli.inputs;
-    out.format = cli.format;
-    out.backend = cli.backend;
-    // Packages and sources accumulate: configuration first, then the
-    // command line.
-    append(out.packages, cli_packages);
-    append(out.sources, cli_sources);
-    out.resolve_packages = cli.resolve_packages;
-    out.static_link = cli.static_link;
-    out.scan_cache = cli.scan_cache;
-    out.module_paths_cli = cli_module_paths;
-    if (no_default_module_paths) {
-        out.default_module_paths = false;
-    }
-
+void finalize(Options &out, const Policies &policies) {
     if (out.rebuild_pch && !out.pch) {
         throw Error("--rebuild-pch conflicts with disabled PCH");
     }
@@ -757,8 +815,131 @@ Options options(int argc, char **argv) {
     if (out.standard.empty() || out.optimization.empty()) {
         throw Error("standard and optimization cannot be empty");
     }
+}
 
+Options resolve(const CommandLine &cl, bool environment,
+                Policies *policies_out) {
+    const Options &cli = cl.cli;
+    Options out;
+    Policies policies;
+    const auto layers = layers_for(cl);
+    load(layers.global, Layer::Global, out, policies);
+    if (!layers.directory.empty()) {
+        load(layers.directory, Layer::Directory, out, policies);
+    }
+    if (!layers.script.empty()) {
+        load(layers.script, Layer::Script, out, policies);
+    }
+    for (auto [setting, cli_setting] :
+         {std::pair{&policies.tracking, &cl.policies.tracking},
+          std::pair{&policies.modules, &cl.policies.modules},
+          std::pair{&policies.auto_link, &cl.policies.auto_link}}) {
+        if (cli_setting->has_value()) {
+            *setting = *cli_setting;
+        }
+    }
+    for (auto [setting, cli_setting] :
+         {std::pair{&policies.compile_commands, &cl.policies.compile_commands},
+          std::pair{&policies.workspace_artifacts,
+                    &cl.policies.workspace_artifacts}}) {
+        if (cli_setting->has_value()) {
+            *setting = *cli_setting;
+        }
+    }
+
+    if (environment) {
+        auto cxx = env("CXX");
+        if (!cxx.empty()) {
+            auto parts = split_args(cxx);
+            if (parts.empty() || parts[0].empty()) {
+                throw Error("CXX has no executable");
+            }
+            out.compiler = parts[0];
+            out.compiler_args.assign(parts.begin() + 1, parts.end());
+        }
+    }
+    if (!cli.compiler.empty()) {
+        out.compiler = cli.compiler;
+        out.compiler_args.clear();
+    }
+
+    if (environment) {
+        Flags env_flags;
+        env_flags.cpp = split_args(env("CPPFLAGS"));
+        env_flags.cxx = split_args(env("CXXFLAGS"));
+        env_flags.ld = split_args(env("LDFLAGS"));
+        env_flags.libs = split_args(env("LDLIBS"));
+        if (!out.compiler_args.empty() &&
+            out.compiler_args.front().starts_with('-')) {
+            env_flags.ordered = out.compiler_args;
+            out.compiler_args.clear();
+            append(env_flags.ordered, env_flags.cpp);
+            append(env_flags.ordered, env_flags.cxx);
+        }
+        merge(out.flags, env_flags);
+    }
+    merge(out.flags, cl.flags);
+
+    if (!cli.pch_header.empty()) {
+        out.pch_header = cli.pch_header;
+    } else if (cl.default_pch) {
+        out.pch_header.clear();
+    }
+    if (cl.pch) {
+        out.pch = *cl.pch;
+    }
+    if (cl.jobs) {
+        out.jobs = *cl.jobs;
+    }
+    if (cl.cache) {
+        out.cache_mode = *cl.cache;
+    }
+    out.validate_external_dependencies = out.cache_mode == CacheMode::Strict;
+    if (!cli.workspace.empty()) {
+        out.workspace = cli.workspace;
+    }
+
+    out.action = cli.action;
+    out.script = cli.script;
+    out.program_args = cli.program_args;
+    out.verbose = cli.verbose;
+    out.timings = cli.timings;
+    out.metrics = cli.metrics;
+    out.time_trace = cli.time_trace;
+    out.rebuild = cli.rebuild;
+    out.rebuild_pch = cli.rebuild_pch;
+    out.inputs = cli.inputs;
+    out.format = cli.format;
+    out.backend = cli.backend;
+    // Packages and sources accumulate: configuration first, then the
+    // command line.
+    append(out.packages, cl.packages);
+    append(out.sources, cl.sources);
+    out.resolve_packages = cli.resolve_packages;
+    out.static_link = cli.static_link;
+    out.scan_cache = cli.scan_cache;
+    out.module_paths_cli = cl.module_paths;
+    if (cl.no_default_module_paths) {
+        out.default_module_paths = false;
+    }
+
+    finalize(out, policies);
+    if (policies_out != nullptr) {
+        *policies_out = policies;
+    }
     return out;
+}
+} // namespace config
+
+Options options(int argc, char **argv) {
+    auto cl = config::parse_command_line(argc, argv);
+    if (cl.cli.action == "help" || cl.cli.action == "version" ||
+        !cl.config_action.empty()) {
+        // Configuration operations read the files themselves: one that
+        // is broken can still be inspected or edited.
+        return cl.cli;
+    }
+    return config::resolve(cl, true);
 }
 
 std::string help() {
@@ -767,6 +948,8 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
        cxx_execute cache stats|clean|clean-workspace [DIR]
        cxx_execute scan [options] source.cpp...
        cxx_execute packages find HEADER... | resolve MODULE... | refresh
+       cxx_execute --dump-config[=LAYER] | --save-config[=LAYER] |
+                   --edit-config[=LAYER] [--script FILE] [options]
 
   --compiler PATH       C++ compiler (otherwise CXX, config, or PATH)
   --cppflag ARG         Append a preprocessing argument (repeatable)
@@ -828,10 +1011,34 @@ Dependency inspection (never runs the program):
                         manifests, artifacts) on stderr
   --help, --version
 
+Configuration (never compiles, scans or runs pkg-config; no script runs):
+  --dump-config[=effective|local|global|script]
+                        Print a configuration the parser accepts. effective
+                        (default): every layer and the command line merged,
+                        auto policies and the environment explained in
+                        comments; a layer: its file, normalized, with the
+                        command line's settings applied (a preview)
+  --save-config[=local|global|script]
+                        Write the configuration options given (--cxxflag,
+                        --modules, --pch, --cache, ...) into one layer:
+                        each replaces that key only; comments and other
+                        keys are kept. Run-only options (--rebuild,
+                        --timings, --metrics, --verbose, program arguments)
+                        and the environment are never written
+  --edit-config[=local|global|script]
+                        Open the layer in $VISUAL, otherwise $EDITOR
+                        (otherwise vi); saved only if it validates
+  --script FILE         The script whose configuration is meant: LAYER
+                        defaults to script, and local is FILE's directory
+                        (without --script: local, the working directory)
+
 Use --cxxflag=-O2 for arguments beginning with '-'. All arguments following
 the script belong to the program. No shell expansion is performed.
-Config: $XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...)
-Script config: script.cpp.cxx.conf. Cache: $XDG_CACHE_HOME/cxx_execute.
+Config layers, each over the previous one: global
+$XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...), local .cxx.conf
+in the script's directory (shared by its scripts; no parent directory is
+searched), script.cpp.cxx.conf; then the environment, then the command line.
+Cache: $XDG_CACHE_HOME/cxx_execute.
 Config cache = off|exists|source|strict sets the same policy (the former
 validate_external_dependencies = true is strict). Use --rebuild after external
 changes unless the mode is strict.

@@ -239,9 +239,11 @@ struct Options {
     // effect (auto starts disabled and is enabled on such evidence).
     FeaturePolicy auto_link_policy = FeaturePolicy::Automatic;
     // The module search path (see modules.hpp), by origin: --module-path,
-    // the script's configuration, the global configuration (absolute, in
-    // order). CXX_MODULE_PATH is read from the environment.
-    Strings module_paths_cli, module_paths_script, module_paths_config;
+    // the script's configuration, its directory's .cxx.conf, the global
+    // configuration (absolute, in order). CXX_MODULE_PATH is read from the
+    // environment.
+    Strings module_paths_cli, module_paths_script, module_paths_directory,
+        module_paths_config;
     // Conventional directories ($XDG_DATA_HOME/cxx/modules, the
     // cxx_make_module registry, $XDG_DATA_DIRS/cxx/modules) after those.
     bool default_module_paths = true;
