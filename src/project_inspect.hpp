@@ -22,6 +22,9 @@ struct Project {
     std::string pkg_config;   // pkg-config package name, when there is one
     Strings pc_files;         // .pc files read (the package's and Requires)
     Strings pkg_config_path;  // directories added to PKG_CONFIG_PATH
+    // Whether pkg-config finds the package without those directories (a
+    // consumer's .pc can then Require it).
+    bool default_search = true;
     Strings include_dirs;     // the consumer's include directories
     Strings headers;          // public headers, absolute, sorted
     Strings umbrella;         // include spellings of likely umbrella headers
@@ -49,6 +52,19 @@ struct Request {
 
 // Throws Error (exit code 2) when nothing usable is found.
 Project inspect(const Request &request);
+
+// Explicit evaluation of a CMake package configuration: a throwaway
+// consumer project runs find_package(<package> CONFIG) and records the
+// imported targets' INTERFACE_* properties, which are what a consumer
+// target receives (the library's private flags never appear there).
+struct CMakeRequest {
+    std::string package;   // find_package name (case-sensitive)
+    std::string target;    // imported target; empty: the only candidate
+    Strings prefix_path;   // CMAKE_PREFIX_PATH
+    std::string compiler;  // CMAKE_CXX_COMPILER
+    fs::path scratch;      // private temporary directory
+};
+Project inspect_cmake_package(const CMakeRequest &request);
 
 // The pkg-config executable (PKG_CONFIG, pkg-config, pkgconf); empty if
 // none is installed.

@@ -193,9 +193,22 @@ int main(int argc, char **argv) {
                                 "\"ok\": true", "\"pc-files\"", "\"sha256\""}) {
                  contains(gen, part);
              }
+             // fx.pc is not on the consumer's search path: the
+             // complementary package carries its flags.
              auto pc = read(out / "pkgconfig/fx-modules.pc");
-             contains(pc, "Requires: fx = 1.2.3");
+             excludes(pc, "Requires:");
+             contains(pc, "Cflags: -I" + (prefix / "include").string());
+             contains(pc, "Libs: -L" + (prefix / "lib").string() + " -lfx");
              contains(pc, "cxx_module_fx=${cxx_module_dir}/fx.cppm");
+             // On the search path, it requires the conventional package.
+             f.env["PKG_CONFIG_PATH"] = (prefix / "lib/pkgconfig").string();
+             f.tool({"--package=fx", "--no-validate", "--output",
+                     (f.root / "required").string()},
+                    0);
+             auto required = read(f.root / "required/pkgconfig/fx-modules.pc");
+             contains(required, "Requires: fx = 1.2.3");
+             contains(required, "Cflags:\nLibs:\n");
+             f.env.erase("PKG_CONFIG_PATH");
              // The interface as a consumer compiles it: every kind of name.
              auto ran = consume(f, out / "modules/fx.cppm", fixture / "consumer.cpp",
                                 {"-I" + (prefix / "include").string()},
@@ -358,6 +371,75 @@ int main(int argc, char **argv) {
                  require(name == "fx" || name.starts_with(".lock-"),
                          "leftover in registry: " + name);
              }
+         }},
+
+        {"build_install_and_cmake_package", [&](Fixture &f) {
+             need_clang();
+             if (which("cmake").empty()) {
+                 throw Skip("cmake not installed");
+             }
+             // A copy of the CMake fixture: the tool must only read it.
+             auto src = f.root / "fxsrc";
+             fs::create_directories(src);
+             fs::copy(fixture, src, fs::copy_options::recursive);
+             auto before = tree_digest(src);
+             auto r = f.tool({src.string(), "--build-install", "--build-compiler", clang,
+                              "--publish", "--validate", clang},
+                             0);
+             contains(r.err, "configuring");
+             require(tree_digest(src) == before, "the source tree was modified");
+             std::vector<fs::path> prefixes;
+             for (auto &e : fs::directory_iterator(f.registry() / ".prefix")) {
+                 prefixes.push_back(e.path());
+             }
+             require(prefixes.size() == 1 && prefixes[0].filename().string().starts_with("fxsrc-"),
+                     "one private installation");
+             require(fs::is_empty(f.registry() / ".build"), "build directory kept");
+             contains(read(f.registry() / "fx/pkgconfig/fx-modules.pc"),
+                      "-I" + (prefixes[0] / "include").string());
+             // Unchanged source: the installation is reused, not rebuilt.
+             r = f.tool({src.string(), "--build-install", "--build-compiler", clang,
+                         "--no-validate", "--output", (f.root / "again").string()},
+                        0);
+             contains(r.err, "reusing the private installation");
+             excludes(r.err, "configuring");
+             // An edited source tree is a different installation.
+             write(src / "fx.cpp", read(src / "fx.cpp") + "\n// edited\n");
+             r = f.tool({src.string(), "--build-install", "--build-compiler", clang,
+                         "--no-validate", "--output", (f.root / "edited").string()},
+                        0);
+             contains(r.err, "configuring");
+
+             // CMake package evaluation: the consumer target's usage
+             // requirements, never the library's private definitions.
+             r = f.tool({"--inspect", "--cmake-package=fx", prefixes[0].string()}, 0);
+             contains(r.out, "\"origin\": \"cmake-package\"");
+             contains(r.out, "\"version\": \"1.2.3\"");
+             contains(r.out, "\"library_type\": \"static\"");
+             contains(r.out, "imported target fx::fx");
+             excludes(r.out, "FX_BUILDING_ITSELF");
+             auto out = f.root / "from-cmake";
+             f.tool({"--cmake-package=fx", prefixes[0].string(), "--validate", clang,
+                     "--output", out.string()},
+                    0);
+             auto pc = read(out / "pkgconfig/fx-modules.pc");
+             excludes(pc, "Requires:");
+             contains(pc, "libfx.a");
+             auto archives = files(prefixes[0], ".a"); // lib or lib64
+             require(archives.size() == 1, "one installed archive");
+             auto ran = consume(f, out / "modules/fx.cppm", fixture / "consumer.cpp",
+                                {"-I" + (prefixes[0] / "include").string()},
+                                {archives[0].string()});
+             contains(ran.out, "fx consumer ok");
+             contains(f.tool({"--cmake-package=nofx", prefixes[0].string(), "--no-validate"}, 2).err,
+                      "find_package(nofx CONFIG) failed");
+             contains(f.tool({"--cmake-package=fx", "--cmake-target=fx::nope",
+                              prefixes[0].string(), "--no-validate"},
+                             2)
+                          .err,
+                      "not defined by fx");
+             contains(f.tool({(f.root / "fxsrc").string(), "--no-validate"}, 2).err,
+                      "--build-install");
          }},
 
         {"gcc_validation", [&](Fixture &f) {

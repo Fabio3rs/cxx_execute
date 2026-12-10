@@ -2,6 +2,8 @@
 #include "internal.hpp"
 #include "json.hpp"
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -248,6 +250,7 @@ void from_pkg_config(Project &p, const std::string &name, const Strings &path) {
     }
     p.pkg_config = name;
     p.pkg_config_path = path;
+    p.default_search = path.empty() || pkg_config({"--exists", name}).code == 0;
     if (p.name.empty()) {
         p.name = name;
     }
@@ -616,6 +619,277 @@ Project inspect(const Request &request) {
     return p;
 }
 
+namespace {
+
+constexpr std::string_view kProbeProject = R"(cmake_minimum_required(VERSION 3.16)
+project(cxx_make_module_probe CXX)
+find_package(${CXX_MAKE_MODULE_PACKAGE} CONFIG REQUIRED)
+get_property(_targets DIRECTORY PROPERTY IMPORTED_TARGETS)
+set(_out "")
+foreach(_t IN LISTS _targets)
+  get_target_property(_type ${_t} TYPE)
+  set(_location "")
+  if(NOT _type STREQUAL "INTERFACE_LIBRARY")
+    get_target_property(_configs ${_t} IMPORTED_CONFIGURATIONS)
+    foreach(_c IN ITEMS RELEASE RELWITHDEBINFO MINSIZEREL NOCONFIG DEBUG ${_configs})
+      if(NOT _location)
+        get_target_property(_location ${_t} IMPORTED_LOCATION_${_c})
+      endif()
+    endforeach()
+    if(NOT _location)
+      get_target_property(_location ${_t} IMPORTED_LOCATION)
+    endif()
+  endif()
+  string(APPEND _out "target\t${_t}\ntype\t${_type}\nlocation\t${_location}\n")
+  foreach(_p IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+                      INTERFACE_COMPILE_DEFINITIONS INTERFACE_COMPILE_OPTIONS
+                      INTERFACE_LINK_LIBRARIES INTERFACE_LINK_OPTIONS)
+    get_target_property(_v ${_t} ${_p})
+    if(_v)
+      foreach(_item IN LISTS _v)
+        string(APPEND _out "${_p}\t${_item}\n")
+      endforeach()
+    endif()
+  endforeach()
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/cxx_make_module_targets.txt" "${_out}")
+file(WRITE "${CMAKE_BINARY_DIR}/cxx_make_module_package.txt"
+     "version\t${${CXX_MAKE_MODULE_PACKAGE}_VERSION}\ndir\t${${CXX_MAKE_MODULE_PACKAGE}_DIR}\n")
+)";
+
+struct ImportedTarget {
+    std::string name, type, location;
+    std::map<std::string, Strings, std::less<>> properties;
+};
+
+// "$<LINK_ONLY:x>" -> x; other generator expressions are not
+// representable outside CMake: empty (the caller records them).
+std::string plain_item(std::string_view item) {
+    if (item.starts_with("$<LINK_ONLY:") && item.ends_with(">")) {
+        return std::string(item.substr(12, item.size() - 13));
+    }
+    if (item.starts_with("$<BUILD_INTERFACE:")) {
+        return {};
+    }
+    if (item.starts_with("$<INSTALL_INTERFACE:") && item.ends_with(">")) {
+        return {};
+    }
+    if (item.find("$<") != std::string_view::npos) {
+        return {};
+    }
+    return std::string(item);
+}
+
+} // namespace
+
+Project inspect_cmake_package(const CMakeRequest &request) {
+    std::string cmake;
+    try {
+        cmake = find_executable("cmake");
+    } catch (const Error &) {
+        throw Error("cmake is not installed", 2);
+    }
+    if (request.package.empty() ||
+        request.package.find_first_of(" \t\n\"$;()") != std::string::npos) {
+        throw Error("invalid CMake package name '" + request.package + "'", 2);
+    }
+    auto dir = request.scratch / "cmake-probe";
+    fs::create_directories(dir);
+    write_file(dir / "CMakeLists.txt", kProbeProject);
+    Strings args{cmake, "-S", dir.string(), "-B", (dir / "build").string(),
+                 "-DCXX_MAKE_MODULE_PACKAGE=" + request.package,
+                 "-DCMAKE_BUILD_TYPE=Release"};
+    if (!request.compiler.empty()) {
+        args.push_back("-DCMAKE_CXX_COMPILER=" + request.compiler);
+    }
+    if (!request.prefix_path.empty()) {
+        std::string joined;
+        for (const auto &p : request.prefix_path) {
+            joined += (joined.empty() ? "" : ";") + p;
+        }
+        args.push_back("-DCMAKE_PREFIX_PATH=" + joined);
+    }
+    auto r = process(ProcessSpec{args, request.scratch, false});
+    if (r.code != 0) {
+        throw Error("find_package(" + request.package + " CONFIG) failed:\n" +
+                        trim(r.stderr_output.empty() ? r.output : r.stderr_output),
+                    2);
+    }
+    std::vector<ImportedTarget> targets;
+    {
+        std::istringstream in(read_file(dir / "build/cxx_make_module_targets.txt"));
+        for (std::string line; std::getline(in, line);) {
+            auto tab = line.find('\t');
+            if (tab == std::string::npos) {
+                continue;
+            }
+            auto key = line.substr(0, tab), value = line.substr(tab + 1);
+            if (key == "target") {
+                targets.push_back({value, {}, {}, {}});
+            } else if (targets.empty()) {
+                continue;
+            } else if (key == "type") {
+                targets.back().type = value;
+            } else if (key == "location") {
+                targets.back().location = value.ends_with("-NOTFOUND") ? "" : value;
+            } else {
+                targets.back().properties[key].push_back(value);
+            }
+        }
+    }
+    Project p;
+    p.origin = "cmake-package";
+    {
+        std::istringstream in(read_file(dir / "build/cxx_make_module_package.txt"));
+        for (std::string line; std::getline(in, line);) {
+            if (line.starts_with("version\t")) {
+                p.version = line.substr(8);
+            } else if (line.starts_with("dir\t") && line.size() > 4) {
+                p.cmake_configs.push_back(line.substr(4));
+            }
+        }
+    }
+    auto by_name = [&](std::string_view name) -> const ImportedTarget * {
+        for (const auto &t : targets) {
+            if (t.name == name) {
+                return &t;
+            }
+        }
+        return nullptr;
+    };
+    const ImportedTarget *chosen = nullptr;
+    if (!request.target.empty()) {
+        chosen = by_name(request.target);
+        if (chosen == nullptr) {
+            throw Error("imported target " + request.target + " not defined by " +
+                            request.package,
+                        2);
+        }
+    } else {
+        // Targets of the package's own namespace, libraries first.
+        std::vector<const ImportedTarget *> candidates;
+        auto ns = lower(request.package) + "::";
+        for (const auto &t : targets) {
+            if (lower(t.name).starts_with(ns)) {
+                candidates.push_back(&t);
+            }
+        }
+        if (candidates.empty()) {
+            for (const auto &t : targets) {
+                candidates.push_back(&t);
+            }
+        }
+        if (candidates.size() != 1) {
+            std::string list;
+            for (const auto *t : candidates) {
+                list += (list.empty() ? "" : ", ") + t->name;
+            }
+            throw Error(candidates.empty()
+                            ? "find_package(" + request.package +
+                                  ") defines no imported target"
+                            : "several imported targets (" + list +
+                                  "): choose one with --cmake-target",
+                        2);
+        }
+        chosen = candidates.front();
+    }
+    auto colon = chosen->name.find("::");
+    p.name = colon == std::string::npos ? chosen->name : chosen->name.substr(0, colon);
+    // The usage requirements a consumer of `chosen` receives, transitively.
+    std::set<std::string> visited;
+    Strings libraries;
+    std::function<void(const ImportedTarget &)> walk = [&](const ImportedTarget &t) {
+        if (!visited.insert(t.name).second) {
+            return;
+        }
+        auto props = [&](std::string_view key) -> const Strings & {
+            static const Strings none;
+            auto it = t.properties.find(key);
+            return it == t.properties.end() ? none : it->second;
+        };
+        for (const auto &d : props("INTERFACE_INCLUDE_DIRECTORIES")) {
+            auto item = plain_item(d);
+            if (item.empty()) {
+                p.notes.push_back(t.name + ": include directory not representable: " + d);
+                continue;
+            }
+            auto normal = fs::path(item).lexically_normal().string();
+            if (&t == chosen &&
+                std::ranges::find(p.include_dirs, normal) == p.include_dirs.end()) {
+                p.include_dirs.push_back(normal);
+            }
+            p.cflags.push_back("-I" + normal);
+        }
+        for (const auto &d : props("INTERFACE_SYSTEM_INCLUDE_DIRECTORIES")) {
+            if (auto item = plain_item(d); !item.empty()) {
+                p.cflags.push_back("-isystem");
+                p.cflags.push_back(item);
+            }
+        }
+        for (const auto &d : props("INTERFACE_COMPILE_DEFINITIONS")) {
+            if (auto item = plain_item(d); !item.empty()) {
+                p.definitions.push_back("-D" + item);
+                p.cflags.push_back("-D" + item);
+            } else {
+                p.notes.push_back(t.name + ": definition not representable: " + d);
+            }
+        }
+        for (const auto &d : props("INTERFACE_COMPILE_OPTIONS")) {
+            if (auto item = plain_item(d); !item.empty()) {
+                p.cflags.push_back(item);
+            } else {
+                p.notes.push_back(t.name + ": compile option not representable: " + d);
+            }
+        }
+        if (!t.location.empty()) {
+            p.libs.push_back(t.location);
+            libraries.push_back(t.location);
+        }
+        for (const auto &d : props("INTERFACE_LINK_OPTIONS")) {
+            if (auto item = plain_item(d); !item.empty()) {
+                p.libs.push_back(item);
+            }
+        }
+        for (const auto &d : props("INTERFACE_LINK_LIBRARIES")) {
+            auto item = plain_item(d);
+            if (item.empty()) {
+                p.notes.push_back(t.name + ": link item not representable: " + d);
+            } else if (const auto *dep = by_name(item)) {
+                walk(*dep);
+            } else if (item.find("::") != std::string::npos) {
+                p.notes.push_back(t.name + ": unknown target " + item);
+            } else if (item.starts_with("-") || item.starts_with("/")) {
+                p.libs.push_back(item);
+            } else {
+                p.libs.push_back("-l" + item);
+            }
+        }
+    };
+    walk(*chosen);
+    std::ranges::sort(p.include_dirs);
+    p.libraries = libraries;
+    if (!chosen->location.empty()) {
+        p.library_dir = fs::path(chosen->location).parent_path().string();
+        p.library_dir_is_default = default_library_dir(p.library_dir);
+    }
+    p.library_type = chosen->type == "SHARED_LIBRARY"    ? "shared"
+                     : chosen->type == "STATIC_LIBRARY"  ? "static"
+                     : chosen->type == "INTERFACE_LIBRARY" ? "header-only"
+                                                          : "unknown";
+    for (const auto &d : p.include_dirs) {
+        if (shared_include_dir(d)) {
+            list_named_headers(d, p.name, p.headers, p.notes);
+        } else {
+            list_headers(d, p.headers, p.notes);
+        }
+    }
+    std::ranges::sort(p.headers);
+    p.headers.erase(std::ranges::unique(p.headers).begin(), p.headers.end());
+    umbrella_headers(p);
+    p.notes.push_back("usage requirements of the imported target " + chosen->name);
+    return p;
+}
+
 std::string Project::json() const {
     std::ostringstream out;
     auto list = [&](const Strings &items) {
@@ -629,6 +903,7 @@ std::string Project::json() const {
         << ",\n  \"version\": " << json::quote(version)
         << ",\n  \"origin\": " << json::quote(origin)
         << ",\n  \"pkg_config\": " << json::quote(pkg_config)
+        << ",\n  \"default_search\": " << (default_search ? "true" : "false")
         << ",\n  \"pc_files\": ";
     list(pc_files);
     out << ",\n  \"include_dirs\": ";

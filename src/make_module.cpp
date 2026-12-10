@@ -12,6 +12,7 @@
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cxx::modgen {
@@ -29,6 +30,10 @@ struct Settings {
     Strings validate; // compilers; empty: automatic
     bool no_validate = false, require_all = false, publish = false,
          inspect_only = false, print = false, force = false;
+    // Explicit CMake operations.
+    std::string cmake_package, cmake_target, build_compiler;
+    Strings cmake_args;
+    bool build_install = false, keep_build = false;
     fs::path output;
 };
 
@@ -93,6 +98,18 @@ Settings parse(const Strings &args) {
                     s.validate.push_back(rest);
                 }
             }
+        } else if (is("--cmake-package")) {
+            s.cmake_package = value("--cmake-package");
+        } else if (is("--cmake-target")) {
+            s.cmake_target = value("--cmake-target");
+        } else if (is("--cmake-arg")) {
+            s.cmake_args.push_back(value("--cmake-arg"));
+        } else if (is("--build-compiler")) {
+            s.build_compiler = value("--build-compiler");
+        } else if (a == "--build-install") {
+            s.build_install = true;
+        } else if (a == "--keep-build") {
+            s.keep_build = true;
         } else if (a == "--no-validate") {
             s.no_validate = true;
         } else if (a == "--require-all") {
@@ -479,7 +496,11 @@ std::string complementary_pc(const Context &c) {
         << " (generated facade)\n"
         << "Version: " << (c.project.version.empty() ? "0" : c.project.version)
         << "\n";
-    if (!c.project.pkg_config.empty()) {
+    // Require the conventional package when a consumer's pkg-config finds
+    // it; a package reached only through extra search directories (a
+    // private prefix) has its flags written here instead.
+    const bool require = !c.project.pkg_config.empty() && c.project.default_search;
+    if (require) {
         out << "Requires: " << c.project.pkg_config;
         if (!c.project.version.empty()) {
             out << " = " << c.project.version;
@@ -487,15 +508,18 @@ std::string complementary_pc(const Context &c) {
         out << "\n";
     }
     Strings cflags, libs;
-    if (c.project.pkg_config.empty()) {
-        for (const auto &d : c.project.include_dirs) {
-            cflags.push_back("-I" + d);
+    if (!require) {
+        cflags = c.project.cflags;
+        if (cflags.empty()) {
+            for (const auto &d : c.project.include_dirs) {
+                cflags.push_back("-I" + d);
+            }
         }
     }
     append(cflags, c.settings.cflags);
     for (const auto &l : c.link_flags) {
-        // Everything the conventional package does not already provide.
-        if (std::ranges::find(c.project.libs, l) == c.project.libs.end()) {
+        // With Requires, only what the conventional package does not provide.
+        if (!require || std::ranges::find(c.project.libs, l) == c.project.libs.end()) {
             libs.push_back(l);
         }
     }
@@ -633,13 +657,144 @@ std::string choose_compiler_for_gcc() {
     return {};
 }
 
+// A cheap fingerprint of a source tree: every file's relative path, size
+// and modification time. Repository metadata and CMake build directories
+// inside the tree are skipped.
+std::string tree_fingerprint(const fs::path &root) {
+    std::vector<std::string> entries;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const auto &path = it->path();
+        if (it->is_directory(ec)) {
+            if (path.filename() == ".git" || fs::exists(path / "CMakeCache.txt", ec)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        struct stat st{};
+        if (::lstat(path.c_str(), &st) != 0) {
+            continue;
+        }
+        entries.push_back(path.lexically_relative(root).string() + '\0' +
+                          std::to_string(st.st_size) + '\0' +
+                          std::to_string(st.st_mtim.tv_sec) + '.' +
+                          std::to_string(st.st_mtim.tv_nsec));
+    }
+    if (ec) {
+        throw Error("cannot read the source tree " + root.string() + ": " + ec.message(), 2);
+    }
+    std::ranges::sort(entries);
+    return hash(pack(entries));
+}
+
+std::string cmake_executable() {
+    try {
+        return find_executable("cmake");
+    } catch (const Error &) {
+        throw Error("cmake is not installed (needed by --build-install)", 2);
+    }
+}
+
+// Configures, builds and installs a CMake source tree into a private
+// prefix of the registry, keyed by everything that affects the result.
+// The source tree is only read (out-of-source build); the installation is
+// renamed into place once complete.
+fs::path build_install(const Settings &s, std::ostream &err) {
+    const auto source = cxx::absolute(s.path);
+    std::error_code ec;
+    if (!fs::exists(source / "CMakeLists.txt", ec)) {
+        throw Error("--build-install needs a CMake source tree (no " +
+                        (source / "CMakeLists.txt").string() + ")",
+                    2);
+    }
+    const auto cmake = cmake_executable();
+    std::string compiler;
+    if (!s.build_compiler.empty()) {
+        compiler = find_executable(s.build_compiler);
+    }
+    Strings key_fields{source.string(), tree_fingerprint(source), compiler, s.standard};
+    append(key_fields, s.cmake_args);
+    const auto key = hash(pack(key_fields)).substr(0, 16);
+    auto name = source.filename().string();
+    check_component(name, "source directory name");
+    const auto root = packages_root();
+    prepare_registry(root);
+    private_dir(root / ".prefix");
+    private_dir(root / ".build");
+    const auto prefix = root / ".prefix" / (name + "-" + key);
+    Lock lock(root / (".lock-build-" + name + "-" + key));
+    if (fs::exists(prefix, ec)) {
+        err << "cxx_make_module: reusing the private installation " << prefix.string()
+            << "\n";
+        return prefix;
+    }
+    const auto build = root / ".build" / (name + "-" + key);
+    const auto staging = root / ".prefix" / (".staging-" + name + "-" + key);
+    fs::remove_all(staging, ec);
+    Strings configure{cmake, "-S", source.string(), "-B", build.string(),
+                      "-DCMAKE_BUILD_TYPE=Release",
+                      "-DCMAKE_INSTALL_PREFIX=" + prefix.string()};
+    try {
+        find_executable("ninja");
+        append(configure, {"-G", "Ninja"});
+    } catch (const Error &) {
+    }
+    if (!compiler.empty()) {
+        configure.push_back("-DCMAKE_CXX_COMPILER=" + compiler);
+    }
+    if (auto digits = s.standard.find_first_of("0123456789"); digits != std::string::npos) {
+        configure.push_back("-DCMAKE_CXX_STANDARD=" + s.standard.substr(digits));
+    }
+    append(configure, s.cmake_args);
+    auto step = [&](const std::string &what, const Strings &args) {
+        err << "cxx_make_module: " << what << "\n";
+        auto r = process(ProcessSpec{args, {}, true});
+        if (r.code != 0) {
+            err << excerpt(r.output, 60);
+            throw Error(what + " failed (" + build.string() + ")", 1);
+        }
+    };
+    step("configuring " + source.string(), configure);
+    step("building", {cmake, "--build", build.string(), "--parallel"});
+    step("installing into " + prefix.string(),
+         {cmake, "--install", build.string(), "--prefix", staging.string()});
+    if (::rename(staging.c_str(), prefix.c_str()) != 0) {
+        throw Error("cannot move the installation into place: " + prefix.string());
+    }
+    if (!s.keep_build) {
+        fs::remove_all(build, ec);
+    }
+    return prefix;
+}
+
 int generate(Context &c, std::ostream &out, std::ostream &err) {
     auto &s = c.settings;
-    inspect::Request request{s.path, s.package, s.pkg_config_path};
-    c.project = inspect::inspect(request);
+    if (s.build_install) {
+        s.path = build_install(s, err);
+    }
+    TempDir scratch(fs::temp_directory_path());
+    if (!s.cmake_package.empty()) {
+        inspect::CMakeRequest request;
+        request.package = s.cmake_package;
+        request.target = s.cmake_target;
+        if (!s.path.empty()) {
+            request.prefix_path.push_back(cxx::absolute(s.path).string());
+        }
+        request.scratch = scratch.path;
+        c.project = inspect::inspect_cmake_package(request);
+    } else {
+        inspect::Request request{s.path, s.package, s.pkg_config_path};
+        c.project = inspect::inspect(request);
+    }
     if (s.inspect_only) {
         out << c.project.json();
         return 0;
+    }
+    if (c.project.origin == "source-tree") {
+        throw Error("no installed package under " + s.path.string() + ": " +
+                        c.project.notes.back(),
+                    2);
     }
     c.ast_compiler = identify(s.compiler);
     if (c.ast_compiler.path.empty()) {
@@ -724,7 +879,6 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     }
 
     // The AST of a unit including the headers, read while Clang writes it.
-    TempDir scratch(fs::temp_directory_path());
     auto unit = scratch.path / "facade-ast.cpp";
     write_file(unit, header_unit(c));
     ast::DumpRequest dump_request;
@@ -863,6 +1017,18 @@ directory or a header.
   --print                 print the interface
   --inspect               print what was found about the package (JSON)
   --force                 generate even if the package announces modules
+
+Explicit CMake operations (they run CMake; discovery alone never does):
+  --cmake-package=NAME    evaluate find_package(NAME CONFIG) in a throwaway
+                          consumer project (PATH, if given, is the prefix)
+  --cmake-target=T        the imported target to use (default: the only one
+                          in the package's namespace)
+  --build-install         configure, build and install the CMake source
+                          tree PATH into a private prefix of the registry
+                          (out-of-source; the tree is only read)
+  --cmake-arg=ARG         extra argument for that configuration
+  --build-compiler=C      CMAKE_CXX_COMPILER for that build
+  --keep-build            keep its build directory
 )";
 }
 

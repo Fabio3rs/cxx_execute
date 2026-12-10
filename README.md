@@ -817,15 +817,47 @@ cxx_make_module --inspect /opt/xlnt            # só a descoberta, em JSON
     como o CppRequests) é recusado sem `--force`.
   - Vários `.pc` sob um mesmo prefixo pedem `--package`.
 
+**Operações explícitas com CMake**
+
+A descoberta não configura nem compila nada. Uma árvore de fontes sem
+instalação é só listada (`compile_commands.json` e replies da CMake File API
+existentes), e o erro sugere as opções abaixo.
+
+- **`--cmake-package=Nome [PREFIXO]`.** Avalia `find_package(Nome CONFIG)`
+  num projeto consumidor descartável e usa os `INTERFACE_*` do target
+  importado: o que um consumidor recebe, transitivamente, sem os flags
+  privados da biblioteca. Com mais de um target no namespace do pacote,
+  escolha um com `--cmake-target`.
+- **`--build-install`.** Configura, compila e instala a árvore CMake `PATH`
+  fora dela, num prefixo privado do registro
+  (`packages/.prefix/<nome>-<chave>`).
+  - A chave inclui uma impressão da árvore (caminho, tamanho e mtime de cada
+    arquivo, sem `.git` e diretórios de build), o compilador
+    (`--build-compiler`), o padrão e os `--cmake-arg`.
+  - A mesma chave reaproveita a instalação.
+  - A árvore de fontes só é lida, e o diretório de build é apagado no fim
+    (`--keep-build` o mantém).
+
+O `.pc` complementar declara `Requires:` do pacote original quando o
+`pkg-config` do consumidor o encontra sem diretórios extras. Num prefixo
+privado, ele traz os próprios `Cflags`/`Libs`, com rpath.
+
+```sh
+cxx_make_module ~/src/xlnt --build-install --build-compiler g++-14 \
+    --cmake-arg=-DTESTS=OFF --publish
+PKG_CONFIG_PATH=~/.local/share/cxx_execute/packages/xlnt/pkgconfig \
+    cxx_execute --modules --package=xlnt-modules \
+    --source="$(pkg-config --variable=cxx_module_xlnt xlnt-modules)" app.cpp
+```
+
 **Limitações conhecidas desta etapa**
 
-- **Árvore de fontes sem instalação.** É inspecionada (`compile_commands.json`
-  e replies da CMake File API existentes), mas ainda não é compilada e
-  instalada pela ferramenta.
-- **Pacotes só com CMake.** A configuração de pacote CMake de quem não tem
-  pkg-config ainda não é avaliada.
+- **Uso manual.** O `cxx_execute` ainda não encontra módulos do registro
+  sozinho: `--package` e `--source` são explícitos.
 - **Headers por convenção de nome.** Num diretório de include compartilhado
   (`/usr/include`), os headers do pacote são os nomeados como ele.
+- **Instalações antigas ficam.** As instalações privadas de versões
+  anteriores da árvore não são removidas automaticamente.
 
 ### Banco de compilação
 
