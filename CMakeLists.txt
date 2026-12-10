@@ -47,8 +47,10 @@ add_executable(cxx_make_module src/make_module_main.cpp)
 target_link_libraries(cxx_make_module PRIVATE cxx_execute_lib)
 target_include_directories(cxx_make_module PRIVATE src)
 
-install(TARGETS cxx_execute RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(TARGETS cxx_execute cxx_make_module RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES docs/module-discovery.md DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+install(FILES third_party/picosha2/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party/picosha2)
 
 if(ENABLE_TESTS)
   enable_testing()

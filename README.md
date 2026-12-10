@@ -1,32 +1,91 @@
 # cxx_execute
 
-Executor de scripts C++ para Linux, com GCC/Clang, PCH nativa e cache persistente.
-O launcher usa o compilador instalado e substitui seu processo pelo programa
-compilado. Não há daemon, interpretador, shell de compilação ou runtime próprio.
+Execute arquivos C++ como scripts no Linux, com GCC ou Clang, descoberta de
+módulos e dependências, compilação incremental e cache persistente de código
+nativo. A ideia é experimentar uma ergonomia de scripting semelhante à de
+Python, preservando a linguagem e a toolchain C++.
+
+> [!WARNING]
+> **CÓDIGO ABSOLUTAMENTE EXPERIMENTAL, INICIALMENTE FOCADO EM USO PRÓPRIO E DE ESTUDO.**
+>
+> Este é um projeto pessoal de pesquisa e prototipagem, em estágio inicial.
+> A CLI, os formatos de configuração, os contratos de cache e a implementação
+> podem mudar sem aviso. Podem existir bugs, incompatibilidades e resultados
+> incorretos de compilação, descoberta ou invalidação de artefatos, mesmo com
+> os testes atuais passando. Não utilize em produção, sistemas críticos ou
+> operações sobre dados importantes. Não há garantia de estabilidade,
+> compatibilidade, segurança ou suporte.
+>
+> **Não é uma sandbox.** Scripts, bibliotecas, ferramentas de compilação e
+> configurações CMake executam com as permissões do usuário. Use somente código
+> e projetos confiáveis; não execute como root.
+
+Este projeto foi desenvolvido com a assistência de agentes LLM de programação
+(Claude e Codex).
+
+## Motivação e capacidades
+
+O launcher usa o compilador instalado para construir um executável nativo e
+substitui seu próprio processo pelo programa compilado. Não há daemon,
+interpretador, shell de compilação ou runtime próprio.
+
+- Shebang em arquivos `.cpp`, com argumentos, stdin, stdout e código de saída.
+- Headers tradicionais e named modules C++20+, com descoberta automática de
+  interfaces locais, módulos instalados e dependências transitivas.
+- Resolução de flags e bibliotecas por `pkg-config`, quando há metadados adequados.
+- PCH opcional, cache de executáveis, objetos e interfaces de módulos
+  (BMI/CMI) e builds paralelos com múltiplas unidades de tradução.
+- Scripts independentes podem compartilhar uma pasta sem que seus `.cpp`
+  vizinhos sejam compilados automaticamente.
+- `cxx_make_module`: gerador experimental de fachadas modulares a partir de
+  bibliotecas existentes, usando Clang AST e PCH seletiva.
+- Diagnósticos, métricas, benchmarks e testes de integração reproduzíveis.
+
+A execução ordinária não baixa, instala nem gera bibliotecas implicitamente.
+O suporte a Conan e a integração do gerador ao CLI principal são trabalhos
+futuros, não funcionalidades disponíveis nesta revisão.
 
 ## Compilar, testar e instalar
 
-Requisitos: Linux, compilador C++23, CMake 3.20+ e um gerador de build.
-Testes de integração e benchmarks são scripts C++ executados pelo próprio
-`cxx_execute`, sem Python. O launcher implementa SHA-256 próprio
-(`src/sha256.cpp`), com instruções SHA-NI selecionadas em tempo de execução
-e fallback portátil; o build não baixa dependências nem usa bibliotecas
-criptográficas externas. Os scripts de teste e benchmark usam o PicoSHA2
-incorporado em `third_party/picosha2`, com revisão e licença.
+Requisitos do launcher: Linux, compilador C++23, CMake 3.20+ e um gerador de
+build (por exemplo, Ninja ou Make). `pkg-config`/`pkgconf` é necessário para
+usar a resolução baseada em pacotes. Para módulos, use GCC 14+ ou Clang com
+`clang-scan-deps` da mesma versão; `import std` requer Clang e uma libc++ com
+os fontes dos módulos e o manifesto correspondente. O gerador de fachadas
+necessita de Clang, mesmo quando os scripts são compilados com GCC. O Clang
+23.1.2 com libc++ usado nos testes e experimentos foi instalado com o
+[llvmup](https://github.com/Fabio3rs/llvmup).
 
 ```bash
+git clone https://github.com/Fabio3rs/cxx_execute.git
+cd cxx_execute
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 export PATH="$PWD/build:$PATH"
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Inclua `~/.local/bin` no `PATH`. Para escolher o compilador do **launcher**, use
+Para escolher o compilador do **launcher**, use
 `-DCMAKE_CXX_COMPILER=g++` ou `clang++` em um diretório de build separado. O
 compilador dos **scripts** é escolhido em tempo de execução. Use
 `-DENABLE_TESTS=OFF` para desativar os testes e
 `-DENABLE_SANITIZERS=ON` para instrumentar o launcher durante desenvolvimento.
+
+O build do launcher não baixa dependências nem precisa de bibliotecas
+criptográficas externas; o SHA-256 próprio tem seleção de SHA-NI em tempo de
+execução e fallback portátil. A maioria dos testes de integração e benchmarks
+são scripts C++ executados pelo próprio `cxx_execute`. Alguns testes opcionais
+com bibliotecas externas e o benchmark de AST/PCH usam Python. Testes e
+benchmarks usam o PicoSHA2 incorporado em `third_party/picosha2`, com revisão e
+licença próprias.
+
+## Exemplos rápidos
+
+### 1. Um script C++ convencional
+
+Salve como `hello.cpp`:
 
 ```cpp
 #!/usr/bin/env -S cxx_execute
@@ -43,13 +102,178 @@ int main(int argc, char** argv) {
 chmod +x hello.cpp
 ./hello.cpp foo bar
 cxx_execute hello.cpp foo bar
-CXX=clang++ cxx_execute examples/print.cpp
 ```
 
-O modo C++23 não garante que a biblioteca padrão tenha todas as funcionalidades.
-Por exemplo, o GCC 13 instalado no ambiente de desenvolvimento não fornece
-`<print>`; o Clang 21 com libstdc++ 14 fornece. O agregador padrão só inclui
-`<print>` e `<format>` quando disponíveis. Não há implementação substituta.
+### 2. Um módulo local, sem build system adicional
+
+Crie `arithmetic.cppm` na mesma pasta do script:
+
+```cpp
+export module arithmetic;
+
+export constexpr int multiply(int a, int b) {
+    return a * b;
+}
+```
+
+Salve `multiply.cpp`:
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+#include <iostream>
+import arithmetic;
+
+int main() {
+    std::cout << multiply(6, 7) << '\n';
+}
+```
+
+```bash
+chmod +x multiply.cpp
+./multiply.cpp  # 42, com uma toolchain compatível com módulos
+./multiply.cpp  # reutiliza o binário em cache quando válido
+```
+
+O provedor `arithmetic.cppm` é encontrado pelo nome do módulo. Não é
+necessário informar `--modules` ou `--source` para este exemplo.
+
+### 3. A biblioteca padrão como módulo: `import std;`
+
+Salve `std_hello.cpp`:
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+import std;
+
+int main() {
+    std::println("Hello from C++ modules!");
+}
+```
+
+Com Clang, o scanner correspondente e uma libc++ que forneça `std.cppm`,
+configure o script uma vez. Arquivo adjacente `std_hello.cpp.cxx.conf`:
+
+```toml
+compiler = "clang++"
+standard = "c++23"
+cxxflags = ["-stdlib=libc++"]
+ldflags = ["-stdlib=libc++"]
+```
+
+```bash
+chmod +x std_hello.cpp
+./std_hello.cpp
+```
+
+Use o caminho do Clang que efetivamente encontra o manifesto da libc++ e
+suporta `<print>` (por exemplo, uma toolchain instalada com o
+[llvmup](https://github.com/Fabio3rs/llvmup) e colocada no `PATH`). A ferramenta não troca o compilador nem a biblioteca
+padrão automaticamente. As BMIs da biblioteca padrão podem ser reutilizadas
+entre scripts compatíveis. `import std` no GCC 14 não é suportado nesta versão.
+
+### 4. Importar uma biblioteca instalada: cpprequests
+
+O [cpprequests](https://github.com/Fabio3rs/cpprequests) oferece o módulo
+`cpprequests` quando construído com `CPPREQUESTS_BUILD_MODULES=ON`. Instale
+uma variante compatível com a toolchain escolhida e garanta que o seu
+`cpprequests.pc` seja encontrado pelo `pkg-config` (use `PKG_CONFIG_PATH`
+para prefixos não padrão).
+
+Salve `http_get.cpp`:
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+#include <iostream>
+import cpprequests;
+
+int main() {
+    HttpRequest client;
+    auto response = client.request(HttpMethod::GET, "https://httpbin.org/get");
+    std::cout << response.text << '\n';
+}
+```
+
+```bash
+cxx_execute modules find cpprequests
+chmod +x http_get.cpp
+./http_get.cpp
+```
+
+Este exemplo faz uma requisição externa. Prefira Clang para a variante com
+nlohmann/json, pois há limitações conhecidas no GCC 14. Bibliotecas C++
+compiladas contra libc++ e libstdc++ não são intercambiáveis: ao combinar
+`import std` com pacotes C++, use versões construídas para a mesma ABI.
+
+### 5. Gerar um módulo para uma biblioteca que não o oferece: xlnt
+
+Com [xlnt](https://github.com/xlnt-community/xlnt) já instalado em um prefixo
+compatível, por exemplo `/opt/xlnt`:
+
+```bash
+cxx_make_module /opt/xlnt --compiler=clang++ --std=c++23 --publish
+cxx_execute modules find xlnt
+```
+
+Ou, a partir de um checkout confiável do xlnt com submódulos inicializados,
+construa e instale explicitamente em um prefixo privado:
+
+```bash
+cxx_make_module ./xlnt --build-install --build-compiler=clang++ \
+    --compiler=clang++ --std=c++23 \
+    --cmake-arg=-DXLNT_CXX_LANG=23 --cmake-arg=-DSTATIC=ON \
+    --cmake-arg=-DTESTS=OFF --publish
+```
+
+Salve `sheet.cpp`:
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+import xlnt;
+
+int main() {
+    xlnt::workbook wb;
+    auto ws = wb.active_sheet();
+    ws.cell("A1").value("C++ modules");
+    ws.cell("A2").value(42);
+    wb.save("example.xlsx");
+}
+```
+
+```bash
+cxx_execute --compiler clang++ sheet.cpp
+```
+
+Com a mesma toolchain escolhida na configuração, também funciona com
+`chmod +x sheet.cpp; ./sheet.cpp`. O exemplo cria ou sobrescreve `example.xlsx`
+no diretório atual; use uma pasta de testes. A fachada publicada fica no
+registro persistente. Os artefatos compilados ficam no cache, separados do
+registro. Para avaliar a geração sem a otimização da AST, use
+`--ast-pch=off`; `--ast-pch=verify` compara as fachadas quando a otimização
+é aplicável.
+
+### 6. Diagnosticar a descoberta e o cache
+
+```bash
+cxx_execute modules paths
+cxx_execute modules capabilities
+cxx_execute modules find xlnt
+cxx_execute modules list
+cxx_execute --verbose --timings --metrics multiply.cpp
+cxx_execute --cache=strict multiply.cpp
+cxx_execute cache stats
+```
+
+Por padrão, o modo `source` reutiliza o binário conforme o contrato descrito
+na seção de cache: alterações em pacotes instalados podem exigir `--rebuild`
+ou `--cache=strict`. Os números de desempenho dependem da máquina e da
+ferramenta selecionada. Consulte os [benchmarks](benchmarks/RESULTS.md) e a
+[documentação de descoberta de módulos](docs/module-discovery.md) antes de
+interpretar os resultados experimentais.
+
+O restante deste README é o manual técnico. O modo C++23 não garante que a
+biblioteca padrão tenha todas as funcionalidades; o agregador PCH padrão só
+inclui `<print>` e `<format>` quando disponíveis. Não há implementação
+substituta.
 
 ## CLI e argumentos
 
@@ -756,8 +980,8 @@ import httplib;      // cpp-httplib.pc: cxx_modules=httplib
 biblioteca C/C++ instalada que não tem módulo próprio. É uma ferramenta
 separada: o `cxx_execute` não a chama. Publicada com `--publish`, a fachada vai
 para o registro, que está no caminho de busca de módulos. Depois disso,
-`import <módulo>;` funciona sem flags (o pacote `<pkg>-modules` do registro dá
-as flags e as bibliotecas).
+`import nome;` funciona sem flags, desde que a ferramenta encontre uma
+variante compatível (o pacote `<pkg>-modules` fornece as flags e bibliotecas).
 
 ```sh
 cxx_make_module /opt/xlnt --output out/        # prefixo com lib/pkgconfig/xlnt.pc
@@ -771,10 +995,10 @@ cxx_make_module --inspect /opt/xlnt            # só a descoberta, em JSON
 - A interface inclui os headers no global module fragment e reexporta os
   nomes com `export namespace ns { using ::ns::nome; }`, a mesma estratégia
   do módulo `std` da libc++. As declarações continuam anexadas ao módulo
-  global. Quem inclui os headers e quem importa o módulo nomeiam as mesmas
-  entidades, e não há definição duplicada: o objeto da interface só define o
-  inicializador do módulo. Templates, CTAD, ADL e friends ocultos funcionam
-  como com `#include`.
+  global. O objetivo é preservar as entidades originais e compartilhar a
+  implementação entre consumidores de headers e módulos. Templates, CTAD,
+  ADL e friends ocultos têm cobertura experimental, com limitações de API e
+  compilador; não há garantia de equivalência integral com `#include`.
 - Os nomes vêm do AST do Clang (`-ast-dump=json`, sem corpos de função), lido
   em streaming enquanto o compilador escreve. Esse dump passa de 100 níveis de
   profundidade. Quase todo o seu volume é do `std` e das dependências, que por
@@ -804,9 +1028,10 @@ uma PCH, e o dump fica com pouco mais que o pacote. No CppRequests, ele cai de
   - os headers que declaram os nomes de `--export-dependency`. Eles são
     achados pelo texto e, para nomes formados por macro, por um dump
     filtrado através da PCH. O resultado fica guardado como dica.
-- **A prova.** A unidade é pré-processada de novo com esses headers primeiro.
-  Arquivo por arquivo, os tokens têm de ser os da unidade original, só com as
-  linhas desses headers movidas. É o que o parser lê. Isso cobre:
+- **Verificação do pré-processamento.** A unidade é pré-processada de novo
+  com esses headers primeiro. Arquivo por arquivo, os tokens têm de ser os da
+  unidade original, só com as linhas desses headers movidas. Essa comparação
+  busca detectar, entre outros efeitos:
   - macros nos dois sentidos: o pacote configura a dependência antes de
     incluí-la, ou testa uma macro que a dependência só define depois;
   - `__COUNTER__` e `__has_include`.
@@ -814,25 +1039,27 @@ uma PCH, e o dump fica com pouco mais que o pacote. No CppRequests, ele cai de
   Um header cujo efeito mudaria fica no lugar e a comparação se repete. O
   suspeito é o header movido que define uma macro citada no arquivo onde a
   diferença aparece. Headers relidos sem include guard, como o
-  `<bits/version.h>` da libstdc++, não impedem nada.
+  `<bits/version.h>` da libstdc++, não impedem necessariamente a otimização.
 - **A PCH é a do `cxx_execute`.** Ela é construída com os mesmos flags,
   validada pelo conteúdo de cada header lido e reusada enquanto nada muda. O
   manifesto também confere que ela leu exatamente os headers esperados. Uma
   dependência alterada reconstrói a PCH.
-- **Fallback.** Às vezes a prova falha ou algo não pode ser verificado, por
-  exemplo uma using-declaration de um nome pré-compilado que o pacote também
-  exporta. Nesse caso o dump é o da unidade inteira, e o motivo aparece no
+- **Fallback.** Quando as verificações falham ou algo não pode ser verificado,
+  por exemplo uma using-declaration de um nome pré-compilado que o pacote
+  também exporta, o dump é o da unidade inteira e o motivo aparece no
   resumo e em `generation.json` (`ast.fallback`).
 - **Modos:** `on` falha em vez de usar o fallback, `off` desliga a PCH, e
-  `verify` gera dos dois jeitos e falha se os resultados (interface,
-  exclusões, notas) diferirem. `generation.json` registra os headers
-  pré-compilados, os que ficaram e por quê, e o tempo de cada etapa.
+  `verify` compara a interface, exclusões, cobertura e notas quando ambos os
+  caminhos são aplicáveis. Se o prefixo não puder ser usado, `verify` pode
+  seguir somente pelo dump convencional; confira o relatório.
+  `generation.json` registra os headers pré-compilados, os que ficaram e
+  por quê, e o tempo de cada etapa.
 - **Só para ler o AST.** A interface gerada e a validação não usam a PCH.
-- **O que a prova não cobre.** A ordem das declarações muda: o código do
-  pacote que vem antes de um include externo passa a ver as declarações
-  desse header. Isso só pesa numa chamada não dependente cujo conjunto de
-  overloads o header estende, no tipo de uma declaração (os corpos são
-  pulados). `--ast-pch=verify` compara os dois resultados.
+- **Limite da verificação.** A igualdade dos tokens por arquivo não garante
+  igualdade semântica: antecipar declarações pode alterar lookup, resolução
+  de overloads e tipos deduzidos. A comparação de fachadas também não é uma
+  prova de equivalência de toda a AST nem de toda a API. Em caso de dúvida,
+  use `--ast-pch=off` e valide os consumidores reais.
 
 **O que é exportado**
 
@@ -949,29 +1176,36 @@ existentes), e o erro sugere as opções abaixo.
     arquivo, sem `.git` e diretórios de build), o compilador
     (`--build-compiler`), o padrão e os `--cmake-arg`.
   - A mesma chave reaproveita a instalação.
-  - A árvore de fontes só é lida, e o diretório de build é apagado no fim
-    (`--keep-build` o mantém).
+  - O gerador configura a compilação fora da árvore de fontes e apaga o
+    diretório de build no fim (`--keep-build` o mantém). O próprio projeto
+    CMake pode ter efeitos adicionais, portanto use apenas fontes confiáveis.
 
 O `.pc` complementar declara `Requires:` do pacote original quando o
 `pkg-config` do consumidor o encontra sem diretórios extras. Num prefixo
 privado, ele traz os próprios `Cflags`/`Libs`, com rpath.
 
 ```sh
-cxx_make_module ~/src/xlnt --build-install --build-compiler g++-14 \
-    --cmake-arg=-DTESTS=OFF --publish
-PKG_CONFIG_PATH=~/.local/share/cxx_execute/packages/xlnt/pkgconfig \
-    cxx_execute --modules --package=xlnt-modules \
-    --source="$(pkg-config --variable=cxx_module_xlnt xlnt-modules)" app.cpp
+cxx_make_module ~/src/xlnt --build-install --build-compiler=clang++ \
+    --compiler=clang++ --std=c++23 \
+    --cmake-arg=-DXLNT_CXX_LANG=23 --cmake-arg=-DTESTS=OFF --publish
+cxx_execute modules find xlnt
+cxx_execute --compiler clang++ sheet.cpp  # import xlnt; no script
 ```
 
 **Limitações conhecidas desta etapa**
 
-- **Uso manual.** O `cxx_execute` ainda não encontra módulos do registro
-  sozinho: `--package` e `--source` são explícitos.
+- **Geração explícita.** A descoberta do registro já é automática, mas o
+  gerador é chamado separadamente; um `import` nunca dispara geração ou
+  instalação de bibliotecas por conta própria.
 - **Headers por convenção de nome.** Num diretório de include compartilhado
   (`/usr/include`), os headers do pacote são os nomeados como ele.
-- **Instalações antigas ficam.** As instalações privadas de versões
-  anteriores da árvore não são removidas automaticamente.
+- **Variantes e instalações antigas.** A publicação usa um diretório por
+  pacote, substituindo a fachada anterior. As instalações privadas de
+  versões anteriores da árvore não são removidas automaticamente. Não há
+  seleção completa de variantes por ABI ou perfil de gerenciador de pacotes.
+- **Reutilização da instalação privada.** A chave usa os metadados da árvore
+  e os argumentos de configuração, não caracteriza integralmente o ambiente
+  de build ou a identidade de todos os insumos externos.
 
 ### Banco de compilação
 
@@ -1147,28 +1381,66 @@ quando a entrada falta:
 `tools/real_library_prefixes.sh` constrói os prefixos a partir dos checkouts
 e imprime as variáveis.
 
-A validação local anterior passou nos testes unitários e em 25 testes de integração
-sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
-ASan/UBSan e instalação também foram verificados. O `clang-format` passou com a
-configuração do repositório. O `clang-tidy` foi executado; ainda há avisos de
-estilo e interoperabilidade com APIs POSIX a tratar. O registro está em
-[tests/validation.json](tests/validation.json).
+O histórico de validação anterior está em
+[tests/validation.json](tests/validation.json). Para resultados mais recentes,
+consulte os [workflows de CI](https://github.com/Fabio3rs/cxx_execute/actions)
+e [benchmarks/RESULTS.md](benchmarks/RESULTS.md). As suites incluem testes
+unitários, subprocessos, varredura, builds, descoberta e geração de módulos.
+Casos com bibliotecas reais podem ser pulados quando os insumos não estão
+presentes; aprovação da CI não demonstra cobertura de todas as variantes.
+
+### Resultados experimentais de desempenho
+
+No ambiente de referência do projeto (GCC 14 e Clang 23.1.2 instalado com o
+llvmup), os benchmarks de
+descoberta registram hits diretos tipicamente de 2–3 ms, sem processos de
+compilação ou buscas de módulos. O primeiro build é substancialmente mais
+caro. O rastreamento de lookups evitou o custo da varredura recursiva em
+fixtures com até 100.000 diretórios irrelevantes (há fallback conservador).
+
+No experimento de AST/PCH com Clang 23, cinco amostras e PCH reutilizada:
+
+| Biblioteca | AST com `skip-function-bodies` | AST com PCH + `skip-function-bodies` | Tempo sem PCH | Tempo com PCH reutilizada |
+|---|---:|---:|---:|---:|
+| xlnt | 471 MB | 31 MB | 1,60 s | 0,60 s |
+| CppRequests | 898 MB | 4,5 MB | 2,39 s | 0,77 s |
+
+Os resultados dependem do ambiente, dos headers, das variantes do pacote e dos
+nomes reexportados. A comparação com o módulo manual do CppRequests obteve
+168/168 nomes com os mesmos filtros; isso não comprova equivalência integral
+da API. Consulte [os resultados e a metodologia](benchmarks/RESULTS.md) e
+`benchmarks/ast-pch-results.json` para reproduzir as medições.
 
 ## Organização e limites
 
-`src/config.cpp` trata CLI/configuração; `compiler.cpp` identifica toolchains e
-classifica flags; `pch.cpp` implementa os dois backends; `dependency.cpp` lê
-depfiles e manifests; `cache.cpp` cuida de armazenamento/limpeza; `process.cpp`
-isola subprocessos e execução; `runner.cpp` coordena o fluxo em estágios
-(lookup rápido, toolchain, pacotes, varredura, plano, build); `build.cpp`
-contém o plano, o escalonador e o build de programas e módulos. `util.cpp` reúne
-hash, serialização, arquivos e locks. `scan.cpp` (backends), `graph.cpp`,
-`scan_cli.cpp`, `packages.cpp`, `dpkg_index.cpp` e `json.cpp` implementam a
-descoberta de dependências e pacotes.
+| Subsistema | Arquivos principais |
+|---|---|
+| CLI, opções e coordenação | `config.cpp`, `runner.cpp` |
+| Toolchain e subprocessos | `toolchain.cpp`, `flags.cpp`, `process.cpp` |
+| PCH, cache, manifests e lookups | `pch.cpp`, `cache.cpp`, `artifact_store.cpp`, `dependency.cpp`, `lookup.cpp` |
+| Varredura, pacotes e grafo | `scan.cpp`, `graph.cpp`, `packages.cpp`, `dpkg_index.cpp` |
+| Builds incrementais e módulos | `build.cpp`, `module_resolver.cpp`, `module_manifest.cpp`, `modules_cli.cpp` |
+| Geração de fachadas | `clang_ast.cpp`, `ast_prefix.cpp`, `project_inspect.cpp`, `module_facade.cpp`, `make_module.cpp` |
 
-Header units e `import std` no GCC não são suportados, e não há build de
-módulos sem rastreamento. Não implementa REPL,
-daemon, cache remoto ou outros sistemas operacionais. Uma PCH grande
-pode custar mais que uma compilação simples; a prioridade é cache hit correto.
-Perfis de headers menores e redução dos custos de validação são próximos passos
-a avaliar com os benchmarks, preservando o contrato de validade.
+Os arquivos acima estão em `src/`. Esta arquitetura continua experimental.
+Header units e `import std` no GCC 14 não são suportados. O suporte a named
+modules depende do compilador e da configuração da biblioteca padrão. O GCC 14
+possui limitações conhecidas com cpprequests + nlohmann/json e cpp-httplib.
+Não há build de módulos sem rastreamento. O auto-link pode ser inconclusivo ou
+ambíguo quando faltam metadados. Não há garantia de detecção de todas as
+incompatibilidades de ABI. Use `--cache=strict` ou `--rebuild` de acordo com o
+contrato de cache e a alteração realizada; uma PCH grande pode custar mais que
+uma compilação simples.
+
+Não implementa REPL, daemon, cache remoto, sandbox ou outros sistemas
+operacionais. A integração com Conan, a gestão de múltiplas variantes de
+fachadas e a integração do gerador ao CLI são possíveis evoluções, ainda não
+disponíveis. A prioridade continua sendo pesquisa, uso pessoal e correção do
+cache, não estabilidade de produto.
+
+## Licença
+
+O código próprio do projeto é disponibilizado sob a [MIT License](LICENSE).
+O código de terceiros conserva suas licenças e avisos originais, incluindo
+[PicoSHA2](third_party/picosha2/LICENSE). A licença permissiva não implica
+adequação do software experimental a uso em produção.

@@ -393,7 +393,8 @@ para carregar libcurl e suas dependências.
 
 Máquina: AMD Ryzen 9 5900X (24 threads), Linux 6.14.0-1020-oem. Host
 compartilhado, sem isolamento de CPU. Compiladores: GCC 14.2.0 e Clang 23.1.2
-(o `clang++` do PATH; também o do `import std`, com a libc++ e seus módulos).
+(o `clang++` do PATH, instalado com o [llvmup](https://github.com/Fabio3rs/llvmup);
+também o do `import std`, com a libc++ e seus módulos).
 Launchers compilados em Release com o mesmo Clang 23.1.2:
 
 - **atual**: `481603d` (lookup tracking, correções do passo 1, métricas),
