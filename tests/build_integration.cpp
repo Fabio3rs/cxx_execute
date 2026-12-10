@@ -778,6 +778,24 @@ int main(int argc, char **argv) {
                           1);
              }
 
+             if (!clang_modules.empty()) {
+                 f.file("dep.cppm", "export module dep;\nexport int "
+                                    "hidden_value(){return 6;}\n");
+                 f.file("hidden_import.hpp", "import dep;\n");
+                 auto from_header = f.file(
+                     "from_header.cpp", "#include \"hidden_import.hpp\"\n"
+                                        "int main(){return hidden_value();}\n");
+                 for (const auto *mode : {"source", "strict", "exists"}) {
+                     auto cache = "--cache=" + std::string(mode);
+                     f.script(clang_modules, {cache, "--modules=off"},
+                              from_header, 1);
+                     f.script(clang_modules, {cache, "--modules=auto"},
+                              from_header, 6);
+                     f.script(clang_modules, {cache, "--modules=off"},
+                              from_header, 1);
+                 }
+             }
+
              // An import the lexical test cannot see (in an included
              // header): the plain build fails, the scanner confirms, and
              // the build runs again with modules.

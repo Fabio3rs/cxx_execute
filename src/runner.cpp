@@ -261,10 +261,11 @@ std::string Invocation::policy_fields() const {
         !o_.module_paths_directory.empty() || !o_.module_paths_config.empty() ||
         !module_path.empty() || !o_.default_module_paths;
     const bool no_auto_link = o_.auto_link_policy == FeaturePolicy::Disabled;
+    const bool modules_explicit = o_.modules_policy != FeaturePolicy::Automatic;
     if (!o_.dependency_tracking && !o_.auto_link && !o_.modules &&
         o_.packages.empty() && o_.sources.empty() && !o_.static_link &&
         !o_.workspace_artifacts && !o_.compile_commands && !module_paths &&
-        !no_auto_link) {
+        !no_auto_link && !modules_explicit) {
         return {};
     }
     // compile_commands too: a run asking for the database builds it (a
@@ -294,6 +295,11 @@ std::string Invocation::policy_fields() const {
     }
     if (no_auto_link) {
         fields.emplace_back("auto-link-off");
+    }
+    if (modules_explicit) {
+        fields.emplace_back(o_.modules_policy == FeaturePolicy::Disabled
+                                ? "modules-off"
+                                : "modules-on");
     }
     return pack(fields);
 }
