@@ -129,6 +129,30 @@ int main() {
 
         // 5. Missing executable and empty command handling.
         {
+            TempDir rendezvous(fs::temp_directory_path());
+            auto ready = (rendezvous.path / "ready").string();
+            require(::mkfifo(ready.c_str(), 0600) == 0, "cancellation FIFO");
+            auto start = Clock::now();
+            auto results = run_processes(
+                {{{"/bin/sh", "-c",
+                   "(trap '' TERM; echo ready > \"$1\"; exec sleep 10) &",
+                   "leader", ready},
+                  {},
+                  true},
+                 {{"/bin/sh", "-c", "read -r ready < \"$1\"; exit 7", "failure",
+                   ready},
+                  {},
+                  true}},
+                2, true);
+            require(Clock::now() - start < std::chrono::seconds(3),
+                    "descendant holding a pipe survived cancellation");
+            require(results[0].canceled && results[1].code == 7 &&
+                        !results[1].canceled,
+                    "cancellation preserves the triggering failure");
+        }
+
+        // Missing executable and empty command handling.
+        {
             auto r = process({"/nonexistent/binary/cxx_execute_test"});
             require(r.code == 127, "missing executable returns 127");
 

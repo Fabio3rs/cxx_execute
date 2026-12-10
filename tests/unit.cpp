@@ -1,9 +1,11 @@
 #include "build.hpp"
 #include "config_file.hpp"
 #include "cxx_execute.hpp"
+#include "internal.hpp"
 #include "sha256.hpp"
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -310,6 +312,37 @@ int main() {
             require(refreshed_copy.valid(reason, refreshed, parallel) &&
                         refreshed,
                     "same content after replacement refreshes metadata");
+        }
+
+        {
+            std::promise<void> compiler_ready;
+            auto ready = compiler_ready.get_future();
+            bool failed = false;
+            const auto start = Clock::now();
+            try {
+                run_graph(
+                    {{}, {}}, 2, [&](std::size_t task, std::stop_token stop) {
+                        if (task == 0) {
+                            require(ready.wait_for(std::chrono::seconds(3)) ==
+                                        std::future_status::ready,
+                                    "sibling compiler did not start");
+                            throw Error("compiler failed", 7);
+                        }
+                        ProcessSpec compiler{
+                            {"/bin/sh", "-c", "echo ready; exec sleep 10"},
+                            {},
+                            false};
+                        compiler.stdout_sink = [&](std::string_view) {
+                            compiler_ready.set_value();
+                        };
+                        process(compiler, stop);
+                    });
+            } catch (const Error &e) {
+                failed = e.code == 7;
+            }
+            require(
+                failed && Clock::now() - start < std::chrono::seconds(3),
+                "graph cancels running compilers and preserves the failure");
         }
 
         {

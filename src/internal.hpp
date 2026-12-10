@@ -2,9 +2,13 @@
 // Helpers shared by the launcher's translation units; not part of the
 // library interface.
 #include "cxx_execute.hpp"
+#include <stop_token>
 #include <sys/stat.h>
 
 namespace cxx {
+struct TaskCanceled {};
+Result process(const ProcessSpec &spec, std::stop_token stop);
+
 FileStat to_file_stat(const struct stat &status);
 
 // Opens for reading with O_CLOEXEC; value < 0 on failure (errno set).

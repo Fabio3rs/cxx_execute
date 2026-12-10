@@ -84,7 +84,8 @@ std::string BuildPlan::describe() const {
 }
 
 void run_graph(const std::vector<std::vector<std::size_t>> &after,
-               unsigned limit, const std::function<void(std::size_t)> &work) {
+               unsigned limit,
+               const std::function<void(std::size_t, std::stop_token)> &work) {
     const auto count = after.size();
     if (count == 0) {
         return;
@@ -109,6 +110,7 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
     std::condition_variable changed;
     std::size_t running = 0, finished = 0;
     std::map<std::size_t, std::exception_ptr> errors;
+    std::stop_source stop;
     auto worker = [&] {
         std::unique_lock lock(mutex);
         for (;;) {
@@ -123,8 +125,11 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
             ++running;
             lock.unlock();
             std::exception_ptr error;
+            bool canceled = false;
             try {
-                work(i);
+                work(i, stop.get_token());
+            } catch (const TaskCanceled &) {
+                canceled = true;
             } catch (...) {
                 error = std::current_exception();
             }
@@ -133,7 +138,8 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
             ++finished;
             if (error) {
                 errors.emplace(i, error);
-            } else {
+                stop.request_stop();
+            } else if (!canceled) {
                 for (auto u : users[i]) {
                     if (--waiting[u] == 0) {
                         ready.push_back(u);
@@ -594,7 +600,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         strict ? ValidationPolicy::External : ValidationPolicy::Direct;
     const auto unit_policy = ExecutionPolicy{1, 1};
 
-    auto build_unit = [&](std::size_t i) {
+    auto build_unit = [&](std::size_t i, std::stop_token stop) {
         check_interrupted();
         const auto &unit = units[i];
         auto &state = states[i];
@@ -820,7 +826,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
             if (epoch) {
                 spec.environment = {"SOURCE_DATE_EPOCH=0"};
             }
-            return process(spec);
+            return process(spec, stop);
         };
         auto result = compile(fixed_epoch);
         if (result.code != 0) {

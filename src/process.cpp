@@ -1,6 +1,5 @@
-#include "cxx_execute.hpp"
+#include "internal.hpp"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -20,30 +19,17 @@ namespace cxx {
 namespace {
 constexpr unsigned kForwardedCount = 4;
 constexpr int kForwarded[kForwardedCount] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
-constexpr std::size_t kMaxTrackedPgids = 256;
+constexpr auto kCancellationGrace = std::chrono::milliseconds(250);
 
-// Read and written by every thread that runs processes (the build
-// scheduler's workers too) and by the signal handler: lock-free atomics,
-// which are both race-free and async-signal-safe.
+// Supervising threads forward signals while they still own the child PID.
 std::atomic<int> interrupted{0};
-std::array<std::atomic<pid_t>, kMaxTrackedPgids> active_pgids{};
 static_assert(std::atomic<int>::is_always_lock_free);
-static_assert(std::atomic<pid_t>::is_always_lock_free);
 bool signals_installed = false;
 struct sigaction original_actions[kForwardedCount]{};
 sigset_t original_mask{};
-sigset_t forwarded_mask{};
 std::mutex spawn_mutex;
 
-void signal_handler(int signal) {
-    interrupted.store(signal);
-    for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        pid_t pgid = active_pgids[i].load();
-        if (pgid > 0) {
-            ::kill(-pgid, signal);
-        }
-    }
-}
+void signal_handler(int signal) { interrupted.store(signal); }
 
 void restore_signals() {
     if (!signals_installed) {
@@ -53,24 +39,6 @@ void restore_signals() {
         ::sigaction(kForwarded[i], &original_actions[i], nullptr);
     }
     ::pthread_sigmask(SIG_SETMASK, &original_mask, nullptr);
-}
-
-void register_pgid(pid_t pid) {
-    for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        pid_t empty = 0;
-        if (active_pgids[i].compare_exchange_strong(empty, pid)) {
-            return;
-        }
-    }
-}
-
-void unregister_pgid(pid_t pid) {
-    for (std::size_t i = 0; i < kMaxTrackedPgids; ++i) {
-        pid_t expected = pid;
-        if (active_pgids[i].compare_exchange_strong(expected, 0)) {
-            return;
-        }
-    }
 }
 
 struct SpawnAttr {
@@ -139,7 +107,7 @@ struct ActiveChild {
     bool merge_output = true;
     bool signal_sent = false;
     bool exited = false;
-    int status = 0;
+    int code = 0;
 
     bool streams_open() const {
         return stdout_fd.value >= 0 || stderr_fd.value >= 0;
@@ -156,24 +124,31 @@ Fd open_pidfd(pid_t pid) {
 #endif
 }
 
-// Returns true once the child has been reaped.
-bool reap(ActiveChild &child, bool block) {
-    if (child.exited) {
-        return true;
-    }
-    for (;;) {
-        pid_t r = ::waitpid(child.pid, &child.status, block ? 0 : WNOHANG);
-        if (r == child.pid) {
-            child.exited = true;
-            child.pidfd = Fd();
-            {
-                std::lock_guard<std::mutex> lock(spawn_mutex);
-                unregister_pgid(child.pid);
-            }
-            return true;
+// Observe a finished leader without releasing its PID. Descendants may
+// still hold the output pipes and need a signal sent to the original group.
+void observe_exit(ActiveChild &child) {
+    siginfo_t info{};
+    while (::waitid(P_PID, child.pid, &info, WEXITED | WNOHANG | WNOWAIT) !=
+           0) {
+        if (errno == ECHILD) {
+            child.pid = -1;
         }
-        if (r == 0) {
-            return false;
+        if (errno != EINTR) {
+            throw Error("waitid failed");
+        }
+    }
+    if (info.si_pid != 0) {
+        child.exited = true;
+        child.code = info.si_status + (info.si_code == CLD_EXITED ? 0 : 128);
+        child.pidfd = Fd();
+    }
+}
+
+void reap(ActiveChild &child) {
+    for (;;) {
+        if (::waitpid(child.pid, nullptr, 0) == child.pid) {
+            child.pid = -1;
+            return;
         }
         if (errno != EINTR) {
             throw Error("waitpid failed");
@@ -187,10 +162,10 @@ struct ChildReaper {
 
     ~ChildReaper() {
         for (auto &child : active) {
-            if (!child.exited && child.pid > 0) {
+            if (child.pid > 0) {
                 ::kill(-child.pid, SIGKILL);
                 try {
-                    reap(child, true);
+                    reap(child);
                 } catch (...) {
                 }
             }
@@ -201,7 +176,7 @@ struct ChildReaper {
 bool drain_fd(int fd, std::string &target,
               const std::function<void(std::string_view)> *sink = nullptr) {
     char buffer[65536];
-    for (;;) {
+    for (int reads = 0; reads < 4; ++reads) {
         ssize_t n = ::read(fd, buffer, sizeof buffer);
         if (n > 0) {
             if (sink != nullptr && *sink) {
@@ -222,6 +197,7 @@ bool drain_fd(int fd, std::string &target,
         }
         return false; // Error: treat as closed.
     }
+    return true;
 }
 
 // Spawn a single child process safely using posix_spawnp (no fork/unsafe calls
@@ -319,22 +295,10 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
     int rc = 0;
     {
         std::lock_guard<std::mutex> lock(spawn_mutex);
-        sigset_t saved_mask{};
-        if (signals_installed) {
-            ::pthread_sigmask(SIG_BLOCK, &forwarded_mask, &saved_mask);
-        }
-
         mode_t old_umask = ::umask(0077);
         rc = ::posix_spawnp(&pid, argv[0], &actions.actions, &attr.attr,
                             argv.data(), envp.data());
         ::umask(old_umask);
-
-        if (rc == 0) {
-            register_pgid(pid);
-        }
-        if (signals_installed) {
-            ::pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr);
-        }
     }
 
     if (rc != 0) {
@@ -350,10 +314,6 @@ bool spawn_child(const ProcessSpec &spec, std::size_t index, ActiveChild &child,
             return false;
         }
         throw Error("posix_spawnp failed: " + std::string(std::strerror(rc)));
-    }
-
-    if (const int sig = interrupted.load(); sig != 0) {
-        ::kill(-pid, sig);
     }
 
     child.index = index;
@@ -374,10 +334,8 @@ void check_interrupted() {
 }
 
 void install_signals() {
-    ::sigemptyset(&forwarded_mask);
     ::pthread_sigmask(SIG_SETMASK, nullptr, &original_mask);
     for (unsigned i = 0; i < kForwardedCount; ++i) {
-        ::sigaddset(&forwarded_mask, kForwarded[i]);
         struct sigaction action{};
         action.sa_handler = signal_handler;
         ::sigemptyset(&action.sa_mask);
@@ -389,10 +347,14 @@ void install_signals() {
     signals_installed = true;
 }
 
-std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
-                                  unsigned max_concurrent,
-                                  bool stop_on_failure) {
+static std::vector<Result> supervise(const std::vector<ProcessSpec> &specs,
+                                     unsigned max_concurrent,
+                                     bool stop_on_failure,
+                                     std::stop_token stop) {
     check_interrupted();
+    if (stop.stop_requested()) {
+        throw TaskCanceled{};
+    }
     metrics::count(metrics::Counter::Subprocesses, specs.size());
     metrics::Scope timed(metrics::Timer::Subprocesses);
     std::vector<Result> results(specs.size());
@@ -410,21 +372,15 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
     std::size_t completed = 0;
     bool cancel_all = false;
 
-    auto terminate_active = [&](int sig) {
-        for (auto &child : active) {
-            if (!child.signal_sent && !child.exited && child.pid > 0) {
-                ::kill(-child.pid, sig);
-                child.signal_sent = true;
-            }
-        }
-    };
+    std::optional<Clock::time_point> cancel_deadline;
+    bool escalated = false;
 
     std::vector<pollfd> pfds;
     // {active index, 0 = stdout, 1 = stderr, 2 = pidfd}
     std::vector<std::pair<std::size_t, int>> pfd_map;
     while (completed < specs.size()) {
         while (active.size() < limit && next_index < specs.size() &&
-               !cancel_all && interrupted == 0) {
+               !cancel_all && interrupted == 0 && !stop.stop_requested()) {
             std::size_t idx = next_index++;
             ActiveChild child;
             if (spawn_child(specs[idx], idx, child, results[idx])) {
@@ -437,10 +393,21 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
             }
         }
 
-        if (interrupted != 0 || cancel_all) {
+        if (interrupted != 0 || cancel_all || stop.stop_requested()) {
             const int caught = interrupted.load();
             const int sig = caught != 0 ? caught : SIGTERM;
-            terminate_active(sig);
+            if (!cancel_deadline) {
+                cancel_deadline = Clock::now() + kCancellationGrace;
+                for (auto &child : active) {
+                    ::kill(-child.pid, sig);
+                    child.signal_sent = !child.exited || child.code == 0;
+                }
+            } else if (!escalated && Clock::now() >= *cancel_deadline) {
+                for (auto &child : active) {
+                    ::kill(-child.pid, SIGKILL);
+                }
+                escalated = true;
+            }
             // Queued work never starts; counting it as complete is required
             // for the loop to finish once the active children are reaped.
             while (next_index < specs.size()) {
@@ -471,7 +438,7 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
             if (!child.exited && child.pidfd.value >= 0) {
                 pfds.push_back({child.pidfd.value, POLLIN, 0});
                 pfd_map.emplace_back(i, 2);
-            } else if (!child.exited && !child.streams_open()) {
+            } else if (!child.exited) {
                 needs_polling = true;
             }
         }
@@ -499,30 +466,37 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
                     child.stderr_fd = Fd();
                 }
             } else {
-                reap(child, false);
+                observe_exit(child);
             }
         }
 
         for (std::size_t i = 0; i < active.size();) {
             auto &child = active[i];
-            if (child.pidfd.value < 0 && !child.streams_open()) {
-                reap(child, false);
+            if (!child.exited && child.pidfd.value < 0) {
+                observe_exit(child);
             }
-            // Output is complete only at EOF, which may follow the exit.
-            if (!child.exited || child.streams_open()) {
+            if (child.exited && child.code != 0 && stop_on_failure &&
+                !child.signal_sent) {
+                cancel_all = true;
+            }
+            if (escalated) {
+                // A descendant outside the supervised group may still own
+                // a pipe. Give ready output a final drain before closing it.
+                child.stdout_fd = Fd();
+                child.stderr_fd = Fd();
+            }
+            if (!child.exited || child.streams_open() ||
+                (cancel_deadline && !escalated) ||
+                ((cancel_all || interrupted != 0 || stop.stop_requested()) &&
+                 !cancel_deadline)) {
                 ++i;
                 continue;
             }
 
             auto &res = results[child.index];
-            res.code = WIFEXITED(child.status) ? WEXITSTATUS(child.status)
-                                               : 128 + WTERMSIG(child.status);
-            if (child.signal_sent) {
-                res.canceled = true;
-            }
-            if (stop_on_failure && res.code != 0) {
-                cancel_all = true;
-            }
+            res.code = child.code;
+            res.canceled = child.signal_sent;
+            reap(child);
 
             active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
             ++completed;
@@ -530,12 +504,25 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
     }
 
     check_interrupted();
+    if (stop.stop_requested()) {
+        throw TaskCanceled{};
+    }
     return results;
 }
 
-Result process(const ProcessSpec &spec) {
-    auto results = run_processes({spec}, 1, false);
+std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
+                                  unsigned max_concurrent,
+                                  bool stop_on_failure) {
+    return supervise(specs, max_concurrent, stop_on_failure, {});
+}
+
+Result process(const ProcessSpec &spec, std::stop_token stop) {
+    auto results = supervise({spec}, 1, false, stop);
     return std::move(results.front());
+}
+
+Result process(const ProcessSpec &spec) {
+    return process(spec, std::stop_token{});
 }
 
 Result process(const Strings &args, const fs::path &scratch) {

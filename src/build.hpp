@@ -6,6 +6,7 @@
 #include "modules.hpp"
 #include "scan.hpp"
 #include <optional>
+#include <stop_token>
 
 namespace cxx {
 
@@ -85,12 +86,13 @@ struct BuildFailure : Error {
         : Error(message, status), output(std::move(text)) {}
 };
 
-// Runs work(i) for every task once the tasks in after[i] have finished, at
-// most limit at a time (threads exist only during the call). After a
-// failure no other task starts; the exception of the lowest failed index is
-// rethrown. after must be acyclic.
+// Runs work(i, stop) for every task once the tasks in after[i] have finished,
+// at most limit at a time (threads exist only during the call). After a failure
+// no other task starts; the exception of the lowest failed index is rethrown.
+// after must be acyclic.
 void run_graph(const std::vector<std::vector<std::size_t>> &after,
-               unsigned limit, const std::function<void(std::size_t)> &work);
+               unsigned limit,
+               const std::function<void(std::size_t, std::stop_token)> &work);
 
 // The module units of the standard library the compile flags select
 // (Clang: the manifest -print-library-module-manifest-path names, e.g.
