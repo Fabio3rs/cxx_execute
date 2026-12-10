@@ -100,6 +100,16 @@ if(ENABLE_TESTS)
     $<TARGET_FILE:cxx_execute>)
   set_tests_properties(module_discovery_integration PROPERTIES TIMEOUT 900
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # Real libraries: each case SKIPs unless its prefix is given (see
+  # tools/real_library_prefixes.sh); the variables pass through.
+  add_test(NAME module_real_libraries COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/module_real_libraries.cpp
+    $<TARGET_FILE:cxx_execute> $<TARGET_FILE:cxx_make_module>)
+  set_tests_properties(module_real_libraries PROPERTIES TIMEOUT 1800
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME make_module_integration COMMAND ${CMAKE_COMMAND} -E env
     "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
     "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"

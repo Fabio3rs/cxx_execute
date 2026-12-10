@@ -551,12 +551,14 @@ depfile do compilador como fonte de dependências, nenhum scanner, nenhuma
 thread de trabalho, nenhuma consulta a pacotes e nenhum `.cxxexecute/`. As
 chaves de cache antigas continuam válidas. As políticas são independentes e
 desligadas por padrão, exceto módulos e rastreamento, que são `auto`; valem na
-CLI, na configuração global e na do script (que a CLI sobrepõe):
+CLI, na configuração global e na do script (que a CLI sobrepõe). O auto-link
+em `auto` não muda um build que funciona: só age depois de uma falha.
 
 | Política | CLI | Configuração | Efeito |
 |---|---|---|---|
 | rastreamento | `--[no-]dependency-tracking`, `--dependency-tracking=on\|off\|auto` | `dependency_tracking = true\|false\|"auto"` | varre as unidades antes do build (scan com cache); `auto` (padrão): quando módulos ou auto-link precisam |
-| auto-link | `--[no-]auto-link` | `auto_link = true` | liga os pacotes dos headers incluídos (implica rastreamento) |
+| auto-link | `--[no-]auto-link`, `--auto-link=on\|off\|auto` | `auto_link = true\|false\|"auto"` | liga os pacotes dos headers incluídos (implica rastreamento); `auto` (padrão): só depois de um build que falhou com símbolos indefinidos ou header ausente, e só se acha um pacote |
+| caminho de módulos | `--module-path=DIR`, `--no-default-module-paths` | `module_paths = ["dir"]`, `default_module_paths = false`; ambiente `CXX_MODULE_PATH` | onde `import nome;` procura interfaces (ver [descoberta de módulos](docs/module-discovery.md)) |
 | módulos | `--[no-]modules`, `--modules=on\|off\|auto` | `modules = true\|false\|"auto"` | constrói os módulos nomeados declarados e importados (implica rastreamento); `auto` (padrão): quando uma unidade os declara ou importa |
 | pacotes | `--package=MOD` | `packages = ["MOD"]` | flags do pkg-config, sem varredura |
 | estático | `--static` | — | metadados `Requires.private`/`Libs.private` |
@@ -709,17 +711,53 @@ só a própria unidade.
 
 `import std` com Clang e libc++ compila `std.cppm`/`std.compat.cppm` uma vez
 por toolchain e flags, no store global, compartilhados entre scripts. Use as
-mesmas flags de biblioteca padrão no link (`--cxxflag=-stdlib=libc++`); se a
-libc++ do sistema e a do toolchain forem de versões diferentes, o executável
-pode falhar ao carregar `libc++.so` — prefira o Clang e a libc++ do mesmo
-pacote.
+mesmas flags de biblioteca padrão no link (`ldflags = ["-stdlib=libc++"]`).
+Quando a libc++ é a de uma toolchain privada (ao lado do
+`libc++.modules.json`, fora dos diretórios padrão do loader), o link recebe
+`-Wl,-rpath` para ela; sem isso o programa carregaria a libc++ mais antiga do
+sistema.
+
+### Descoberta automática de módulos
+
+`import nome;` é resolvido sem `--modules`, `--source` ou `--package`. A busca
+olha, nesta ordem:
+
+1. a interface com o nome do módulo ao lado do script (`database.cppm`,
+   `.ixx`, `.mpp`...; partição `m:p` em `m-p.cppm`);
+2. os diretórios de `--module-path`, `CXX_MODULE_PATH` e `module_paths`;
+3. `~/.local/share/cxx/modules`, o registro do `cxx_make_module` e
+   `/usr/share/cxx/modules`;
+4. os pacotes pkg-config que declaram `cxx_modules` / `cxx_module_<nome>` /
+   `cxx_modules_manifest` (o módulo pode ter outro nome que o pacote:
+   `httplib` em `cpp-httplib.pc`);
+5. os manifestos da toolchain;
+6. por último, BMIs pré-compiladas compatíveis.
+
+As dependências transitivas são resolvidas até estabilizar, e cada interface
+achada pelo nome é confirmada pelo scanner. Interfaces instaladas são
+construídas uma vez e compartilhadas entre scripts. `cxx_execute modules
+paths|capabilities|find|list|refresh` explica a busca. Os detalhes estão em
+[docs/module-discovery.md](docs/module-discovery.md): precedência, contratos
+de cache, integração com GCC e Clang, guia para quem empacota, ABI e
+problemas comuns.
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+import std;
+import database;     // ./database.cppm
+import cpprequests;  // cpprequests.pc: cxx_modules=cpprequests
+import httplib;      // cpp-httplib.pc: cxx_modules=httplib
+#include <sqlite3.h> // auto_link = auto
+```
 
 ### Fachadas de módulos para bibliotecas existentes (experimental)
 
 `cxx_make_module` gera uma interface de módulo nomeado (`.cppm`) para uma
-biblioteca C/C++ instalada que não tem módulo próprio. Ainda é uma ferramenta
-separada: o `cxx_execute` não a chama, e scripts usam o resultado com
-`--modules --package=<pkg>-modules --source=<interface>`.
+biblioteca C/C++ instalada que não tem módulo próprio. É uma ferramenta
+separada: o `cxx_execute` não a chama. Publicada com `--publish`, a fachada vai
+para o registro, que está no caminho de busca de módulos. Depois disso,
+`import <módulo>;` funciona sem flags (o pacote `<pkg>-modules` do registro dá
+as flags e as bibliotecas).
 
 ```sh
 cxx_make_module /opt/xlnt --output out/        # prefixo com lib/pkgconfig/xlnt.pc
@@ -1024,6 +1062,40 @@ argumentos, stdio e sinais; banco de compilação; uma matriz de políticas,
 modos de cache e stores; e interrupção sem publicação. Com
 `CXX_EXECUTE_REQUIRE_SCANNERS=1` (usado na CI) a ausência de GCC 14 ou de um
 clang-scan-deps compatível é erro, não SKIP.
+
+`tests/module_discovery_integration.cpp` cobre a descoberta de módulos com
+pacotes construídos no próprio teste (pkg-config e dados XDG isolados):
+
+- interfaces locais por nome (cadeias, partições, `.ixx`/`.mpp`, scripts
+  vizinhos quebrados nunca compilados);
+- nomes confirmados pela varredura, e manifestos com outro nome de arquivo e
+  unidades de implementação;
+- a precedência de cada fonte do caminho de busca, e o sombreamento percebido
+  num hit `source`;
+- pacotes relocáveis cujo módulo não é o nome do pacote;
+- `auto_link = off`;
+- invalidação dos índices: provedor que aparece depois, `.pc` alterado sem
+  mudar o mtime do diretório, `modules refresh`;
+- módulos transitivos entre pacotes, ambiguidade decidida por `--package` e
+  ciclos;
+- BMIs pré-compiladas (usadas, e rejeitadas quando ilegíveis);
+- opt-outs, reuso entre scripts, primeiras execuções paralelas e o comando
+  `modules`.
+
+`tests/module_real_libraries.cpp` usa bibliotecas reais, cada caso com SKIP
+quando a entrada falta:
+
+- cpprequests e cpprequests.poco (Clang), cpprequests com GCC 14, e
+  `import std` com cpprequests e libc++;
+- cpp-httplib, com a interface do próprio upstream, um `.pc` adaptador e
+  OpenSSL;
+- `import std; import httplib; import cpprequests; #include <sqlite3.h>` com
+  Clang e libc++, sem flags;
+- dotenv-cpp, por uma fachada do `cxx_make_module` no registro;
+- sqlite3, libcurl e OpenSSL por auto-link.
+
+`tools/real_library_prefixes.sh` constrói os prefixos a partir dos checkouts
+e imprime as variáveis.
 
 A validação local anterior passou nos testes unitários e em 25 testes de integração
 sem skips, incluindo strace via NativeLab. Builds GCC/Clang, testes unitários com
