@@ -511,7 +511,20 @@ int main(int argc, char **argv) {
              if (source == nullptr || which("cmake").empty()) {
                  throw Skip("set CXX_MAKE_MODULE_XLNT_SOURCE to an xlnt source tree");
              }
-             auto r = f.tool({source, "--build-install", "--cmake-arg=-DTESTS=OFF",
+             // xlnt can generate a header in its source tree during CMake
+             // configuration, so each test needs its own writable copy.
+             auto checkout = f.root / "xlnt-source";
+             fs::create_directory(checkout);
+             for (const auto &entry : fs::directory_iterator(source)) {
+                 auto name = entry.path().filename();
+                 if (name == ".git" || name == "build" || name == ".cache") {
+                     continue;
+                 }
+                 fs::copy(entry.path(), checkout / name,
+                          fs::copy_options::recursive |
+                              fs::copy_options::copy_symlinks);
+             }
+             auto r = f.tool({checkout.string(), "--build-install", "--cmake-arg=-DTESTS=OFF",
                               "--cmake-arg=-DSAMPLES=OFF", "--cmake-arg=-DBENCHMARKS=OFF",
                               "--cmake-arg=-DPYTHON=OFF", "--publish"},
                              0);

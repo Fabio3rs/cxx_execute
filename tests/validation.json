@@ -53,6 +53,34 @@
       "p95_milliseconds_before_after": [3.275, 3.117]
     }
   },
+  "pre_release_hardening": {
+    "date": "2026-12-10",
+    "baseline": "ba0a39aafb8b89727244cacf357ea860f8982a72",
+    "baseline_ci_failure": "Clang 20: process coordinated cancellation, 10005.568680 ms, statuses 143/7/143. GCC 14 passed.",
+    "environment": "Linux 6.14.0-1020-oem, ext4 temporary directories",
+    "ctest": {
+      "release_builds": ["GCC 14.2.0", "Clang 20.1.2"],
+      "suites_passed_per_build": 11,
+      "parallel_suites_per_build": 6,
+      "scanners_required": true,
+      "optional_skips": "Missing optional libc++ module manifests and third-party package fixtures in the release matrix. ptrace was blocked in the sandbox and tested separately in NativeLab.",
+      "isolated_workspaces": "Each suite gets its own working directory, TMPDIR and XDG paths. 32 concurrent test-wrapper launches used distinct workspaces and all cleaned up.",
+      "optional_targeted_tests": "modules_auto passed with Clang 23.1.2 and libc++. real_xlnt passed using a private source copy and the external checkout's generated header was unchanged."
+    },
+    "stress": {
+      "single_cpu_unit_passes_per_build_before_workspace_init_fix": 100,
+      "single_cpu_process_passes_per_build": 20,
+      "single_cpu_unit_passes_per_build_after_workspace_init_fix": 30
+    },
+    "native_lab": "unit and process passed under ASan+UBSan and TSan. The strace direct-hit case passed on both release builds.",
+    "warm_executable_cache": {
+      "samples_per_version": 400,
+      "method": "Alternating Clang 20 Release launchers pinned to one CPU, after five warmups each, with separate caches and a no-PCH empty script.",
+      "median_milliseconds_before_after": [1.968, 1.959],
+      "p95_milliseconds_before_after": [2.225, 2.189]
+    },
+    "tooling": "Clean-prefix install and relative documentation links verified. clang-format checked touched C++ implementation files. clang-tidy completed with lint warnings and no clang-analyzer diagnostics."
+  },
   "benchmarks": [
     "benchmarks/results.json",
     "benchmarks/flags-results.json",

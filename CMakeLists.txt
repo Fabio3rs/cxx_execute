@@ -55,76 +55,45 @@ install(FILES third_party/picosha2/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/t
 if(ENABLE_TESTS)
   enable_testing()
 
+  function(add_isolated_test name)
+    add_test(NAME ${name} COMMAND /bin/sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-isolated.sh" "${name}" ${ARGN})
+  endfunction()
+
   add_executable(unit_tests tests/unit.cpp)
   target_link_libraries(unit_tests PRIVATE cxx_execute_lib)
   target_include_directories(unit_tests PRIVATE src)
-  add_test(NAME unit COMMAND unit_tests)
+  add_isolated_test(unit $<TARGET_FILE:unit_tests>)
+
   add_executable(scan_tests tests/scan_test.cpp)
   target_link_libraries(scan_tests PRIVATE cxx_execute_lib)
   target_include_directories(scan_tests PRIVATE src)
-  add_test(NAME scan COMMAND scan_tests)
+  add_isolated_test(scan $<TARGET_FILE:scan_tests>)
 
   add_executable(modgen_tests tests/modgen_test.cpp)
   target_link_libraries(modgen_tests PRIVATE cxx_execute_lib)
   target_include_directories(modgen_tests PRIVATE src)
-  add_test(NAME modgen COMMAND modgen_tests)
+  add_isolated_test(modgen $<TARGET_FILE:modgen_tests>)
 
   add_executable(process_tests tests/process_test.cpp)
   target_link_libraries(process_tests PRIVATE cxx_execute_lib)
-  add_test(NAME process COMMAND process_tests)
+  add_isolated_test(process $<TARGET_FILE:process_tests>)
+  set_tests_properties(unit scan modgen process PROPERTIES TIMEOUT 120)
 
-  add_test(NAME integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.cpp $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(integration PROPERTIES TIMEOUT 600
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME config_integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_integration.cpp $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(config_integration PROPERTIES TIMEOUT 600
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME scan_integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/scan_integration.cpp $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(scan_integration PROPERTIES TIMEOUT 600
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME build_integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/build_integration.cpp $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(build_integration PROPERTIES TIMEOUT 900
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME module_discovery_integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/module_discovery_integration.cpp
-    $<TARGET_FILE:cxx_execute>)
-  set_tests_properties(module_discovery_integration PROPERTIES TIMEOUT 900
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  # Real libraries: each case SKIPs unless its prefix is given (see
-  # tools/real_library_prefixes.sh); the variables pass through.
-  add_test(NAME module_real_libraries COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/module_real_libraries.cpp
+  function(add_script_test name timeout)
+    add_isolated_test(${name}
+      $<TARGET_FILE:cxx_execute> --compiler "${CMAKE_CXX_COMPILER}"
+      --no-pch --workspace .
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}.cpp" ${ARGN})
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${timeout})
+  endfunction()
+
+  add_script_test(integration 600 $<TARGET_FILE:cxx_execute>)
+  add_script_test(config_integration 600 $<TARGET_FILE:cxx_execute>)
+  add_script_test(scan_integration 600 $<TARGET_FILE:cxx_execute>)
+  add_script_test(build_integration 900 $<TARGET_FILE:cxx_execute>)
+  add_script_test(module_discovery_integration 900 $<TARGET_FILE:cxx_execute>)
+  add_script_test(module_real_libraries 1800
     $<TARGET_FILE:cxx_execute> $<TARGET_FILE:cxx_make_module>)
-  set_tests_properties(module_real_libraries PROPERTIES TIMEOUT 1800
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME make_module_integration COMMAND ${CMAKE_COMMAND} -E env
-    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
-    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
-    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_module_integration.cpp
-    $<TARGET_FILE:cxx_make_module>)
-  set_tests_properties(make_module_integration PROPERTIES TIMEOUT 900
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_script_test(make_module_integration 900 $<TARGET_FILE:cxx_make_module>)
 endif()
