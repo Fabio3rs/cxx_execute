@@ -170,6 +170,17 @@ persistente da ferramenta. Caminhos relativos nas flags são relativos ao cwd
 original. `pch_header` em configuração é relativo ao arquivo de configuração;
 `--pch` é relativo ao cwd.
 
+A identificação do compilador (sondagens, closure da toolchain com hash,
+search paths, capacidades) fica em cache por usuário e não depende da pasta
+do script: um script numa pasta nova reaproveita a identidade já descoberta, e
+a pasta dele entra depois, como `-iquote` à frente das demais e como raiz de
+include. O cwd só entra nessa chave quando a descoberta lê um caminho relativo
+a ele: um operando relativo de `-I`, `-iquote`, `-isystem`, `-idirafter`,
+`-include`, `-imacros`, `-isysroot`, `--sysroot`, `-B`, `-L`, `-T` ou
+`-fuse-ld=`, ou uma entrada relativa (ou vazia) em `PATH`, `CPATH`,
+`CPLUS_INCLUDE_PATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `COMPILER_PATH`,
+`LD_LIBRARY_PATH` ou `GCC_EXEC_PREFIX`.
+
 Se o compilador não reconhecer `c++23`, o padrão automático tenta `c++2b` e
 depois C++20, com diagnóstico de downgrade. Um padrão explicitamente escolhido
 nunca é substituído. Opções que controlam a saída, a linguagem de entrada,

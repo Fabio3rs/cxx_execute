@@ -497,3 +497,26 @@ Registrados porque mudaram os números antes de serem corrigidos:
   0.25 ms mais lentos. Numa sequência de 300 hits por launcher a diferença
   desapareceu (≈1.5 ms nos dois; 0.28 ms até o `exec` nos dois); a ordem agora
   alterna entre as amostras, e os hits ficaram equivalentes.
+
+# Passo 3.1: identidade do compilador sem a pasta do script — 09/12/2026
+
+A chave da identidade do compilador incluía as flags com `-iquote <pasta do
+script>` e o cwd: cada pasta nova repetia as sondagens e o hash da toolchain
+(62 ms com GCC, 159 ms com o Clang do `import std`, dos quais 106 ms de hash de
+287 MiB). A pasta passou a ser acrescentada depois da descoberta, e o cwd só
+entra na chave quando a descoberta lê um caminho relativo a ele.
+
+Mesmo benchmark, grupos `isolated` e `std`, 6 amostras, 1 aquecimento; atual
+contra `4ebf65a` (Release, Clang 23.1.2), mediana / p95 em ms:
+
+| Caso | atual | `4ebf65a` |
+|---|---:|---:|
+| GCC: `source`, pasta nova | 366.0 / 373.3 | 429.1 / 439.8 |
+| GCC: `source` morno (referência) | 362.9 / 381.8 | 362.1 / 371.1 |
+| Clang: `source`, pasta nova | 288.4 / 312.7 | 456.4 / 466.7 |
+| Clang: `source` morno (referência) | 293.4 / 326.1 | 291.9 / 315.5 |
+| `import std`, pasta nova | 458.4 / 469.0 | 622.4 / 636.2 |
+| `import std`, script editado (referência) | 457.2 / 484.0 | 454.2 / 482.2 |
+
+Uma pasta nova agora custa o mesmo que um build morno. Hits (2.7–2.9 ms;
+`strict` 4.5–5.0 ms) não mudaram: não passam pela descoberta.

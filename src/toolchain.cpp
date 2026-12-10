@@ -44,6 +44,76 @@ std::string resolve(const std::string &name) {
     throw Error("compiler or helper not found: " + name, 127);
 }
 
+// Whether the toolchain's discovery reads a path relative to the working
+// directory: a relative operand of a path option, or a relative (or empty)
+// entry of a search variable. Only then is the working directory part of
+// the identity key.
+bool relative_context(const Options &o, const Strings &compile_flags) {
+    auto relative = [](std::string_view path) {
+        return path.empty() || path.front() != '/';
+    };
+    constexpr std::array<std::string_view, 11> separate = {
+        "-I",       "-iquote",  "-isystem",  "-idirafter",
+        "-include", "-imacros", "-isysroot", "--sysroot",
+        "-B",       "-L",       "-T"};
+    constexpr std::array<std::string_view, 9> joined = {
+        "-iquote", "-isystem", "-idirafter", "-isysroot", "--sysroot=",
+        "-I",      "-B",       "-L",         "-T"};
+    auto check = [&](const Strings &flags) {
+        for (std::size_t i = 0; i < flags.size(); ++i) {
+            const std::string_view f = flags[i];
+            if (std::ranges::find(separate, f) != separate.end()) {
+                if (i + 1 < flags.size() && relative(flags[i + 1])) {
+                    return true;
+                }
+                ++i;
+                continue;
+            }
+            for (auto prefix : joined) {
+                if (f.starts_with(prefix) && f.size() > prefix.size()) {
+                    if (relative(f.substr(prefix.size()))) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            if (f.starts_with("-fuse-ld=") &&
+                f.find('/') != std::string_view::npos &&
+                relative(f.substr(9))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (check(compile_flags) || check(o.flags.ld) || check(o.flags.libs)) {
+        return true;
+    }
+    for (const auto *name :
+         {"PATH", "CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH",
+          "LIBRARY_PATH", "COMPILER_PATH", "LD_LIBRARY_PATH"}) {
+        auto value = env(name);
+        if (value.empty()) {
+            continue;
+        }
+        for (const auto &entry : paths(value)) {
+            if (relative(entry)) {
+                return true;
+            }
+        }
+    }
+    auto prefix = env("GCC_EXEC_PREFIX");
+    return !prefix.empty() && relative(prefix);
+}
+
+// The part of a compiler's configuration that belongs to one script, not
+// to the toolchain: its directory leads quote lookup. Never cached.
+void add_script_context(Compiler &c, const Options &o) {
+    auto directory = cxx::absolute(o.script).parent_path().string();
+    // Source-directory quote lookup must precede user -iquote paths.
+    c.compile_flags.insert(c.compile_flags.begin(), {"-iquote", directory});
+    c.include_roots.insert(c.include_roots.begin(), directory);
+}
+
 } // namespace
 
 std::string environment_identity() {
@@ -296,19 +366,19 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         }
     }
 
-    // Source-directory quote lookup must precede user -iquote paths.
-    c.compile_flags.insert(
-        c.compile_flags.begin(),
-        {"-iquote", cxx::absolute(o.script).parent_path().string()});
-    constexpr std::size_t standard_flag = 2;
+    // The script's directory is added last (add_script_context): the probes
+    // and the identity key are the same in every directory.
+    constexpr std::size_t standard_flag = 0;
     classify_flags(c, o);
 
     auto environment = environment_identity();
+    const bool cwd_dependent = relative_context(o, c.compile_flags);
     auto key = hash(pack(
         {std::string(format_version), pack(c.command), pack(c.compile_flags),
          pack(o.flags.ld), pack(o.flags.libs), environment,
          o.standard_explicit ? "explicit-standard" : "automatic-standard",
-         fs::current_path().string()}));
+         cwd_dependent ? "cwd:" + fs::current_path().string()
+                       : std::string("cwd-independent")}));
     auto meta = cache.root / "metadata" / ("compiler-" + key);
     Lock lock(cache.lock_path("compiler-" + key));
     if (c.cacheable && safe_file(meta)) {
@@ -330,6 +400,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
                 if (!c.link_dependencies()) {
                     c.bypass("linker cannot emit dependency files");
                 }
+                add_script_context(c, o);
                 log.message("Compiler: " + executable + " (identity HIT)");
                 return c;
             }
@@ -542,7 +613,6 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         }
     }
 
-    c.include_roots.push_back(cxx::absolute(o.script).parent_path().string());
     for (std::size_t i = 0; i < c.compile_flags.size(); ++i) {
         const auto &flag = c.compile_flags[i];
         if ((flag == "-include" || flag == "-imacros") &&
@@ -716,6 +786,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     if (c.cacheable) {
         atomic_write(meta, c.toolchain.serialize());
     }
+    add_script_context(c, o);
 
     log.message("Compiler: " + executable + " (" + c.family +
                 ", identity MISS)");

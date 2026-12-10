@@ -1109,6 +1109,64 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
                       "jobs must be auto");
          }},
 
+        {"compiler_identity_shared_across_directories",
+         [](Fixture &f) {
+             // The script's directory is not part of the toolchain's
+             // identity: a script in another directory (or run from another
+             // working directory) reuses it, and still finds its own
+             // quoted headers first.
+             auto script = [&](const std::string &dir, int value) {
+                 write(f.scripts / dir / "local.hpp",
+                       "#define VALUE " + std::to_string(value) + "\n");
+                 return f.source("#include \"local.hpp\"\n"
+                                 "int main(){return VALUE;}\n",
+                                 dir + "/script.cpp");
+             };
+             auto a = script("a", 3);
+             auto b = script("b", 4);
+             auto elsewhere = f.root / "elsewhere";
+             fs::create_directories(elsewhere);
+             for (auto &c : compilers) {
+                 f.invoke(c, a, 3);
+                 auto r = f.invoke(c, b, 4);
+                 contains(r.err, "identity HIT");
+                 r = f.invoke(c, a, 3, {"--no-pch", "--verbose", "--rebuild"},
+                              {}, "", {}, elsewhere);
+                 contains(r.err, "identity HIT");
+             }
+
+             // A relative path in the flags is read from the working
+             // directory, which then joins the identity.
+             for (int v : {5, 6}) {
+                 write(f.root / ("cwd" + std::to_string(v)) / "inc/v.hpp",
+                       "#define V " + std::to_string(v) + "\n");
+             }
+             auto relative = f.source("#include <v.hpp>\n"
+                                      "int main(){return V;}\n",
+                                      "relative.cpp");
+             for (auto &c : compilers) {
+                 for (int v : {5, 6}) {
+                     auto r = f.invoke(c, relative, v,
+                                       {"--no-pch", "--verbose", "--rebuild",
+                                        "--cppflag=-Iinc"},
+                                       {}, "", {},
+                                       f.root / ("cwd" + std::to_string(v)));
+                     contains(r.err, "identity MISS");
+                 }
+             }
+
+             // So does a relative PATH entry: the compiler found may differ.
+             auto path = "bin:" + f.env["PATH"];
+             for (auto &c : compilers) {
+                 for (const auto &dir : {"cwd5", "cwd6"}) {
+                     auto r = f.invoke(c, a, 3,
+                                       {"--no-pch", "--verbose", "--rebuild"},
+                                       {}, "", {{"PATH", path}}, f.root / dir);
+                     contains(r.err, "identity MISS");
+                 }
+             }
+         }},
+
         {"no_artifacts_beside_sources_and_store_excluded",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");
