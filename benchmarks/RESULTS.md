@@ -736,3 +736,102 @@ continua rodando por causa do `--rebuild`.
   `PrecompiledPreamble` do clangd serve à análise, não à geração de código. O
   maior custo restante do launcher numa edição é o link (~50–60 ms), tema da
   Etapa 9. Nenhum artefato novo foi adicionado.
+
+# Fachadas de módulos para bibliotecas existentes (roteiro 2)
+
+## Etapa 1.1: baseline (`d62fb30`, antes do gerador)
+
+Ambiente: g++-14, clang++ 23.1.2, 10 amostras e 2 aquecimentos por caso, sem
+outra carga na máquina. Dados completos em
+`scripting-results-modgen-baseline.json`. Todos os testes existentes passam:
+ctest 6/6 em 112 s, e o build com GCC 14 sai sem avisos.
+
+| Caso (mediana / p95, ms) | g++-14 | clang++ |
+|---|---:|---:|
+| script isolado, frio | 355.9 / 359.9 | 395.9 / 400.3 |
+| script isolado, quente (`--rebuild`) | 297.0 / 302.1 | 250.7 / 258.8 |
+| script isolado, edição | 300.6 / 302.6 | 249.7 / 255.8 |
+| hit direto (`source`) | 2.59 / 2.87 | 2.59 / 2.79 |
+| hit `strict` | 4.39 / 4.62 | 4.28 / 4.51 |
+| módulo compartilhado, script editado | 109.4 / 111.7 | 88.4 / 89.9 |
+| hit com módulos / `strict` | 2.60 / 5.89 | 2.62 / 6.11 |
+| `import std` frio / edição / hit | — | 2233.5 / 372.9 / 2.62 |
+
+Os casos com 100 e 1.000 scripts vizinhos mantêm os hits entre 2.3 e 2.7 ms
+(`strict`: 3.9 a 4.4 ms). A coleta de cache "due" com 50.000 entradas leva
+828 ms; a mesma coleta adiada, 306 ms.
+
+## Provas de conceito (antes de qualquer mudança no código)
+
+Feitas em um diretório temporário próprio, com builds e instalações separados.
+Os repositórios de entrada não foram modificados:
+- xlnt em `5e903160` (1.7.0). O checkout já tinha submódulos modificados e
+  arquivos não rastreados antes dos testes. O `git status` é o mesmo antes e
+  depois.
+- CppRequests em `5786127`, limpo.
+
+O xlnt foi compilado em C++23 com g++-14 (biblioteca compartilhada). O
+CppRequests foi compilado com módulos, POCO e nlohmann/json.
+
+**Volume do AST JSON** (`clang -fsyntax-only -Xclang -ast-dump=json`):
+
+| TU | completo | `-skip-function-bodies` | tempo / RSS do clang |
+|---|---:|---:|---:|
+| `xlnt/xlnt.hpp` | 818 MB | 465 MB | 1.6 s / 137 MB |
+| 7 headers do CppRequests | 1845 MB | 894 MB | 2.6 s / 168 MB |
+
+- **O DOM não serve.** O parser JSON do launcher monta um DOM com limite de 64
+  níveis. A profundidade chega a 75 no xlnt e a 123 no CppRequests, e o
+  tamanho também inviabiliza um DOM.
+- **Estado do dumper.** O JSONNodeDumper escreve `file` e `line` só quando
+  mudam, na ordem do documento. Os nós pulados também contam, e o `file` de
+  `includedFrom` não altera o estado. Um leitor especializado tem de percorrer
+  tudo e só materializar o escopo de namespace.
+- **Leitor em streaming.** Com pipe e lendo enquanto o clang escreve, o
+  protótipo leva 1.6 s no xlnt e 2.2 s no CppRequests, no total.
+- **`-ast-dump-filter`.** Reduz o xlnt para 24 MB, mas exige conhecer os
+  namespaces. Não serve para o CppRequests (namespace global e vários
+  namespaces). Hipótese rejeitada como mecanismo principal.
+
+**Regras confirmadas pelo AST:**
+- Ligações por id: `UsingShadowDecl.target` e
+  `UsingDirectiveDecl.nominatedNamespace`.
+- Enumeradores de enum sem escopo precisam de using-declaration própria.
+- Namespaces inline são escritos `export namespace a::inline v1`.
+- Deduction guides aparecem como `FunctionTemplateDecl "<deduction guide
+  for X>"` e acompanham o template.
+- `const` não inline em escopo de namespace tem linkage interno e não pode ser
+  exportado.
+- O `std` não é reexportado. O importador inclui ou importa o `std` para usar
+  operadores dele: o `operator!=` de `std::string` não é visível só com o
+  `import`.
+
+**Validação dos protótipos:**
+- **xlnt.** Fachada de 124 nomes. Um consumidor via `import` cria, grava e
+  relê XLSX com células, fórmula, estilos, data, range, merge e leitura em
+  streaming. Funciona com clang 23 e g++-14, e também com TUs mistas (header e
+  módulo).
+- **CppRequests.** O conjunto de nomes gerado é igual ao do módulo manual (168
+  = 168, com os mesmos tipos de dependência pedidos explicitamente). Os 4
+  testes de `tests/consumers/modules` passam com a interface gerada (clang),
+  usando servidor HTTP local.
+
+**Limitações encontradas:**
+- **`streaming_workbook_writer` do xlnt.** Grava a pasta padrão sem as células,
+  tanto com `#include` quanto com o módulo. É comportamento da biblioteca, e o
+  teste usa o reader.
+- **GCC 14 no CppRequests.** O módulo manual dá ICE na variante com json
+  (limitação documentada no próprio CppRequests). O gerado falha antes, com o
+  bug de CTAD em class template redeclarado em outro namespace, reproduzido na
+  fixture.
+
+**Problemas que já existiam no launcher** (não são do subsistema novo):
+1. **`__has_include` desativa o cache.** Um header fora do sistema com
+   `__has_include` (`xlnt/internal/features.hpp`) faz o cache de objeto e de
+   binário ser contornado ("opaque lookup"). Todo hit de um script que usa o
+   xlnt, por header ou por módulo, recompila: 1.0 a 1.15 s.
+2. **Sem rpath para prefixo privado.** A biblioteca compartilhada num prefixo
+   privado compila e linka, mas o programa não a encontra em execução.
+3. **Diagnóstico pouco útil com umask 002.** Um ancestral do cache com escrita
+   de grupo é recusado (comportamento correto), mas a mensagem não sugere a
+   correção.
