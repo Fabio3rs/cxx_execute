@@ -290,7 +290,7 @@ cxx_execute --source util.cpp --modules main.cpp
 cxx_execute cache stats
 cxx_execute cache clean
 cxx_execute cache clean-workspace [DIR]
-cxx_execute --dump-config --script hello.cpp      # configuração efetiva
+cxx_execute --dump-config=effective --script hello.cpp  # configuração efetiva
 cxx_execute --save-config --cxxflag=-Wall         # grava em ./.cxx.conf
 cxx_execute --edit-config=global                  # abre no $VISUAL/$EDITOR
 ```
@@ -321,8 +321,8 @@ Três camadas de arquivos, cada uma sobre a anterior, todas opcionais:
 | `script` | `hello.cpp.cxx.conf` ao lado de `hello.cpp` | só esse script |
 
 Depois delas vêm o ambiente e, por último, a CLI. A camada local é procurada
-só no diretório do próprio script (nas operações de configuração sem
-`--script`, no diretório atual): não há busca em diretórios ancestrais nem em
+só no diretório do próprio script (nas operações de configuração e nos
+comandos `modules` sem `--script`, no diretório atual): não há busca em diretórios ancestrais nem em
 subdiretórios. `sources` só é aceito na camada do script; `workspace`, nas
 camadas local e do script; `cache_size_mb`, só na global. Caminhos relativos
 (`pch_header`, `workspace`, `module_paths`, `sources`) são relativos ao
@@ -441,17 +441,21 @@ escolher o script (e, com ele, o diretório da camada local).
 
 | Operação | Camadas | Padrão |
 | --- | --- | --- |
-| `--dump-config[=CAMADA]` | `effective`, `local`, `global`, `script` | `effective` |
-| `--save-config[=CAMADA]` | `local`, `global`, `script` | `script` com `--script`, senão `local` |
+| `--dump-config[=CAMADA]` | `local`, `global`, `script`, `effective` | `script` com `--script`, senão `local` |
+| `--save-config[=CAMADA]` | `local`, `global`, `script` | idem |
 | `--edit-config[=CAMADA]` | `local`, `global`, `script` | idem |
+| `--unset-config=CHAVE` | a de `--save-config`/`--dump-config`/`--edit-config` | idem; sozinha, implica `--save-config` |
+| `--clear-config=LISTA` | idem | idem |
 
 ```bash
-cxx_execute --dump-config                                # efetiva no diretório atual
-cxx_execute --dump-config --script tool.cpp --modules    # efetiva, com a CLI
-cxx_execute --dump-config=local                          # ./.cxx.conf normalizado
+cxx_execute --dump-config                                # ./.cxx.conf normalizado
+cxx_execute --dump-config=effective --script tool.cpp    # tudo junto, para inspeção
+cxx_execute --dump-config --script tool.cpp --modules    # prévia do save, sem gravar
 cxx_execute --save-config --cxxflag=-Wall --no-pch       # ./.cxx.conf
 cxx_execute --save-config --script tool.cpp --package=zlib
-cxx_execute --save-config=global --cache=strict
+cxx_execute --save-config=global --cache=strict --cache-size-mb=4096
+cxx_execute --unset-config=cxxflags --script tool.cpp    # volta a herdar
+cxx_execute --clear-config=ldlibs                        # ldlibs = [] na camada
 EDITOR=nano cxx_execute --edit-config --script tool.cpp
 ```
 
@@ -460,9 +464,13 @@ chaves do arquivo em forma canônica (ordem fixa, aspas duplas, o antigo
 `validate_external_dependencies` como `cache`), com os caminhos relativos como
 escritos: vale no mesmo lugar do arquivo. Com opções de configuração na CLI,
 mostra como a camada ficaria depois do `--save-config` equivalente, sem gravar.
-O dump `effective` junta as camadas e a CLI e é válido como configuração de
-script (caminhos absolutos; `cache_size_mb` vira comentário, por ser só
-global). Políticas `auto` aparecem como `auto`, com um comentário dizendo o que
+O dump `effective`, só quando pedido explicitamente, junta as camadas e a
+CLI: é uma representação **para inspeção**. O parser a aceita como
+configuração de script (caminhos absolutos; `cache_size_mb` vira comentário,
+por ser só global), mas reutilizá-la como camada repete o que essa camada
+herda: listas acumulam entre camadas, então flags, pacotes e caminhos
+herdados passariam a valer duas vezes. Para mudar a configuração, altere uma
+camada com `--save-config`, `--unset-config` ou `--edit-config`. Políticas `auto` aparecem como `auto`, com um comentário dizendo o que
 decide cada uma por build; `auto` forçada a desligar por
 `dependency_tracking = false` aparece como `false`. O ambiente (`CXX`,
 `CPPFLAGS`, `CXXFLAGS`, `LDFLAGS`, `LDLIBS`, `CXX_MODULE_PATH`) aparece só em
@@ -470,28 +478,30 @@ comentários, nunca como valor: ele é reaplicado a cada execução. Quando as
 camadas intercalam `cppflags` e `cxxflags`, a ordem de compilação é mantida
 inteira em `cxxflags`. Quando a CLI e o ambiente contribuem para a mesma lista,
 a ordem real (ambiente antes da CLI) não cabe num arquivo: o dump emite um
-aviso no stderr e na saída. Como o dump efetivo já contém o que herdou, salvá-lo
-como uma camada aplicaria as camadas inferiores duas vezes.
+aviso no stderr e na saída.
 
 **Save.** Grava somente as propriedades pedidas explicitamente na CLI, na
 camada escolhida. Cada chave pedida é substituída por inteiro (repetir o mesmo
 comando não duplica flags); as demais chaves, comentários, linhas em branco e
 a ordem do arquivo são preservados, inclusive o comentário ao fim da linha
 alterada. Valores herdados de outras camadas, do ambiente e os padrões nunca
-são gravados (`--pch-default` só grava `pch_header = ""` quando há um header
-personalizado a anular). Caminhos dados na CLI são relativos ao diretório
+são gravados. `--pch-default` grava sempre `pch = true` e `pch_header = ""`:
+a escolha do header embutido continua valendo mesmo que uma camada inferior
+passe a nomear outro header depois. Caminhos dados na CLI são relativos ao diretório
 atual e são gravados relativos ao arquivo quando estão abaixo dele, senão
 absolutos; na camada global, sempre absolutos.
 
 | Opção | Chave |
 | --- | --- |
 | `--compiler` | `compiler` |
+| `--standard`, `--optimization` | `standard`, `optimization` |
+| `--cache-size-mb` (só global) | `cache_size_mb` |
 | `--pch ARQ`, `--pch-default`, `--no-pch` | `pch`, `pch_header` |
 | `--cppflag`, `--cxxflag`, `--ldflag`, `--lib` | `cppflags`, `cxxflags`, `ldflags`, `ldlibs` |
 | `--cache`, `--jobs` | `cache`, `jobs` |
 | `--workspace`, `--artifacts`, `--[no-]compile-commands` | `workspace`, `artifacts`, `compile_commands` |
 | `--[no-]dependency-tracking`, `--[no-]modules`, `--[no-]auto-link` (e `=on\|off\|auto`) | `dependency_tracking`, `modules`, `auto_link` |
-| `--module-path`, `--no-default-module-paths` | `module_paths`, `default_module_paths` |
+| `--module-path`, `--[no-]default-module-paths` | `module_paths`, `default_module_paths` |
 | `--package`, `--source` | `packages`, `sources` |
 
 Opções de uma execução só (`--rebuild`, `--rebuild-pch`, `--verbose`,
@@ -500,8 +510,29 @@ argumentos do programa e um script posicional são recusados (use `--script`).
 São erros, sem gravar nada: `--static` (não tem chave); `--cppflag` depois de
 `--cxxflag` (um arquivo aplica todos os `cppflags` antes dos `cxxflags`, então
 essa ordem não pode ser registrada fielmente); `--workspace` na global;
-`--source` fora da camada do script; e um arquivo existente inválido (corrija-o
-com `--edit-config`).
+`--source` fora da camada do script; `--cache-size-mb` fora da global; e um
+arquivo existente inválido (corrija-o com `--edit-config`). `--standard`,
+`--optimization` e `--cache-size-mb` também valem numa execução comum, como
+as demais opções.
+
+**Unset e clear.** `--unset-config=CHAVE` (repetível) remove a chave da camada
+escolhida, com o comentário da própria linha: a camada volta a herdar o valor
+das inferiores (ou o padrão). `cache` remove também o antigo
+`validate_external_dependencies`. Uma camada que fica sem nenhuma linha é
+removida; comentários a mantêm. `--clear-config=LISTA` grava a lista da camada
+vazia (`cxxflags = []`). Listas acumulam entre camadas: uma lista vazia não
+acrescenta nada, mas também não apaga as entradas herdadas, e não existe
+forma de anulá-las numa camada superior. `--clear-config` vale para
+`cppflags`, `cxxflags`, `ldflags`, `ldlibs`, `packages`, `module_paths` e
+`sources`; chaves desconhecidas, `--clear-config` de algo que não é lista e
+uma chave alterada e removida no mesmo comando são erros. Sem outra operação,
+as duas opções implicam `--save-config`; com `--dump-config=CAMADA`, mostram a
+prévia.
+
+Duas chaves não têm forma de voltar ao padrão por opção quando uma camada
+inferior as define: `compiler` (o padrão é procurar no `PATH`) e `workspace`
+(o diretório do script). Use `--unset-config` na camada que as define, ou
+`--edit-config` (`workspace = ""`).
 
 **Edit.** Abre uma cópia da camada em `$VISUAL`, senão `$EDITOR`, senão `vi`
 (palavras separadas como nas variáveis de flags, sem shell). Opções de
@@ -518,8 +549,13 @@ salvo sobre uma global com `pch = true`, por exemplo, é recusado. O arquivo é
 escrito num temporário ao lado, conferido, sincronizado e renomeado sobre o
 original: em qualquer falha o arquivo anterior permanece intacto. As permissões
 do arquivo são mantidas e um symlink é seguido (o alvo é substituído, não o
-link). A edição também recusa publicar se o arquivo mudou enquanto estava
-aberto no editor.
+link). Escritas concorrentes do launcher no mesmo arquivo são serializadas por um
+lock no cache (`locks/config-<hash do caminho resolvido>.lock`): cada save lê,
+altera e publica com o lock, então saves simultâneos de chaves diferentes não
+perdem atualizações. A edição não segura o lock enquanto o editor está aberto;
+ao terminar, toma o lock, confere que o arquivo não mudou e só então publica
+(se mudou, recusa e mantém a cópia editada). Editores externos que gravam o
+arquivo diretamente não participam do lock.
 
 ## PCH e semântica do fonte
 
@@ -1441,14 +1477,18 @@ um `.pc` privado, a resolução é confiável, sem flags de link. O `##` de
 varredura é completa e a execução é armazenada em cache. `benchmarks/scan_benchmark.cpp` mede varreduras e resoluções.
 
 `tests/config_integration.cpp` cobre as camadas de configuração e as operações
-`--dump-config`/`--save-config`/`--edit-config`: precedência em execução
-(global → local → script → ambiente → CLI), ausência de busca em ancestrais,
-scripts independentes na mesma pasta, criação e atualização com preservação de
-comentários e chaves, round-trip de cada camada e do dump efetivo, caminhos
-relativos, políticas automáticas, ambiente só em comentários, recusas
-explícitas, validação e publicação atômica (permissões, symlink, diretório sem
-escrita) e que nenhuma operação administrativa executa compilador, scanner ou
-`pkg-config`.
+`--dump-config`/`--save-config`/`--edit-config`/`--unset-config`/
+`--clear-config`: precedência em execução (global → local → script → ambiente
+→ CLI), ausência de busca em ancestrais, scripts independentes na mesma pasta,
+criação e atualização com preservação de comentários e chaves, round-trip de
+cada camada, de todas as chaves e de listas vazias, remoção de overrides,
+`--pch-default` explícito, precedência de `module_paths`, caminhos relativos,
+políticas automáticas, ambiente só em comentários, recusas explícitas,
+executáveis já em cache diante da criação, edição e remoção de `.cxx.conf`
+(inclusive no modo `exists` e sem subprocessos no hit), saves concorrentes sem
+perda de atualizações, validação e publicação atômica (permissões, symlink,
+diretório sem escrita) e que nenhuma operação administrativa executa
+compilador, scanner ou `pkg-config`.
 
 `tests/build_integration.cpp` cobre as políticas de build: validação das
 combinações; rastreamento desligado (plano tradicional, sem store) e ligado;

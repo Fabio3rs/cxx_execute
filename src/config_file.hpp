@@ -42,6 +42,8 @@ Strings array(std::string_view text);
 bool boolean(const std::string &key, std::string value);
 std::string word(std::string value);
 unsigned parse_jobs(std::string_view value);
+// cache_size_mb: MiB, at most 1 PiB.
+std::uint64_t parse_cache_size(std::string_view value);
 std::string_view policy_name(FeaturePolicy policy);
 
 // The command line as given, before any configuration file is read.
@@ -54,10 +56,15 @@ struct CommandLine {
     std::optional<CacheMode> cache;
     Policies policies;
     Strings sources, packages, module_paths; // absolute
-    bool no_default_module_paths = false;
+    std::optional<std::string> standard, optimization;
+    std::optional<std::uint64_t> cache_size_mb;
+    std::optional<bool> default_module_paths;
     std::string for_script; // --script FILE (absolute)
     // --dump-config / --save-config / --edit-config and its =LAYER.
     std::string config_action, config_layer;
+    // --unset-config=KEY (remove from the layer, inheriting again) and
+    // --clear-config=KEY (the layer's own list, written empty).
+    Strings unset, clear;
     Strings transient;   // options that apply to one run only
     Strings without_key; // build options no configuration key records
 };

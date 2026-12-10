@@ -66,7 +66,7 @@ cxx_execute: modules cannot be built:
 | 2 | `--module-path DIR` (repetível, na ordem dada) | `cli` | projeto |
 | 3 | `CXX_MODULE_PATH` (separado por `:`) | `env` | projeto |
 | 4 | `module_paths = [...]` no `script.cpp.cxx.conf` (relativo a ele) | `script-config` | projeto |
-| 5 | `module_paths = [...]` no `.cxx.conf` do diretório do script (relativo a ele) | `directory-config` | projeto |
+| 5 | `module_paths = [...]` no `.cxx.conf` do diretório do script (sem script, do diretório atual; relativo a ele) | `directory-config` | projeto |
 | 6 | `module_paths = [...]` na configuração global (relativo a ela) | `config` | projeto |
 | 7 | `$XDG_DATA_HOME/cxx/modules` | `default` | instalado |
 | 8 | registro do `cxx_make_module` (`$XDG_DATA_HOME/cxx_execute/packages/*`) | `registry` | instalado |

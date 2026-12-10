@@ -6,6 +6,7 @@
 // sharing a directory, atomic failures, and that administrative operations
 // never run a compiler, scanner or pkg-config.
 #include <algorithm>
+#include <future>
 #include <sys/stat.h>
 
 #include "../tools/script_support.hpp"
@@ -293,7 +294,8 @@ int main(int argc, char **argv) {
              auto layer =
                  f.cli({"--dump-config=script", "--script", "p.cpp"}).out;
              contains(layer, "pch_header = \"inc/prefix.hpp\"");
-             auto effective = f.cli({"--dump-config", "--script", "p.cpp"}).out;
+             auto effective =
+                 f.cli({"--dump-config=effective", "--script", "p.cpp"}).out;
              contains(effective, "pch_header = \"" +
                                      (f.project / "inc/prefix.hpp").string() +
                                      "\"");
@@ -335,10 +337,12 @@ int main(int argc, char **argv) {
                  Args args{"--dump-config=" + layer, "--script", "p.cpp"};
                  auto before = f.cli(args).out;
                  auto effective =
-                     f.cli({"--dump-config", "--script", "p.cpp"}).out;
+                     f.cli({"--dump-config=effective", "--script", "p.cpp"})
+                         .out;
                  write(path, before);
                  same(f.cli(args).out, before, layer + " round trip");
-                 same(f.cli({"--dump-config", "--script", "p.cpp"}).out,
+                 same(f.cli({"--dump-config=effective", "--script", "p.cpp"})
+                          .out,
                       effective, layer + " effective after round trip");
              }
              auto local = read(f.project / ".cxx.conf");
@@ -349,43 +353,49 @@ int main(int argc, char **argv) {
 
              // The effective dump is a valid script configuration that
              // means the same: alone, it reproduces itself.
-             auto effective = f.cli({"--dump-config", "--script", "p.cpp"}).out;
+             auto effective =
+                 f.cli({"--dump-config=effective", "--script", "p.cpp"}).out;
              contains(effective, "# cache_size_mb = 64");
              auto q = f.script("q.cpp");
              write(q.string() + ".cxx.conf", effective);
              fs::remove(f.global);
              fs::remove(f.project / ".cxx.conf");
-             same(values(f.cli({"--dump-config", "--script", "q.cpp"}).out),
+             same(values(f.cli({"--dump-config=effective", "--script", "q.cpp"})
+                             .out),
                   values(effective), "effective dump reused");
          }},
 
         {"effective_policies_and_environment",
          [](Fixture &f) {
-             auto out = f.cli({"--dump-config"}).out;
+             auto out = f.cli({"--dump-config=effective"}).out;
              contains(out, "dependency_tracking = auto  # per build");
              contains(out, "modules = auto  # per build");
              contains(out, "auto_link = auto  # per build");
              contains(out, "# compiler: not set");
 
-             out = f.cli({"--dump-config", "--no-dependency-tracking"}).out;
+             out =
+                 f.cli({"--dump-config=effective", "--no-dependency-tracking"})
+                     .out;
              contains(out, "dependency_tracking = false");
              contains(out, "modules = false  # auto: off without dependency");
              contains(out, "auto_link = false  # auto: off without");
 
-             out = f.cli({"--dump-config", "--modules"}).out;
+             out = f.cli({"--dump-config=effective", "--modules"}).out;
              contains(out, "dependency_tracking = auto  # on:");
              contains(out, "modules = true\n");
 
              // A combination runs would refuse is reported.
-             contains(
-                 f.cli({"--dump-config", "--modules", "--pch-default"}, 2).err,
-                 "cannot be combined with a PCH");
+             contains(f.cli({"--dump-config=effective", "--modules",
+                             "--pch-default"},
+                            2)
+                          .err,
+                      "cannot be combined with a PCH");
 
              // The environment is shown, never written as values.
              Env e{{"CXX", "clang++ -stdlib=libc++"},
                    {"CXXFLAGS", "-O2 \"-DS=a b\""},
                    {"CXX_MODULE_PATH", "/m"}};
-             out = f.cli({"--dump-config"}, 0, e).out;
+             out = f.cli({"--dump-config=effective"}, 0, e).out;
              contains(out, "#   CXX = \"clang++ -stdlib=libc++\"");
              contains(out, "#   CXXFLAGS = \"-O2 \\\"-DS=a b\\\"\"");
              contains(out, "#   CXX_MODULE_PATH = \"/m\"");
@@ -394,16 +404,16 @@ int main(int argc, char **argv) {
              contains(out, "module_paths = []\n");
              // Command-line flags and the environment cannot keep their
              // order in one file: said explicitly.
-             auto r = f.cli({"--dump-config", "--cxxflag=-g"}, 0, e);
+             auto r = f.cli({"--dump-config=effective", "--cxxflag=-g"}, 0, e);
              contains(r.err, "warning: the command line's compile flags");
              contains(r.out, "# warning:");
-             contains(f.cli({"--dump-config", "--static"}).err,
+             contains(f.cli({"--dump-config=effective", "--static"}).err,
                       "--static has no configuration key");
 
              // Interleaved layers keep the compile order in cxxflags.
              write(f.global, "cxxflags = [\"-DA\"]\n");
              write(f.project / ".cxx.conf", "cppflags = [\"-UA\"]\n");
-             out = f.cli({"--dump-config"}).out;
+             out = f.cli({"--dump-config=effective"}).out;
              contains(out, "cppflags = []\ncxxflags = [\"-DA\", \"-UA\"]");
          }},
 
@@ -508,6 +518,329 @@ int main(int argc, char **argv) {
              }
          }},
 
+        {"dump_scope_defaults",
+         [](Fixture &f) {
+             f.script("p.cpp");
+             write(f.project / ".cxx.conf", "jobs = 2\n");
+             auto local = f.cli({"--dump-config"}).out;
+             contains(local, "# cxx_execute: local configuration, " +
+                                 (f.project / ".cxx.conf").string());
+             same(values(local), "jobs = 2\n", "local by default");
+             auto script = f.cli({"--dump-config", "--script", "p.cpp"}).out;
+             contains(script, "script configuration");
+             contains(script, "(not present)");
+             auto effective = f.cli({"--dump-config=effective"}).out;
+             contains(effective, "# For inspection");
+             contains(effective, "jobs = 2\n");
+         }},
+
+        {"unset_and_clear",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp", "int main(){return VALUE;}\n");
+             auto conf = fs::path(p.string() + ".cxx.conf");
+             write(f.project / ".cxx.conf", "cxxflags = [\"-DVALUE=2\"]\n");
+             write(conf, "# mine\ncxxflags = [\"-UVALUE\", \"-DVALUE=3\"]\n"
+                         "jobs = 2 # two\nvalidate_external_dependencies = "
+                         "true\n");
+             require(f.value(p) == 3, "script override");
+             // Unset: the override goes, the inherited value returns; the
+             // rest of the file stays. --unset-config alone saves.
+             auto r = f.cli({"--unset-config=cxxflags", "--script", "p.cpp"});
+             contains(r.out, "cxxflags (unset)");
+             same(read(conf),
+                  "# mine\njobs = 2 # two\nvalidate_external_dependencies = "
+                  "true\n",
+                  "unset");
+             require(f.value(p) == 2, "inherited after unset");
+             // cache also removes its former name.
+             f.cli({"--save-config", "--script", "p.cpp",
+                    "--unset-config=cache"});
+             same(read(conf), "# mine\njobs = 2 # two\n", "unset cache");
+             contains(
+                 f.cli({"--unset-config=sources", "--script", "p.cpp"}).out,
+                 "unchanged");
+             // A preview does not write.
+             auto preview = f.cli({"--dump-config", "--script", "p.cpp",
+                                   "--unset-config=jobs"})
+                                .out;
+             same(values(preview), "", "unset preview");
+             same(read(conf), "# mine\njobs = 2 # two\n", "preview wrote");
+
+             // Clear: the layer's own list, written empty; inherited
+             // entries still apply (lists accumulate).
+             f.cli({"--clear-config=cxxflags", "--clear-config=packages",
+                    "--script", "p.cpp"});
+             same(read(conf),
+                  "# mine\njobs = 2 # two\ncxxflags = []\npackages = []\n",
+                  "cleared");
+             require(f.value(p) == 2, "a cleared list removes no inherited "
+                                      "entry");
+             auto dump = f.cli({"--dump-config", "--script", "p.cpp"}).out;
+             contains(dump, "packages = []\ncxxflags = []\n");
+             write(conf, dump);
+             same(f.cli({"--dump-config", "--script", "p.cpp"}).out, dump,
+                  "empty lists round trip");
+
+             // Removing every key removes the file; comments keep it.
+             write(conf, "jobs = 2\n");
+             contains(f.cli({"--unset-config=jobs", "--script", "p.cpp"}).out,
+                      "removed " + conf.string());
+             require(!fs::exists(conf), "empty layer kept");
+
+             // Refusals.
+             contains(f.cli({"--unset-config=bogus"}, 2).err,
+                      "unknown configuration key: bogus");
+             contains(f.cli({"--clear-config=jobs"}, 2).err,
+                      "applies to lists");
+             contains(f.cli({"--unset-config=cxxflags", "--cxxflag=-g"}, 2).err,
+                      "both unset and set");
+             contains(f.cli({"--clear-config=ldlibs", "--lib=-lm"}, 2).err,
+                      "both cleared and set");
+             contains(
+                 f.cli({"--dump-config=effective", "--unset-config=jobs"}, 2)
+                     .err,
+                 "not the effective configuration");
+             contains(f.cli({"--unset-config"}, 2).err, "missing value");
+         }},
+
+        {"every_key_has_an_option_and_round_trips",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp");
+             fs::create_directories(f.project / "mods");
+             Args all{"--save-config",
+                      "--script",
+                      "p.cpp",
+                      "--compiler=g++",
+                      "--standard=c++20",
+                      "--optimization=2",
+                      "--pch-default",
+                      "--cache=strict",
+                      "--jobs=3",
+                      "--workspace=ws",
+                      "--artifacts=workspace",
+                      "--compile-commands",
+                      "--dependency-tracking=auto",
+                      "--modules=off",
+                      "--auto-link=off",
+                      "--default-module-paths",
+                      "--module-path=mods",
+                      "--package=zlib",
+                      "--source=u.cpp",
+                      "--cppflag=-DA",
+                      "--cxxflag=-Wall",
+                      "--ldflag=-L/opt/lib",
+                      "--lib=-lm"};
+             f.cli(all);
+             const std::string expected =
+                 "compiler = \"g++\"\nstandard = \"c++20\"\n"
+                 "optimization = \"2\"\npch = true\npch_header = \"\"\n"
+                 "cache = \"strict\"\njobs = 3\nworkspace = \"ws\"\n"
+                 "artifacts = \"workspace\"\ncompile_commands = true\n"
+                 "dependency_tracking = auto\nmodules = false\n"
+                 "auto_link = false\ndefault_module_paths = true\n"
+                 "module_paths = [\"mods\"]\npackages = [\"zlib\"]\n"
+                 "sources = [\"u.cpp\"]\ncppflags = [\"-DA\"]\n"
+                 "cxxflags = [\"-Wall\"]\nldflags = [\"-L/opt/lib\"]\n"
+                 "ldlibs = [\"-lm\"]\n";
+             auto conf = fs::path(p.string() + ".cxx.conf");
+             same(read(conf), expected, "every key");
+             auto dump = f.cli({"--dump-config", "--script", "p.cpp"}).out;
+             same(values(dump), expected, "dump of every key");
+             write(conf, dump);
+             same(f.cli({"--dump-config", "--script", "p.cpp"}).out, dump,
+                  "round trip of every key");
+             // Saving the same again changes nothing.
+             contains(f.cli(all).out, "unchanged");
+
+             // cache_size_mb: global only, as on the command line.
+             contains(f.cli({"--save-config", "--cache-size-mb=64"}, 2).err,
+                      "global");
+             f.cli({"--save-config=global", "--cache-size-mb=64",
+                    "--no-default-module-paths"});
+             same(read(f.global),
+                  "cache_size_mb = 64\ndefault_module_paths = false\n",
+                  "global keys");
+             auto effective =
+                 f.cli({"--dump-config=effective", "--script", "p.cpp"}).out;
+             contains(effective, "# cache_size_mb = 64");
+             // The script's true overrides the global false.
+             contains(effective, "default_module_paths = true\n");
+             contains(
+                 f.cli({"--dump-config=effective", "--cache-size-mb=1x"}, 2)
+                     .err,
+                 "invalid cache_size_mb");
+         }},
+
+        {"standard_and_optimization_options_apply",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp",
+                               "int main(){\n#ifdef __OPTIMIZE__\nreturn 2;\n"
+                               "#else\nreturn __cplusplus == 202002L ? 20 : "
+                               "23;\n#endif\n}\n");
+             require(f.value(p) == 23, "default standard");
+             require(f.value(p, {"--standard=c++20"}) == 20, "--standard");
+             require(f.value(p, {"--optimization=2"}) == 2, "--optimization");
+             f.cli({"--save-config", "--standard=c++20"});
+             require(f.value(p) == 20, "saved standard");
+             // The command line still overrides the layer.
+             require(f.value(p, {"--standard=c++23"}) == 23, "CLI over layer");
+             contains(f.cli({"--dump-config=effective", "--standard="}, 2).err,
+                      "cannot be empty");
+         }},
+
+        {"pch_default_is_explicit",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp");
+             auto conf = fs::path(p.string() + ".cxx.conf");
+             f.cli({"--save-config", "--script", "p.cpp", "--pch-default"});
+             // Written even though no layer below names a header now ...
+             same(read(conf), "pch = true\npch_header = \"\"\n",
+                  "explicit built-in header");
+             // ... so a header named below later does not replace it.
+             write(f.project / "prefix.hpp", "#pragma once\n");
+             f.cli({"--save-config", "--pch", "prefix.hpp"});
+             auto effective =
+                 f.cli({"--dump-config=effective", "--script", "p.cpp"}).out;
+             contains(effective,
+                      "pch_header = \"\"  # the built-in prefix header");
+         }},
+
+        {"module_paths_precedence",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp");
+             write(f.global,
+                   "module_paths = [\"" + (f.root / "g").string() + "\"]\n");
+             write(f.project / ".cxx.conf", "module_paths = [\"l\"]\n");
+             write(p.string() + ".cxx.conf", "module_paths = [\"s\"]\n");
+             auto order = [](const std::string &text, const Args &dirs) {
+                 std::size_t at = 0;
+                 for (const auto &d : dirs) {
+                     auto next = text.find("\"" + d + "\"", at);
+                     require(next != std::string::npos,
+                             "missing " + d + " after offset " +
+                                 std::to_string(at) + " in:\n" + text);
+                     at = next;
+                 }
+             };
+             const auto c = (f.root / "c").string(),
+                        e = (f.root / "e").string(),
+                        s = (f.project / "s").string(),
+                        l = (f.project / "l").string(),
+                        g = (f.root / "g").string();
+             Env env{{"CXX_MODULE_PATH", e}};
+             // What the module search uses, by origin.
+             auto r =
+                 f.cli({"modules", "paths", "--format=json", "--compiler",
+                        compiler, "--script", "p.cpp", "--module-path=" + c},
+                       0, env);
+             order(r.out, {c, e, s, l, g});
+             contains(r.out, "\"origin\":\"directory-config\"");
+             // The effective dump lists the configured ones in that order.
+             auto effective = f.cli({"--dump-config=effective", "--script",
+                                     "p.cpp", "--module-path=" + c})
+                                  .out;
+             order(effective, {c, s, l, g});
+             // Without --script, module diagnostics read ./.cxx.conf.
+             r = f.cli(
+                 {"modules", "paths", "--format=json", "--compiler", compiler});
+             order(r.out, {f.project.string(), l, g});
+             excludes(r.out, "\"" + s + "\"");
+         }},
+
+        {"cached_executables_follow_layer_changes",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp", "int main(){return VALUE;}\n");
+             auto conf = f.project / ".cxx.conf";
+             write(f.global, "cxxflags = [\"-DVALUE=1\"]\n");
+             auto status = [&](Args flags, int expected,
+                               const std::string &cache) {
+                 Args cmd{exe, "--compiler", compiler, "--verbose"};
+                 cmd.insert(cmd.end(), flags.begin(), flags.end());
+                 cmd.push_back(p.string());
+                 auto r = run(cmd, f.env, f.project);
+                 require(r.code == expected,
+                         "expected " + std::to_string(expected) + ", got " +
+                             std::to_string(r.code) + "\n" + r.err);
+                 contains(r.err, cache);
+                 return r;
+             };
+             status({}, 1, "Binary cache: MISS");
+             status({}, 1, "Binary cache: HIT");
+             // Creation: a new key, never the stored binary.
+             f.cli(
+                 {"--save-config", "--cxxflag=-UVALUE", "--cxxflag=-DVALUE=2"});
+             status({}, 2, "Binary cache: MISS");
+             // The fast path holds with the layer: no subprocess on a hit.
+             auto hit = status({"--metrics"}, 2, "Binary cache: HIT");
+             contains(hit.err, "Metric subprocesses: 0,");
+             // Edition.
+             auto editor = f.root / "editor.sh";
+             write(editor, "#!/bin/sh\nprintf 'cxxflags = [\"-UVALUE\", "
+                           "\"-DVALUE=3\"]\\n' > \"$1\"\n");
+             fs::permissions(editor, fs::perms::owner_all);
+             f.cli({"--edit-config"}, 0, {{"EDITOR", editor.string()}});
+             status({}, 3, "Binary cache: MISS");
+             // exists runs the last build for these options only.
+             status({"--cache=exists"}, 3, "source not checked");
+             // Removal: back to the binary of the global settings.
+             f.cli({"--unset-config=cxxflags"});
+             require(!fs::exists(conf), "layer kept");
+             status({}, 1, "Binary cache: HIT");
+             status({"--cache=exists"}, 1, "");
+             write(conf, "cxxflags = [\"-UVALUE\", \"-DVALUE=4\"]\n");
+             status({"--cache=exists"}, 4, "Binary cache: MISS");
+             fs::remove(conf);
+             status({"--cache=exists"}, 1, "");
+         }},
+
+        {"concurrent_saves_lose_nothing",
+         [](Fixture &f) {
+             const std::vector<Args> saves{{"--standard=c++20"},
+                                           {"--optimization=1"},
+                                           {"--jobs=3"},
+                                           {"--cache=strict"},
+                                           {"--compiler=g++"},
+                                           {"--cppflag=-DA"},
+                                           {"--cxxflag=-DB"},
+                                           {"--ldflag=-L/x"},
+                                           {"--lib=-lm"},
+                                           {"--package=zlib"},
+                                           {"--artifacts=workspace"},
+                                           {"--compile-commands"}};
+             auto conf = f.project / ".cxx.conf";
+             for (int round = 0; round < 3; ++round) {
+                 fs::remove(conf);
+                 std::vector<std::future<Result>> runs;
+                 for (const auto &s : saves) {
+                     Args args{"--save-config"};
+                     args.insert(args.end(), s.begin(), s.end());
+                     runs.push_back(std::async(std::launch::async, [&f, args] {
+                         return f.cli(args);
+                     }));
+                 }
+                 for (auto &r : runs) {
+                     r.get();
+                 }
+                 auto text = read(conf);
+                 for (const auto *key :
+                      {"standard", "optimization", "jobs", "cache", "compiler",
+                       "cppflags", "cxxflags", "ldflags", "ldlibs", "packages",
+                       "artifacts", "compile_commands"}) {
+                     contains(text, std::string(key) + " = ");
+                 }
+             }
+             // An edit does not overwrite a save made while it was open.
+             auto editor = f.root / "editor.sh";
+             write(editor, "#!/bin/sh\n\"" + exe +
+                               "\" --save-config --jobs=7 >/dev/null || exit "
+                               "9\nprintf 'jobs = 1\\n' > \"$1\"\n");
+             fs::permissions(editor, fs::perms::owner_all);
+             auto r =
+                 f.cli({"--edit-config"}, 2, {{"EDITOR", editor.string()}});
+             contains(r.err, "changed while it was being edited");
+             contains(read(conf), "jobs = 7\n");
+         }},
+
         {"administrative_operations_run_no_tools", [](Fixture &f) {
              // Every tool a build could run records itself; PATH has only
              // them.
@@ -534,10 +867,11 @@ int main(int argc, char **argv) {
                          "--package=zlib", "--modules",
                          "--auto-link"};
              for (const auto *op :
-                  {"--dump-config", "--dump-config=local",
-                   "--dump-config=global", "--dump-config=script",
-                   "--save-config", "--save-config=local",
-                   "--edit-config=global"}) {
+                  {"--dump-config", "--dump-config=effective",
+                   "--dump-config=local", "--dump-config=global",
+                   "--dump-config=script", "--save-config",
+                   "--save-config=local", "--edit-config=global",
+                   "--unset-config=jobs", "--clear-config=ldlibs"}) {
                  Args args{op};
                  args.insert(args.end(), common.begin(), common.end());
                  f.cli(args, 0, e);

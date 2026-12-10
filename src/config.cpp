@@ -212,6 +212,17 @@ unsigned parse_jobs(std::string_view value) {
     return n;
 }
 
+std::uint64_t parse_cache_size(std::string_view value) {
+    std::uint64_t n = 0;
+    auto [end, err] =
+        std::from_chars(value.data(), value.data() + value.size(), n);
+    if (err != std::errc{} || end != value.data() + value.size() ||
+        n > 1024ULL * 1024 * 1024) {
+        throw Error("invalid cache_size_mb");
+    }
+    return n;
+}
+
 std::string_view policy_name(FeaturePolicy policy) {
     switch (policy) {
     case FeaturePolicy::Enabled:
@@ -418,15 +429,9 @@ void parse(std::string_view text, const fs::path &path, Layer layer,
                     throw Error("cache_size_mb is only allowed in global "
                                 "configuration");
                 }
-                value = trim(value.substr(0, value.find('#')));
-                std::uint64_t n = 0;
-                auto [end, err] = std::from_chars(
-                    value.data(), value.data() + value.size(), n);
-                if (err != std::errc{} || end != value.data() + value.size() ||
-                    n > 1024ULL * 1024 * 1024) {
-                    throw Error("invalid cache_size_mb");
-                }
-                out.cache_limit = n * 1024 * 1024;
+                out.cache_limit =
+                    parse_cache_size(trim(value.substr(0, value.find('#')))) *
+                    1024 * 1024;
             } else {
                 throw Error("unknown key: " + key);
             }
@@ -549,6 +554,18 @@ CommandLine parse_command_line(int argc, char **argv) {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
                 flags.libs.push_back(value());
+            } else if (name == "--standard") {
+                cl.standard = value();
+            } else if (name == "--optimization") {
+                cl.optimization = value();
+            } else if (name == "--cache-size-mb") {
+                cl.cache_size_mb = parse_cache_size(value());
+            } else if (name == "--unset-config" || name == "--clear-config") {
+                auto key = value();
+                if (key.empty()) {
+                    throw Error(name + " requires a configuration key");
+                }
+                (name == "--unset-config" ? cl.unset : cl.clear).push_back(key);
             } else if (name == "--dump-config" || name == "--save-config" ||
                        name == "--edit-config") {
                 // Optional layer, only as --save-config=LAYER.
@@ -596,8 +613,9 @@ CommandLine parse_command_line(int argc, char **argv) {
                     cli_policies.auto_link = name.starts_with("--no-")
                                                  ? FeaturePolicy::Disabled
                                                  : FeaturePolicy::Enabled;
-                } else if (name == "--no-default-module-paths") {
-                    cl.no_default_module_paths = true;
+                } else if (name == "--default-module-paths" ||
+                           name == "--no-default-module-paths") {
+                    cl.default_module_paths = !name.starts_with("--no-");
                 } else if (name == "--modules" || name == "--no-modules") {
                     cli_policies.modules = name.starts_with("--no-")
                                                ? FeaturePolicy::Disabled
@@ -674,6 +692,11 @@ CommandLine parse_command_line(int argc, char **argv) {
         }
     }
 
+    if (cl.config_action.empty() && (!cl.unset.empty() || !cl.clear.empty())) {
+        // Changes to a layer: saved there unless another operation (a
+        // dump or an edit) is asked for.
+        cl.config_action = "save-config";
+    }
     if (!cl.config_action.empty()) {
         if (cli.action != "run" || !cli.script.empty()) {
             throw Error("--" + cl.config_action +
@@ -688,6 +711,10 @@ CommandLine parse_command_line(int argc, char **argv) {
                         (dump ? "local, global, script or effective"
                               : "local, global or script") +
                         ", not '" + layer + "'");
+        }
+        if (layer == "effective" && (!cl.unset.empty() || !cl.clear.empty())) {
+            throw Error("--unset-config and --clear-config change one "
+                        "layer, not the effective configuration");
         }
         if (layer == "script" && cl.for_script.empty()) {
             throw Error("--" + cl.config_action +
@@ -742,7 +769,9 @@ Layers layers_for(const CommandLine &cl) {
     if (!script.empty()) {
         layers.directory = directory_path(cxx::absolute(script).parent_path());
         layers.script = script_path(script);
-    } else if (!cl.config_action.empty()) {
+    } else if (!cl.config_action.empty() || cl.cli.action == "modules") {
+        // Without a script, the working directory's .cxx.conf: the one
+        // configuration operations and module diagnostics read there.
         layers.directory = directory_path(fs::current_path());
     }
     return layers;
@@ -894,6 +923,16 @@ Options resolve(const CommandLine &cl, bool environment,
     if (cl.cache) {
         out.cache_mode = *cl.cache;
     }
+    if (cl.standard) {
+        out.standard = *cl.standard;
+        out.standard_explicit = true;
+    }
+    if (cl.optimization) {
+        out.optimization = *cl.optimization;
+    }
+    if (cl.cache_size_mb) {
+        out.cache_limit = *cl.cache_size_mb * 1024 * 1024;
+    }
     out.validate_external_dependencies = out.cache_mode == CacheMode::Strict;
     if (!cli.workspace.empty()) {
         out.workspace = cli.workspace;
@@ -919,8 +958,8 @@ Options resolve(const CommandLine &cl, bool environment,
     out.static_link = cli.static_link;
     out.scan_cache = cli.scan_cache;
     out.module_paths_cli = cl.module_paths;
-    if (cl.no_default_module_paths) {
-        out.default_module_paths = false;
+    if (cl.default_module_paths) {
+        out.default_module_paths = *cl.default_module_paths;
     }
 
     finalize(out, policies);
@@ -1012,28 +1051,39 @@ Dependency inspection (never runs the program):
   --help, --version
 
 Configuration (never compiles, scans or runs pkg-config; no script runs):
-  --dump-config[=effective|local|global|script]
-                        Print a configuration the parser accepts. effective
-                        (default): every layer and the command line merged,
-                        auto policies and the environment explained in
-                        comments; a layer: its file, normalized, with the
-                        command line's settings applied (a preview)
+  --dump-config[=local|global|script|effective]
+                        Print a configuration the parser accepts. A layer
+                        (default: script with --script, otherwise local):
+                        its file, normalized, with the command line's
+                        settings applied (a preview). effective: every
+                        layer and the command line merged, for inspection
+                        (auto policies and the environment in comments;
+                        reused as a layer it would repeat inherited values)
   --save-config[=local|global|script]
-                        Write the configuration options given (--cxxflag,
-                        --modules, --pch, --cache, ...) into one layer:
-                        each replaces that key only; comments and other
-                        keys are kept. Run-only options (--rebuild,
-                        --timings, --metrics, --verbose, program arguments)
-                        and the environment are never written
+                        Write the configuration options given into one
+                        layer (default as above): each replaces that key
+                        only; comments and other keys are kept. Run-only
+                        options (--rebuild, --timings, --metrics, --verbose,
+                        program arguments) and the environment are never
+                        written. Concurrent saves are serialized
+  --unset-config=KEY    Remove KEY from the layer: it is inherited again
+                        (repeatable; implies --save-config without another
+                        operation)
+  --clear-config=KEY    Write the layer's list KEY empty (cppflags, cxxflags,
+                        ldflags, ldlibs, packages, module_paths, sources);
+                        lists accumulate, so inherited entries remain
   --edit-config[=local|global|script]
                         Open the layer in $VISUAL, otherwise $EDITOR
                         (otherwise vi); saved only if it validates
-  --script FILE         The script whose configuration is meant: LAYER
-                        defaults to script, and local is FILE's directory
-                        (without --script: local, the working directory)
+  --script FILE         The script whose configuration is meant; local is
+                        FILE's directory (without --script, the working
+                        directory)
+  --standard STD        Language standard (default c++23)
+  --optimization LEVEL  Optimization level (default 0)
+  --cache-size-mb N     Cache size limit (global; default 2048)
+  --[no-]default-module-paths
+                        Search the conventional module directories
 
-Use --cxxflag=-O2 for arguments beginning with '-'. All arguments following
-the script belong to the program. No shell expansion is performed.
 Config layers, each over the previous one: global
 $XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...), local .cxx.conf
 in the script's directory (shared by its scripts; no parent directory is

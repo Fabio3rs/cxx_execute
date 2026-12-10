@@ -202,6 +202,25 @@ struct Document {
         }
     }
 
+    // Removes key (cache: its former name too); true if it was written.
+    bool erase(const std::string &key) {
+        std::vector<std::size_t> doomed;
+        for (const auto &e : entries) {
+            if (e.key == key || (key == "cache" && e.key == legacy_cache)) {
+                doomed.push_back(e.line);
+            }
+        }
+        std::ranges::sort(doomed, std::greater{});
+        for (auto line : doomed) {
+            lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(line));
+        }
+        entries.clear();
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            index(i);
+        }
+        return !doomed.empty();
+    }
+
     [[nodiscard]] std::string text() const {
         std::string out;
         for (const auto &line : lines) {
@@ -232,10 +251,9 @@ struct Change {
 
 // The settings the command line requests, as a layer at directory writes
 // them: only those given explicitly, never the values inherited from other
-// layers, the environment or the defaults. clear_header: --pch-default
-// must override a custom header (written in this layer or below).
+// layers, the environment or the defaults.
 std::vector<Change> requested(const CommandLine &cl, Layer layer,
-                              const fs::path &directory, bool clear_header) {
+                              const fs::path &directory) {
     const auto &cli = cl.cli;
     std::vector<Change> out;
     auto paths = [&](const Strings &values) {
@@ -248,6 +266,12 @@ std::vector<Change> requested(const CommandLine &cl, Layer layer,
     if (!cli.compiler.empty()) {
         out.push_back({"compiler", quote(cli.compiler)});
     }
+    if (cl.standard) {
+        out.push_back({"standard", quote(*cl.standard)});
+    }
+    if (cl.optimization) {
+        out.push_back({"optimization", quote(*cl.optimization)});
+    }
     // pch = true comes from --pch or --pch-default; the one --rebuild-pch
     // implies applies to that run only.
     if (cl.pch && (!*cl.pch || !cli.pch_header.empty() || cl.default_pch)) {
@@ -256,7 +280,9 @@ std::vector<Change> requested(const CommandLine &cl, Layer layer,
     if (!cli.pch_header.empty()) {
         out.push_back(
             {"pch_header", quote(path_text(cli.pch_header, directory, layer))});
-    } else if (cl.default_pch && clear_header) {
+    } else if (cl.default_pch) {
+        // The built-in header by choice: it stays chosen whatever header
+        // the layers below name now or later.
         out.push_back({"pch_header", quote("")});
     }
     if (cl.cache) {
@@ -265,6 +291,9 @@ std::vector<Change> requested(const CommandLine &cl, Layer layer,
     if (cl.jobs) {
         out.push_back(
             {"jobs", *cl.jobs == 0 ? "auto" : std::to_string(*cl.jobs)});
+    }
+    if (cl.cache_size_mb) {
+        out.push_back({"cache_size_mb", std::to_string(*cl.cache_size_mb)});
     }
     if (!cli.workspace.empty()) {
         out.push_back(
@@ -286,8 +315,9 @@ std::vector<Change> requested(const CommandLine &cl, Layer layer,
             out.push_back({key, std::string(policy_name(*policy))});
         }
     }
-    if (cl.no_default_module_paths) {
-        out.push_back({"default_module_paths", "false"});
+    if (cl.default_module_paths) {
+        out.push_back({"default_module_paths",
+                       *cl.default_module_paths ? "true" : "false"});
     }
     if (!cl.module_paths.empty()) {
         out.push_back({"module_paths", paths(cl.module_paths)});
@@ -339,6 +369,47 @@ void require_representable(const CommandLine &cl, Layer layer) {
         throw Error("--source can only be saved in a script's configuration "
                     "(--script FILE)");
     }
+    if (layer != Layer::Global && cl.cache_size_mb) {
+        throw Error("--cache-size-mb can only be saved in the global "
+                    "configuration (--save-config=global)");
+    }
+    const auto set = requested(cl, layer, {});
+    auto requested_key = [&](std::string_view key) {
+        return std::ranges::any_of(
+            set, [&](const Change &c) { return c.key == key; });
+    };
+    std::set<std::string> seen;
+    for (const auto *list : {&cl.unset, &cl.clear}) {
+        const bool clearing = list == &cl.clear;
+        const std::string option =
+            clearing ? "--clear-config" : "--unset-config";
+        for (auto key : *list) {
+            if (key == legacy_cache) {
+                key = "cache";
+            }
+            if (rank(key) == std::size(keys)) {
+                throw Error(option + ": unknown configuration key: " + key);
+            }
+            const auto kind = keys[rank(key)].kind;
+            if (clearing && kind != Kind::List && kind != Kind::Paths) {
+                throw Error("--clear-config applies to lists (cppflags, "
+                            "cxxflags, ldflags, ldlibs, packages, "
+                            "module_paths, sources); " +
+                            key + " is not one: use --unset-config=" + key);
+            }
+            if (requested_key(key) || !seen.insert(key).second) {
+                throw Error(key + " is both " +
+                            (clearing ? "cleared" : "unset") +
+                            " and set by this command line");
+            }
+        }
+    }
+}
+
+// Whether the command line changes the selected layer.
+bool changes_layer(const CommandLine &cl, Layer layer) {
+    return !requested(cl, layer, {}).empty() || !cl.without_key.empty() ||
+           !cl.unset.empty() || !cl.clear.empty();
 }
 
 struct Target {
@@ -391,25 +462,20 @@ std::optional<std::string> read_existing(const fs::path &path) {
 
 // The current text with the command line's settings applied.
 std::string apply(const CommandLine &cl, const Target &target,
-                  const Layers &layers, const std::string &current) {
+                  const std::string &current) {
     require_representable(cl, target.layer);
     Document doc(current);
-    bool clear_header = doc.find("pch_header") != nullptr;
-    if (cl.default_pch && !clear_header) {
-        // Only to override a header set below: not a default materialized.
-        Options below;
-        Policies p;
-        if (target.layer != Layer::Global) {
-            load(layers.global, Layer::Global, below, p);
-        }
-        if (target.layer == Layer::Script) {
-            load(layers.directory, Layer::Directory, below, p);
-        }
-        clear_header = !below.pch_header.empty();
-    }
     for (const auto &change :
-         requested(cl, target.layer, target.path.parent_path(), clear_header)) {
+         requested(cl, target.layer, target.path.parent_path())) {
         doc.set(change.key, change.value);
+    }
+    for (auto key : cl.unset) {
+        doc.erase(key == legacy_cache ? std::string("cache") : key);
+    }
+    for (const auto &key : cl.clear) {
+        // Lists accumulate across layers: an empty one adds nothing and
+        // removes nothing inherited.
+        doc.set(key, "[]");
     }
     return doc.text();
 }
@@ -495,6 +561,14 @@ std::string describe(const Target &target) {
     return "configuration";
 }
 
+// The cache's lock for one configuration file (by its resolved path, so a
+// symlink and its target share it): serializes the launcher's writers.
+Lock config_lock(const fs::path &path) {
+    Cache cache;
+    auto resolved = fs::weakly_canonical(path).string();
+    return Lock(cache.lock_path("config-" + hash(resolved)));
+}
+
 void report_transient(const CommandLine &cl) {
     for (const auto &option : cl.transient) {
         note("note: " + option + " applies to one run; not recorded");
@@ -504,13 +578,17 @@ void report_transient(const CommandLine &cl) {
 int save(const CommandLine &cl, const Layers &layers) {
     const auto target = target_of(cl, layers);
     report_transient(cl);
-    const auto changes = requested(cl, target.layer, {}, false);
-    if (changes.empty() && cl.without_key.empty()) {
+    const auto changes = requested(cl, target.layer, {});
+    if (!changes_layer(cl, target.layer)) {
         throw Error("--save-config: no setting given (for example "
-                    "--cxxflag=-Wall, --modules=off or --pch-default)");
+                    "--cxxflag=-Wall, --modules=off, --pch-default or "
+                    "--unset-config=KEY)");
     }
     require_representable(cl, target.layer);
     prepare_directory(target, cl);
+    // Read, change and publish under the file's lock: concurrent saves
+    // apply one after the other, none lost.
+    auto lock = config_lock(target.path);
     auto current = read_existing(target.path);
     if (current) {
         try {
@@ -520,16 +598,30 @@ int save(const CommandLine &cl, const Layers &layers) {
                         " (nothing saved: correct it with --edit-config)");
         }
     }
-    auto text = apply(cl, target, layers, current.value_or(""));
+    auto text = apply(cl, target, current.value_or(""));
     validate(text, target, layers);
-    if (current && text == *current) {
+    if (current ? text == *current : trim(text).empty()) {
         std::cout << "unchanged " << target.path.string() << '\n';
+        return 0;
+    }
+    if (current && text.empty() && !fs::is_symlink(target.path)) {
+        // Nothing left, not even a comment: the layer is gone.
+        if (::unlink(target.path.c_str()) != 0) {
+            throw Error("cannot remove " + target.path.string());
+        }
+        std::cout << "removed " << target.path.string() << '\n';
         return 0;
     }
     publish(target.path, text);
     std::string names;
     for (const auto &c : changes) {
         names += (names.empty() ? "" : ", ") + c.key;
+    }
+    for (const auto &key : cl.unset) {
+        names += (names.empty() ? "" : ", ") + key + " (unset)";
+    }
+    for (const auto &key : cl.clear) {
+        names += (names.empty() ? "" : ", ") + key + " (cleared)";
     }
     std::cout << (current ? "updated " : "created ") << target.path.string()
               << ": " << names << '\n';
@@ -545,11 +637,10 @@ int dump_layer(const CommandLine &cl, const Layers &layers) {
     if (current) {
         validate(*current, target, layers);
     }
-    const bool preview = !requested(cl, target.layer, {}, false).empty() ||
-                         !cl.without_key.empty();
+    const bool preview = changes_layer(cl, target.layer);
     auto text = current.value_or("");
     if (preview) {
-        text = apply(cl, target, layers, text);
+        text = apply(cl, target, text);
         validate(text, target, layers);
     }
     std::cout << "# cxx_execute: " << describe(target) << ", "
@@ -590,14 +681,16 @@ int dump_effective(const CommandLine &cl, const Layers &layers) {
     if (!layers.script.empty()) {
         std::cout << "#   script  " << status(layers.script) << '\n';
     }
-    if (!requested(cl, Layer::Script, {}, false).empty()) {
+    if (changes_layer(cl, Layer::Script)) {
         std::cout << "#   command line\n";
     }
     for (const auto &option : cl.without_key) {
         warnings.push_back(option + " has no configuration key: not shown");
     }
-    std::cout << "# Merged from every layer (paths absolute): saving it as a "
-                 "layer would apply\n# the inherited settings twice.\n";
+    std::cout << "# For inspection: every layer merged (paths absolute). The "
+                 "parser accepts it,\n# but reused as a layer it would repeat "
+                 "what that layer inherits (lists\n# accumulate): change one "
+                 "layer with --save-config or --edit-config instead.\n";
 
     // The environment: read at run time, after the files and before the
     // command line.
@@ -843,13 +936,12 @@ int edit(const CommandLine &cl, const Layers &layers) {
     prepare_directory(target, cl);
     const auto original = read_existing(target.path);
     std::string seed = original.value_or("");
-    const bool settings = !requested(cl, target.layer, {}, false).empty() ||
-                          !cl.without_key.empty();
+    const bool settings = changes_layer(cl, target.layer);
     if (settings) {
         if (original) {
             validate(*original, target, layers);
         }
-        seed = apply(cl, target, layers, seed);
+        seed = apply(cl, target, seed);
     } else if (!original) {
         seed = template_for(target, cl);
     }
@@ -903,6 +995,9 @@ int edit(const CommandLine &cl, const Layers &layers) {
             }
             throw Error("nothing saved; the edited copy is kept at " + copy);
         }
+        // The comparison and the publication under the lock: a save that
+        // ran meanwhile is never overwritten.
+        auto lock = config_lock(target.path);
         if (read_existing(target.path) != original) {
             throw Error(target.path.string() +
                         " changed while it was being edited; nothing saved "
@@ -928,7 +1023,7 @@ int config_command(int argc, char **argv) {
     if (cl.config_action == "edit-config") {
         return edit(cl, layers);
     }
-    if (cl.config_layer.empty() || cl.config_layer == "effective") {
+    if (cl.config_layer == "effective") {
         return dump_effective(cl, layers);
     }
     return dump_layer(cl, layers);
