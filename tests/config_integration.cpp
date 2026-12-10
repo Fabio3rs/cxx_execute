@@ -814,9 +814,13 @@ int main(int argc, char **argv) {
                  for (const auto &s : saves) {
                      Args args{"--save-config"};
                      args.insert(args.end(), s.begin(), s.end());
-                     runs.push_back(std::async(std::launch::async, [&f, args] {
-                         return f.cli(args);
-                     }));
+                     auto cache = f.root / ("writer-cache-" +
+                                            std::to_string(runs.size()));
+                     runs.push_back(
+                         std::async(std::launch::async, [&f, args, cache] {
+                             return f.cli(args, 0,
+                                          {{"XDG_CACHE_HOME", cache.string()}});
+                         }));
                  }
                  for (auto &r : runs) {
                      r.get();

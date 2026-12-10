@@ -119,6 +119,12 @@ struct Lock {
     bool acquired = false;
 
     Lock(const fs::path &path, bool exclusive = true, bool wait = true);
+    static Lock directory(const fs::path &path, bool exclusive,
+                          bool wait = true);
+
+  private:
+    Lock(Fd descriptor, bool exclusive, bool wait);
+    void acquire(bool exclusive, bool wait);
 };
 
 // Concurrency budget for one launcher invocation. Workers and subprocesses

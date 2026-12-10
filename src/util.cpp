@@ -11,6 +11,7 @@
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -520,17 +521,40 @@ Lock::Lock(const fs::path &path, bool exclusive, bool wait) {
     if (fd.value < 0 || !safe_file(path)) {
         throw Error("unsafe or inaccessible lock: " + path.string());
     }
+    acquire(exclusive, wait);
+}
 
-    int result = 0;
-    do {
+Lock::Lock(Fd descriptor, bool exclusive, bool wait)
+    : fd(std::move(descriptor)) {
+    acquire(exclusive, wait);
+}
+
+Lock Lock::directory(const fs::path &path, bool exclusive, bool wait) {
+    Fd fd(
+        ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd.value < 0) {
+        throw Error("cannot open lock directory: " + path.string());
+    }
+    return Lock(std::move(fd), exclusive, wait);
+}
+
+void Lock::acquire(bool exclusive, bool wait) {
+    for (;;) {
         check_interrupted();
-        result = ::flock(fd.value, (exclusive ? LOCK_EX : LOCK_SH) |
-                                       (wait ? 0 : LOCK_NB));
-    } while ((result != 0) && errno == EINTR);
-    if (result == 0) {
-        acquired = true;
-    } else if (wait || (errno != EWOULDBLOCK && errno != EAGAIN)) {
-        throw Error("cannot acquire cache lock");
+        if (::flock(fd.value, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) {
+            acquired = true;
+            return;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            throw Error("cannot acquire lock");
+        }
+        if (!wait) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 

@@ -506,7 +506,7 @@ void publish(const fs::path &path, const std::string &contents) {
         }
     }
     auto directory = target.parent_path();
-    mode_t mode = 0644;
+    std::optional<mode_t> mode;
     if (struct stat st{}; ::stat(target.c_str(), &st) == 0) {
         mode = st.st_mode & 07777;
     }
@@ -519,7 +519,8 @@ void publish(const fs::path &path, const std::string &contents) {
     }
     try {
         write_all(fd.value, contents, temporary);
-        if (::fchmod(fd.value, mode) != 0 || ::fsync(fd.value) != 0) {
+        if ((mode && ::fchmod(fd.value, *mode) != 0) ||
+            ::fsync(fd.value) != 0) {
             throw Error("cannot write " + temporary);
         }
         if (read_file(temporary) != contents) {
@@ -561,12 +562,31 @@ std::string describe(const Target &target) {
     return "configuration";
 }
 
-// The cache's lock for one configuration file (by its resolved path, so a
-// symlink and its target share it): serializes the launcher's writers.
-Lock config_lock(const fs::path &path) {
-    Cache cache;
-    auto resolved = fs::weakly_canonical(path).string();
-    return Lock(cache.lock_path("config-" + hash(resolved)));
+// Lock the directory containing the resolved target. Its inode stays
+// stable across atomic replacement and is independent of XDG_CACHE_HOME.
+std::vector<Lock> config_locks(const Target &target, const Layers &layers) {
+    std::vector<fs::path> directories{
+        fs::weakly_canonical(target.path).parent_path()};
+    auto add = [&](const fs::path &file) {
+        auto directory = fs::weakly_canonical(file).parent_path();
+        if (fs::is_directory(directory)) {
+            directories.push_back(std::move(directory));
+        }
+    };
+    if (target.layer != Layer::Global) {
+        add(layers.global);
+    }
+    if (target.layer == Layer::Script) {
+        add(layers.directory);
+    }
+    std::ranges::sort(directories);
+    auto duplicates = std::ranges::unique(directories);
+    directories.erase(duplicates.begin(), duplicates.end());
+    std::vector<Lock> locks;
+    for (const auto &directory : directories) {
+        locks.push_back(Lock::directory(directory, true));
+    }
+    return locks;
 }
 
 void report_transient(const CommandLine &cl) {
@@ -588,7 +608,7 @@ int save(const CommandLine &cl, const Layers &layers) {
     prepare_directory(target, cl);
     // Read, change and publish under the file's lock: concurrent saves
     // apply one after the other, none lost.
-    auto lock = config_lock(target.path);
+    auto locks = config_locks(target, layers);
     auto current = read_existing(target.path);
     if (current) {
         try {
@@ -934,6 +954,7 @@ int edit(const CommandLine &cl, const Layers &layers) {
     const auto target = target_of(cl, layers);
     report_transient(cl);
     prepare_directory(target, cl);
+    const auto original_target = fs::weakly_canonical(target.path);
     const auto original = read_existing(target.path);
     std::string seed = original.value_or("");
     const bool settings = changes_layer(cl, target.layer);
@@ -997,12 +1018,20 @@ int edit(const CommandLine &cl, const Layers &layers) {
         }
         // The comparison and the publication under the lock: a save that
         // ran meanwhile is never overwritten.
-        auto lock = config_lock(target.path);
-        if (read_existing(target.path) != original) {
+        auto locks = config_locks(target, layers);
+        if (fs::weakly_canonical(target.path) != original_target ||
+            read_existing(target.path) != original) {
             throw Error(target.path.string() +
                         " changed while it was being edited; nothing saved "
                         "(the edited copy is kept at " +
                         copy + ")");
+        }
+        try {
+            validate(edited, target, layers);
+        } catch (const Error &e) {
+            throw Error(std::string(e.what()) +
+                        " (nothing saved; the edited copy is kept at " + copy +
+                        ")");
         }
         publish(target.path, edited);
         ::unlink(copy.c_str());
