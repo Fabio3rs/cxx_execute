@@ -454,12 +454,43 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
                                "-###", "-x", "c++", "/dev/null"},
                               false);
 
+    // Toolchain files hashed by an earlier discovery with this driver (for
+    // other flags, which need their own probes): a file with the same
+    // metadata and symlink target keeps its digest, the trust of
+    // Manifest::valid(), which does not reread unchanged files.
+    const auto files_name =
+        "compiler-files-" +
+        hash(pack({std::string(format_version), executable}));
+    const auto files_meta = cache.root / "metadata" / files_name;
+    Manifest known_files;
+    std::string known_text;
+    if (c.cacheable && safe_file(files_meta)) {
+        try {
+            known_text = read_file(files_meta);
+            known_files = Manifest::parse(known_text);
+        } catch (const Error &e) {
+            known_files = {};
+            log.message("Toolchain file records ignored: " +
+                        std::string(e.what()));
+        }
+    }
+    auto known_record =
+        [&](const std::string &path) -> std::optional<FileRecord> {
+        const auto *k = known_files.find_file(path);
+        if (k != nullptr && k->stat == file_stat(path) &&
+            k->link == link_fingerprint(path)) {
+            return *k;
+        }
+        return std::nullopt;
+    };
+
     // The driver is usually the largest toolchain file (Clang: hundreds of
     // MiB) and is known before any probe: hash it while the probes run.
     const auto driver = cxx::absolute(executable).string();
-    std::optional<FileRecord> driver_record;
+    std::optional<FileRecord> driver_record = known_record(driver);
+    const bool driver_known = driver_record.has_value();
     std::jthread driver_hash;
-    if (policy.max_workers > 1) {
+    if (!driver_record && policy.max_workers > 1) {
         driver_hash = std::jthread([&] {
             try {
                 driver_record = inspect_file(driver, nullptr);
@@ -741,13 +772,42 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         driver_hash.join();
     }
     std::vector<FileRecord> records(ordered.size());
+    std::atomic<std::size_t> reused{0};
     parallel_for(policy, ordered.size(), [&](std::size_t i) {
-        records[i] = driver_record && ordered[i] == driver
-                         ? *driver_record
-                         : inspect_file(ordered[i], nullptr);
+        if (driver_record && ordered[i] == driver) {
+            records[i] = *driver_record;
+        } else if (auto known = known_record(ordered[i])) {
+            records[i] = *known;
+            reused.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            records[i] = inspect_file(ordered[i], nullptr);
+        }
     });
+    if (driver_known && std::ranges::find(ordered, driver) != ordered.end()) {
+        reused.fetch_add(1, std::memory_order_relaxed);
+    }
+    log.message(
+        "Toolchain files: " + std::to_string(ordered.size() - reused.load()) +
+        " hashed, " + std::to_string(reused.load()) + " reused");
     for (const auto &record : records) {
         c.toolchain.add_record(record);
+    }
+    if (c.cacheable) {
+        // Every record of this discovery, and earlier ones that still match
+        // their file (another flag set's helpers).
+        Manifest shared;
+        for (const auto &record : records) {
+            shared.add_record(record);
+        }
+        for (const auto &f : known_files.files()) {
+            if (!shared.contains_file(f.path) && known_record(f.path)) {
+                shared.add_record(f);
+            }
+        }
+        if (auto text = shared.serialize(); text != known_text) {
+            Lock files_lock(cache.lock_path(files_name));
+            atomic_write(files_meta, text);
+        }
     }
     log.timing("Toolchain hashing", begin);
 

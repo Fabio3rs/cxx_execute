@@ -1167,6 +1167,52 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"toolchain_files_shared_across_flags",
+         [](Fixture &f) {
+             // Other flags need their own probes, but not a second hash of
+             // unchanged toolchain files; a changed file is hashed again.
+             auto gcc = which("g++");
+             if (gcc.empty()) {
+                 throw Skip("GCC required");
+             }
+             auto c = f.root / "g++";
+             fs::copy_file(gcc, c);
+             auto helper =
+                 first_line(checked({gcc, "-print-prog-name=cc1plus"}).out);
+             auto runtime =
+                 first_line(checked({gcc, "-print-file-name=crtbegin.o"}).out);
+             Env e = {{"COMPILER_PATH", fs::canonical(helper).parent_path()},
+                      {"LIBRARY_PATH", fs::canonical(runtime).parent_path()}};
+             auto p = f.source("int main(){return 0;}\n");
+             auto run = [&](const std::string &level) {
+                 return f
+                     .invoke(c, p, 0,
+                             {"--no-pch", "--verbose", "--rebuild",
+                              "--cxxflag=" + level},
+                             {}, "", e)
+                     .err;
+             };
+             auto first = run("-O0");
+             contains(first, "identity MISS");
+             contains(first, " 0 reused");
+             auto other = run("-O1");
+             contains(other, "identity MISS");
+             contains(other, "Toolchain files: 0 hashed");
+
+             {
+                 std::ofstream out(c, std::ios::app | std::ios::binary);
+                 out << "cxx_execute identity test";
+             }
+             auto changed = run("-O2");
+             contains(changed, "Toolchain files: 1 hashed");
+             contains(changed, "Binary cache: MISS");
+             // -O1's identity is stale; its rediscovery finds the driver
+             // hashed by -O2.
+             auto again = run("-O1");
+             contains(again, "identity MISS");
+             contains(again, "Toolchain files: 0 hashed");
+         }},
+
         {"no_artifacts_beside_sources_and_store_excluded",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");

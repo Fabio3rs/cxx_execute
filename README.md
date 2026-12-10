@@ -181,6 +181,13 @@ a ele: um operando relativo de `-I`, `-iquote`, `-isystem`, `-idirafter`,
 `CPLUS_INCLUDE_PATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `COMPILER_PATH`,
 `LD_LIBRARY_PATH` ou `GCC_EXEC_PREFIX`.
 
+Flags diferentes (outro `.cxx.conf`, outro `-O`, outra `-l`) pedem sondagens
+próprias, mas não um novo hash da toolchain: os registros dos arquivos já
+lidos com o mesmo driver (`metadata/compiler-files-*`) são reaproveitados
+quando metadados e alvo de symlink coincidem, a mesma confiança da validação
+por `stat` de cada execução. `--verbose` mostra `Toolchain files: N hashed,
+M reused`.
+
 Se o compilador não reconhecer `c++23`, o padrão automático tenta `c++2b` e
 depois C++20, com diagnóstico de downgrade. Um padrão explicitamente escolhido
 nunca é substituído. Opções que controlam a saída, a linguagem de entrada,

@@ -520,3 +520,29 @@ contra `4ebf65a` (Release, Clang 23.1.2), mediana / p95 em ms:
 
 Uma pasta nova agora custa o mesmo que um build morno. Hits (2.7–2.9 ms;
 `strict` 4.5–5.0 ms) não mudaram: não passam pela descoberta.
+
+# Passo 3.2: hashes da toolchain compartilhados entre conjuntos de flags — 09/12/2026
+
+Flags novas (outro `.cxx.conf`, `-D`, `-O`, `-l`) mudam a chave da identidade
+e exigem sondagens novas (macros, search paths, helpers, link), mas os
+arquivos da toolchain eram lidos de novo. Agora os registros já calculados
+com o mesmo driver são reaproveitados quando metadados e alvo de symlink
+coincidem.
+
+Caso novo no benchmark, `source new flags`: um `-D` nunca usado a cada
+amostra. 6 amostras, atual contra o passo 3.1, mediana / p95 em ms:
+
+| Caso | atual | passo 3.1 |
+|---|---:|---:|
+| GCC: `source new flags` | 367.7 / 372.2 | 381.5 / 401.1 |
+| GCC: `source` morno (referência) | 322.1 / 339.3 | 331.3 / 351.9 |
+| Clang: `source new flags` | 373.6 / 386.8 | 457.2 / 497.6 |
+| Clang: `source` morno (referência) | 299.8 / 321.9 | 299.5 / 322.2 |
+
+Com `--timings`, a identidade com flags novas leva 42–44 ms no GCC e 62–68 ms
+no Clang: o hash caiu para menos de 1 ms (19 e 15 arquivos reaproveitados) e
+quase tudo é das sondagens dependentes das flags (37 ms e 56–62 ms).
+Hipótese descartada: guardar também as sondagens independentes das flags
+(`--version`, `-dumpmachine`, `specs`, configuração do Clang). Elas rodam em
+paralelo com as dependentes, que formam o caminho crítico; o ganho de parede
+seria próximo de zero.

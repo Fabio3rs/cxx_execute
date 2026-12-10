@@ -18,6 +18,7 @@
 //               validates headers)
 //   hit         nothing changed
 //   new dir     the script copied to a new directory every sample
+//   new flags   a preprocessor flag never used before, every sample
 // Each sample also records the --timings stages; one extra run per case
 // records the --metrics counters. With --baseline, every case also runs
 // with that launcher, interleaved sample by sample.
@@ -247,6 +248,14 @@ int main(int argc, char **argv) {
                      fs::copy_file(dir / "local.hpp", d / "local.hpp");
                      return base(c, {}, d / "hello.cpp");
                  }});
+            // Flags never seen before: the compiler's probes run again.
+            auto flags = std::make_shared<int>(0);
+            cases.push_back({g, "source new flags", {}, {}, {}, false, [=] {
+                                 return base(c,
+                                             {"--cppflag=-DCXX_EXECUTE_BENCH=" +
+                                              std::to_string(++*flags)},
+                                             script);
+                             }});
         }
     }
 
