@@ -1,35 +1,51 @@
-# Resultados locais — 14/10/2026
+# Performance results
 
-Máquina: AMD Ryzen 9 5900X 12-Core Processor; Linux-6.14.0-1020-oem-x86_64-with-glibc2.39.
+These measurements describe the listed workloads, toolchains, and cache
+states. See the [reproduction commands](#reproducing-the-benchmarks) and the
+JSON linked from each study for individual samples.
 
-Launcher Release compilado com GCC 13.3. Execução pelo NativeLab MCP, sem builds ou testes concorrentes. Host compartilhado, sem isolamento de CPU. Cada cenário teve três aquecimentos e vinte amostras. Os números são observações deste exemplo, não garantias para outros programas.
+## Local results — October 14, 2026
+
+AMD Ryzen 9 5900X, Linux 6.14.0-1020-oem, x86-64, and glibc 2.39. The Release
+launcher was built with GCC 13.3. Runs used NativeLab MCP on a shared host,
+without CPU isolation or concurrent builds and tests. Each scenario used
+three warmups and twenty samples.
 
 - GCC: `g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
 - Clang: `clang version 21.0.0git (https://github.com/llvm/llvm-project.git 3bd3e06f3fe418e24af65457877f40cee0544f9d)`.
 
-SHA-256 do launcher: `08f4e9334fb97b683096dcc46097ce03ca489c5a06e60904f8a6bfb3f73341c2`.
+Launcher SHA-256:
+`08f4e9334fb97b683096dcc46097ce03ca489c5a06e60904f8a6bfb3f73341c2`.
 
-## Tempo até o início de main
+### Time to main
 
-Tempo medido pelo processo Python desde antes de criar o launcher até receber um marcador emitido no início de `main`. Inclui criação de processo, escalonamento, validação e, quando necessário, compilação. O cenário frio remove somente o cache do launcher, mantendo o page cache do Linux. Fonte: pequeno programa com vector, string e header local, disponível em [benchmark.cpp](benchmark.cpp).
+The original Python harness timed from before spawning the launcher to
+receiving a marker emitted at the start of `main`. The interval includes
+process creation, scheduling, validation, and any compilation. Cold runs
+cleared the launcher cache while leaving the Linux page cache alone. The
+fixture in `benchmarks/benchmark.cpp` uses a vector, a string, and a local
+header.
 
-| Cenário | GCC mediana / p95 (ms) | Clang mediana / p95 (ms) |
-|---|---:|---:|
+| Scenario | GCC median / p95 (ms) | Clang median / p95 (ms) |
+| --- | ---: | ---: |
 | Cache hit | 29.76 / 30.92 | 29.59 / 30.72 |
-| Primeira execução completa | 3960.47 / 4200.00 | 4109.63 / 4211.72 |
-| Recompilação sem PCH | 567.75 / 581.29 | 688.29 / 698.89 |
-| Recompilação com PCH preparada | 615.14 / 635.60 | 825.71 / 847.99 |
-| Alteração do script | 627.17 / 647.46 | 819.44 / 835.59 |
-| Alteração de header local | 637.93 / 664.55 | 869.40 / 921.06 |
+| First full run | 3960.47 / 4200.00 | 4109.63 / 4211.72 |
+| Rebuild without PCH | 567.75 / 581.29 | 688.29 / 698.89 |
+| Rebuild with prepared PCH | 615.14 / 635.60 | 825.71 / 847.99 |
+| Script edit | 627.17 / 647.46 | 819.44 / 835.59 |
+| Local header edit | 637.93 / 664.55 | 869.40 / 921.06 |
 
-Inicialização mínima (`--version`, incluindo criação do processo): mediana 1.09 ms; p95 1.25 ms.
+Minimum startup with `--version`, including process creation, was 1.09 ms
+median and 1.25 ms p95.
 
-## Comparação de flags
+### Compiler flags
 
-Cada perfil altera apenas a opção indicada sobre o padrão `-std=c++23 -O0`. `-O2` substitui a otimização efetiva; `-pipe` e `lld` mantêm `-O0`. As compilações são forçadas, preservando a PCH preparada quando aplicável. Valores em ms, mediana / p95.
+Each profile changes one option against `-std=c++23 -O0`. `-O2` changes
+optimization. The `-pipe` and lld profiles keep `-O0`. Rebuilds preserve
+the prepared PCH when applicable. Values are median / p95 in milliseconds.
 
-| Compilador | Perfil | Sem PCH | PCH preparada |
-|---|---|---:|---:|
+| Compiler | Profile | Without PCH | Prepared PCH |
+| --- | --- | ---: | ---: |
 | GCC | base | 567.75 / 581.29 | 615.14 / 635.60 |
 | GCC | O2 | 588.68 / 601.50 | 634.28 / 644.13 |
 | GCC | pipe | 556.11 / 571.48 | 619.08 / 633.91 |
@@ -39,988 +55,933 @@ Cada perfil altera apenas a opção indicada sobre o padrão `-std=c++23 -O0`. `
 | Clang | pipe | 677.44 / 695.88 | 826.31 / 845.21 |
 | Clang | lld | 670.58 / 689.56 | 813.27 / 840.93 |
 
-## Etapas e tamanhos
+### Phases and sizes
 
-Valores do cenário de primeira execução. Compilação e link são medidos juntos. A soma das medianas das etapas não precisa coincidir com a mediana total; a captura de diretórios e outros custos de coordenação também fazem parte do total. Tamanhos são os observados após a última amostra fria.
+The first-run scenario measures compilation and linking together. Median
+phase times can sum to less than total wall time because the latter also
+includes search directory capture and other coordination. Sizes were
+measured after the last cold run.
 
-| Compilador | Gerar PCH (ms) | Compilar + link (ms) | PCH (MiB) | Binário (KiB) | Cache (MiB) |
-|---|---:|---:|---:|---:|---:|
+| Compiler | PCH generation (ms) | Compile + link (ms) | PCH (MiB) | Binary (KiB) | Cache (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
 | GCC | 3064.71 | 327.01 | 89.98 | 40.09 | 92.04 |
 | Clang | 1860.93 | 468.09 | 17.24 | 36.31 | 19.31 |
 
-## Interpretação e reprodução
+The executable cache avoided compiler startup. External file and
+directory validation dominated the hit cost. The broad default PCH made
+this small program slower to rebuild on both compilers. [Baseline data](results.json) · [Flag data](flags-results.json)
 
-O cache do executável evita iniciar o compilador e reduz substancialmente o tempo até `main`. A validação conservadora de arquivos e diretórios ainda domina o custo do cache hit. A PCH padrão ampla foi mais lenta que compilar este programa pequeno sem PCH, em ambos os compiladores. Para esse tipo de programa, `--no-pch` é uma opção útil; uma PCH personalizada deve ser avaliada com os headers reais da aplicação. Nenhuma flag deve ser considerada universalmente mais rápida a partir desta amostra.
+### Executable-hit profile — October 14, 2026, 21:00 BRT
 
-Os comandos de reprodução estão no [README](../README.md#métricas-testes-e-benchmarks). Dados brutos, etapas, comandos, versões e tamanhos: [baseline](results.json) e [flags](flags-results.json). Cada JSON identifica o executável medido pelo mesmo SHA-256.
+The same program and Release launcher were profiled via NativeLab with
+isolated caches, three warmups, and thirty samples per case. Timing runs
+used a warm page cache, with no tracing or CPU isolation. PCH status
+identifies how the executable was built. Hits did not compile or load PCHs.
 
-## Profilamento do hit do executável — 14/10/2026, 21h BRT
+| Executable | Time to main, median / p95 (ms) | Launcher time to exec (ms) | Lookup (ms) | Compiler identity (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| GCC with PCH | 30.06 / 32.53 | 27.39 | 26.71 | 0.46 |
+| GCC without PCH | 28.17 / 30.66 | 25.90 | 25.26 | 0.46 |
+| Clang with PCH | 29.50 / 32.97 | 27.07 | 26.45 | 0.41 |
+| Clang without PCH | 28.00 / 31.48 | 25.64 | 25.00 | 0.42 |
 
-Medições via NativeLab MCP, launcher Release existente, mesmo programa do
-benchmark, caches isolados, três aquecimentos e trinta amostras por cenário.
-Os tempos abaixo foram medidos sem tracing, com page cache aquecido, sem
-isolamento de CPU. “Com PCH” significa que o executável foi originalmente
-compilado com PCH: em todos estes hits não há compilação nem carregamento da PCH.
+Lookup took about 97.5% of the launcher's internal time for GCC with PCH.
+That manifest held 1,058,855 bytes, 3,750 directories, and 343 files. Without
+the PCH it held the same directories and 194 files.
 
-| Executável | Até main mediana / p95 (ms) | Launcher até exec (ms) | Lookup (ms) | Identidade do compilador (ms) |
-|---|---:|---:|---:|---:|
-| GCC, com PCH | 30,06 / 32,53 | 27,39 | 26,71 | 0,46 |
-| GCC, sem PCH | 28,17 / 30,66 | 25,90 | 25,26 | 0,46 |
-| Clang, com PCH | 29,50 / 32,97 | 27,07 | 26,45 | 0,41 |
-| Clang, sem PCH | 28,00 / 31,48 | 25,64 | 25,00 | 0,42 |
+The GCC PCH hit trace counted 8,342 `newfstatat`, 366 `readlink`,
+144 `read`, 16 `openat`, and two `flock` calls. `newfstatat` accounted
+for 90.91% of the syscall time measured under strace. Each lock took about
+9 microseconds, with no evidence of contention in the sequential run.
+The hit performed no sync, rename, directory enumeration, or compilation.
+It opened runtime libraries, the source, two manifests, locks, and the
+binary. It did not reread header or PCH contents.
 
-O lookup representa cerca de 97,5% do tempo interno do launcher no caso GCC
-com PCH. Seu manifest tem 1.058.855 bytes, 3.750 diretórios e 343 arquivos.
-Sem PCH, continuam os mesmos 3.750 diretórios, com 194 arquivos.
+A microbenchmark linked to the production library isolated operations on
+the GCC PCH manifest with three warmups and thirty untraced samples per
+phase.
 
-O strace desse hit GCC com PCH contabilizou 8.342 chamadas newfstatat,
-366 readlink, 144 read, 16 openat e dois flock. newfstatat correspondeu a
-90,91% do tempo de syscalls reportado por strace, não do tempo real sem tracing.
-Os dois locks levaram aproximadamente 9 microssegundos cada no trace detalhado,
-sem evidência de contenção nesta execução sequencial. Não há fsync, rename,
-getdents64, criação de subprocesso ou execução de compilador no hit observado.
-Os arquivos abertos são bibliotecas do runtime, fonte, dois manifests, locks e
-binário. Não há releitura de conteúdo dos headers nem da PCH.
+| Operation | Median (ms) |
+| --- | ---: |
+| Read and parse manifest | 0.95 |
+| Parse bytes already in memory | 0.68 |
+| Validate whole manifest | 21.54 |
+| Validate directories only | 19.51 |
+| Validate files only | 1.79 |
 
-O microbenchmark ligado à biblioteca de produção isolou as operações sobre o
-manifest GCC com PCH (30 amostras sem tracing, após três aquecimentos por etapa):
+The isolated phases used warm copies and caches in one process. Removing
+entries for diagnosis does not define a valid cache policy. Callgrind
+identified path resolution, fingerprinting, string allocation, and
+serialization as CPU costs. Its instruction counts do not measure kernel
+time. Search-directory validation in `Manifest::valid` in
+`src/dependency.cpp` was the bottleneck. It checks for newly shadowing
+headers and visits ancestors while resolving paths, so even a small script
+pays for a large include tree. Moving cache artifacts into memory would
+leave the external metadata lookups in place. The profile motivated both
+reducing redundant validation and offering a direct cache policy.
 
-| Operação | Mediana (ms) |
-|---|---:|
-| Ler e fazer parse do manifest | 0,95 |
-| Parse de bytes já em memória | 0,68 |
-| Validar manifest completo | 21,54 |
-| Validar apenas os diretórios | 19,51 |
-| Validar apenas os arquivos | 1,79 |
-
-As etapas isoladas usam cópias e caches aquecidos no mesmo processo: não são uma
-decomposição aditiva exata do tempo de uma invocação do launcher. Remover entradas
-é apenas uma técnica de diagnóstico, não uma política correta de cache com as
-garantias atuais. Callgrind nesse microbenchmark também aponta resolução de
-caminhos, fingerprint, alocação de strings e serialização como trabalho relevante
-de CPU; suas contagens de instruções não medem tempo de kernel.
-
-O gargalo é a validação dos diretórios de busca em Manifest::valid
-(src/dependency.cpp), que faz stat via fingerprint e lstat na resolução de cada
-caminho. Isso verifica se apareceram headers que mudariam a resolução dos
-includes, mesmo sem alteração dos headers anteriormente utilizados. O tamanho
-da árvore de includes instalada influencia o custo até para scripts pequenos.
-Não há evidência aqui de que transferir os artefatos do cache para RAM resolveria
-o problema: predominam consultas de metadados de dependências externas ao cache.
-
-Existem duas decisões distintas: preservar a invalidação automática e reduzir
-consultas duplicadas/serialização, ou mudar o contrato para reutilizar o binário
-com base no script/configuração e exigir --rebuild após mudanças externas.
-A segunda elimina grande parte deste trabalho, mas deixa de detectar alterações
-em headers, bibliotecas e toolchain automaticamente. Nenhuma mudança de política
-ou otimização de produção foi aplicada neste profilamento.
-
-Reprodução via NativeLab, a partir da raiz do repositório:
+Reproduce from the repository root using NativeLab or an environment with
+tracing privileges.
 
 ```bash
 cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --validate-external --output benchmarks/cache-profile-full
 g++ -O3 -std=c++23 -Iinclude benchmarks/profile_manifest.cpp build/libcxx_execute_lib.a -o build/profile_manifest
-# Use o caminho do manifest bin-* no cache isolado informado por results.json:
-build/profile_manifest /caminho/do/cache/cxx_execute/metadata/bin-CHAVE
-valgrind --tool=callgrind --callgrind-out-file=/tmp/manifest.callgrind build/profile_manifest /caminho/do/cache/cxx_execute/metadata/bin-CHAVE
+# Use the bin-* manifest from the isolated cache reported in results.json.
+manifest=/path/to/cache/cxx_execute/metadata/bin-KEY
+build/profile_manifest "$manifest"
+valgrind --tool=callgrind --callgrind-out-file=/tmp/manifest.callgrind \
+  build/profile_manifest "$manifest"
 ```
 
-Dados: [amostras e manifests](cache-profile/results.json),
-[etapas isoladas](cache-profile/manifest-phases.csv),
-[resumo strace GCC](cache-profile/g++-pch-strace-summary.txt).
-Traces completos comprimidos e perfil Callgrind ficam em cache-profile.
-O perf instalado não tem o backend correspondente ao kernel. Callgrind direto
-no launcher provoca BYPASS por LD_PRELOAD e não serve para medir esse hit;
-por isso o perfil de CPU foi obtido com o microbenchmark das rotinas de produção.
+The installed `perf` lacked a backend for the host kernel. Callgrind
+injected `LD_PRELOAD` and caused a cache bypass when run directly on the
+launcher, so its profile used the microbenchmark. The historical
+`benchmarks/cache-profile/` working directory held `results.json`,
+`manifest-phases.csv`, and `g++-pch-strace-summary.txt`. The commands
+above generate new captures locally.
 
-## Padrões novos: hit direto e PCH opcional — 14/10/2026, 21h BRT
+### Direct hits and optional PCH — October 14, 2026, 21:00 BRT
 
-Após o diagnóstico, o padrão passou a `validate_external_dependencies = false`
-e `pch = false`. A validação externa continua disponível na configuração global
-ou adjacente. PCH pode ser ativada com `pch = true`, `--pch-default` ou
-`--pch HEADER`. Alterações externas exigem `--rebuild` quando a validação está
-desabilitada; recompilações continuam validando a PCH que forem reutilizar.
+After profiling, the defaults changed to
+`validate_external_dependencies = false` and `pch = false`. External
+validation remained available in configuration. PCH could be enabled with
+`pch = true`, `--pch-default`, or `--pch HEADER`. With external validation
+disabled, changes to external files require a rebuild. Rebuilds still
+validate any reused PCH.
 
-O caminho direto usa um registro de aproximadamente 600 bytes, contendo apenas
-o executável publicado, antes de identificar o compilador. O conteúdo do script,
-opções efetivas, cwd e ambiente de compilação entram na chave. Permissões,
-symlinks e integridade do próprio binário continuam verificadas. O lookup completo
-é usado em misses, com `--rebuild` ou quando a validação externa está habilitada.
+The direct path reads a record of about 600 bytes before compiler identity
+discovery. Source content, effective options, working directory, and build
+environment contribute to the key. It validates executable permissions,
+symlinks, and integrity. Misses, forced builds, and builds with external
+validation use the full lookup.
 
-Comparação sequencial via NativeLab, mesmo launcher Release, três aquecimentos
-e trinta amostras por caso, sem testes/builds concorrentes. Tempos até main incluem
-criação de processo e escalonamento. Host sem isolamento de CPU; page cache aquecido.
+The comparison used the same Release launcher, sequential NativeLab runs,
+three warmups and thirty samples per case, a warm page cache, and no CPU
+isolation or concurrent builds. Time to `main` includes spawning and
+scheduling.
 
-| Executável | Direto: mediana / p95 (ms) | Validação externa: mediana / p95 (ms) | Launcher direto até exec (ms) |
-|---|---:|---:|---:|
+| Executable | Direct, median / p95 (ms) | External validation, median / p95 (ms) | Direct launcher time to exec (ms) |
+| --- | ---: | ---: | ---: |
 | g++-pch | 2.01 / 2.31 | 29.19 / 31.23 | 0.228 |
 | g++-no-pch | 2.06 / 2.39 | 28.93 / 32.03 | 0.239 |
 | clang++-pch | 2.05 / 2.38 | 31.21 / 32.71 | 0.248 |
 | clang++-no-pch | 1.98 / 2.25 | 29.18 / 31.03 | 0.224 |
 
-No GCC sem PCH, o lookup direto levou 0,053 ms (mediana). O strace registrou
-26 newfstatat e 213 syscalls no total, contra 8.044 newfstatat no perfil original
-sem PCH. O teste de tracing verifica que o hit direto não consulta /usr/include,
-metadata/compiler-* ou metadata/bin-*. O perfil “com PCH” usa --pch-default
-explicitamente; hits não carregam PCH em nenhum modo.
+The GCC direct hit without PCH spent 0.053 ms in lookup, median. Strace
+counted 26 `newfstatat` calls and 213 syscalls in total, compared with
+8,044 `newfstatat` calls in the original profile without PCH. The trace
+test verifies that a hit avoids `/usr/include` and the
+`metadata/compiler-*` and `metadata/bin-*` records. The with-PCH profile
+explicitly enables `--pch-default`.
 
-Validação: build Release, testes unitários e 29 testes de integração reais com
-GCC/Clang via NativeLab, sem skips; clang-format e git diff --check passaram.
-Os testes cobrem invalidação externa opcional, precedência global/local, hit com
-compilador removido, --rebuild, PCH desligada por padrão e overrides via CLI/config,
-além de corrupção de artefatos, concorrência e coleta de cache.
-
-Dados brutos: [direto](cache-profile-direct/results.json) e
-[validação externa](cache-profile-full/results.json). Ambos registram o mesmo
-SHA-256 do launcher e preservam summaries e traces comprimidos.
+The Release build, unit tests, 29 real GCC/Clang integration cases,
+clang-format, and `git diff --check` passed. Tests covered the external
+validation policy, configuration precedence, execution after compiler
+removal, forced rebuilds, PCH defaults and overrides, damaged artifacts,
+concurrency, and collection. These commands produce separate local
+`results.json` reports and compressed traces for direct and externally
+validated hits.
 
 ```bash
 cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --output benchmarks/cache-profile-direct
 cxx_execute benchmarks/profile_cache.cpp build/cxx_execute --validate-external --output benchmarks/cache-profile-full
 ```
 
-### Migração do harness para C++
+### C++ benchmark harness
 
-Os números históricos acima foram coletados pelo harness Python original.
-Os comandos de reprodução agora usam scripts C++ executados pelo próprio
-`cxx_execute`. O novo harness usa `posix_spawnp`, captura diagnósticos em arquivos
-privados e mantém o pipe com marcador no início de `main`. Os relatórios novos
-identificam esse método no campo `measurement`; a migração não reescreve as
-amostras históricas e pode alterar o overhead do processo pai.
+The historical numbers above came from the original Python harness.
+Reproduction now uses C++ scripts run by the launcher. They spawn with
+`posix_spawnp`, save diagnostics to private files, and keep the pipe marker
+at the start of `main`. New reports describe the method in `measurement`.
+Parent-process overhead can differ from the historical results.
 
-# GOAL 1 — correção, otimização e arquitetura — 08/12/2026
+## Goal 1 — Correctness, optimization, and architecture — December 8, 2026
 
-Máquina: AMD Ryzen 9 5900X (12C/24T, SHA-NI), 125 GB RAM, btrfs sobre LUKS,
-Linux 6.14.0-1020-oem, glibc 2.39. Launchers Release compilados com GCC 14.2.
-Compiladores medidos: `g++` (GCC 13.3) e `clang++` 23.1.2. Host compartilhado,
-sem isolamento de CPU; por isso as execuções foram **intercaladas** (antes,
-depois, antes, depois), 2 rodadas × 10 amostras após 2 aquecimentos, e os
-valores abaixo são a média das medianas das rodadas. "Antes" é o commit
-b995610; "depois" é o fim do GOAL 1. Dados brutos de uma rodada:
-[antes](goal1-before.json), [depois](goal1-after.json).
+AMD Ryzen 9 5900X (12 cores, 24 threads, SHA-NI), 125 GB RAM, btrfs on LUKS,
+Linux 6.14.0-1020-oem, glibc 2.39. The launchers were Release GCC 14.2
+builds. The measured compilers were GCC 13.3 and Clang 23.1.2. Runs alternated
+between commit `b995610` and the end of Goal 1 on a shared host with no
+CPU isolation. Values average the medians of two rounds of ten samples,
+after two warmups. [Before](goal1-before.json) · [After](goal1-after.json)
 
-## Tempo até `main` (ms)
+### Time to main (ms)
 
-| Cenário | GCC antes | GCC depois | Clang antes | Clang depois |
-|---|---:|---:|---:|---:|
-| Hit direto (padrão) | 2.01 | 2.04 | 2.00 | 2.05 |
-| Hit com validação externa | 26.67 | 7.63 (−71%) | 25.81 | 7.37 (−71%) |
-| Descoberta da toolchain (miss) | 626.62 | 328.84 (−48%) | 1784.65 | 398.26 (−78%) |
-| Recompilação sem PCH | 346.98 | 279.11 (−20%) | 317.67 | 243.74 (−23%) |
-| Construção da PCH | 2730.32 | 2327.74 (−15%) | 1416.06 | 1228.43 (−13%) |
-| Primeira execução (fria) | 2993.89 | 2333.72 (−22%) | 2900.95 | 1384.21 (−52%) |
+| Scenario | GCC before | GCC after | Clang before | Clang after |
+| --- | ---: | ---: | ---: | ---: |
+| Direct hit (default) | 2.01 | 2.04 | 2.00 | 2.05 |
+| Hit with external validation | 26.67 | 7.63 (−71%) | 25.81 | 7.37 (−71%) |
+| Toolchain discovery (miss) | 626.62 | 328.84 (−48%) | 1784.65 | 398.26 (−78%) |
+| Rebuild without PCH | 346.98 | 279.11 (−20%) | 317.67 | 243.74 (−23%) |
+| PCH construction | 2730.32 | 2327.74 (−15%) | 1416.06 | 1228.43 (−13%) |
+| First run (cold) | 2993.89 | 2333.72 (−22%) | 2900.95 | 1384.21 (−52%) |
 
-O hit direto foi remedido isoladamente (3 rodadas intercaladas × 40 amostras):
-medianas 2.00–2.03 ms antes e depois nos dois compiladores, p95 2.15–2.26 ms;
-a diferença da tabela é ruído. Nenhum worker, scanner ou compilador é criado
-nesse caminho.
+Three additional interleaved rounds of forty direct hits measured medians of
+2.00–2.03 ms before and after on both compilers, with p95 of 2.15–2.26 ms.
+That path starts no worker, scanner, or compiler.
 
-## Etapas (ms, Clang, descoberta)
+### Clang discovery phases (ms)
 
-| Etapa | Antes | Depois |
-|---|---:|---:|
-| Identidade do compilador | 1472.27 | 155.34 (sondas 52.4, closure 1.2, hash 88.4) |
-| Validação + publicação | 96.19 | 22.02 |
-| Compilação + link | 212.23 | 215.69 |
-| Limpeza do cache | — | 0.33 |
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Compiler identity | 1472.27 | 155.34 (probes 52.4, closure 1.2, hashing 88.4) |
+| Validation + publication | 96.19 | 22.02 |
+| Compile + link | 212.23 | 215.69 |
+| Cache cleanup | — | 0.33 |
 
-## Decisões medidas
+### Measured decisions
 
-| Decisão | Medição | Resultado |
-|---|---|---|
-| Hash | picosha2 173 MB/s; SHA-256 portátil 362; SHA-NI 2263; OpenSSL 2278; XXH3-128 23361 | SHA-NI com fallback portátil. XXH3 rejeitado (não resistente a colisões); OpenSSL rejeitado (carregar libcrypto custa no hit direto) |
-| stat | 4125 caminhos: stat+lstat 11.35 ms; lstat 5.63; statx igual; fstatat com O_PATH 7.47 | um lstat por caminho com memo de ancestrais |
-| Paralelismo da validação | lstat com 1/2/4/8/12/24 threads: 5.63/3.58/1.90/1.05/0.91/0.98 ms; criar+juntar 8 threads 0.18 ms | paralelo acima de 512 registros, blocos de 64 |
-| `--jobs` | hit externo 12.9/10.8/8.7/8.5/8.5/8.8 ms e identidade Clang 281/158/156/156/155/155 ms com 1/2/4/8/12/24 | `auto` = min(CPUs, 8) |
-| PCH no Clang | `-fpch-validate-input-files-content` na construção e no uso | header tocado sem mudança não força reconstrução |
-| Manifest | parse 1.01 → 0.46 ms; validação 21.5 ms (formato 1) → 6.5 ms sequencial / 2.2 ms paralela | formato 2 binário tipado |
+| Decision | Measurement | Result |
+| --- | --- | --- |
+| Hash | PicoSHA2 173 MB/s, portable SHA-256 362, SHA-NI 2263, OpenSSL 2278, XXH3-128 23361 | SHA-NI with portable fallback. XXH3 lacks collision resistance and loading OpenSSL's libcrypto adds direct-hit cost |
+| stat | 4,125 paths. stat+lstat 11.35 ms, lstat 5.63, statx matched lstat, fstatat with O_PATH 7.47 | One lstat per path, with memoized ancestors |
+| Parallel validation | lstat with 1/2/4/8/12/24 threads took 5.63/3.58/1.90/1.05/0.91/0.98 ms. Creating and joining 8 threads took 0.18 ms | Parallel beyond 512 records, in chunks of 64 |
+| `--jobs` | At 1/2/4/8/12/24 jobs, external hits took 12.9/10.8/8.7/8.5/8.5/8.8 ms and Clang identity took 281/158/156/156/155/155 ms | `auto` = min(CPUs, 8) |
+| Clang PCH | `-fpch-validate-input-files-content` during construction and use | Timestamp-only changes no longer force a rebuild |
+| Manifest | Parse 1.01 → 0.46 ms. Validation 21.5 ms (format 1) → 6.5 ms sequential / 2.2 ms parallel | Typed binary format 2 |
 
-PCH e paralelismo não são presumidos vantajosos: a PCH padrão continua mais
-lenta que compilar este programa sem PCH, e o hit direto não cria workers.
+The broad PCH still made rebuilding this small program slower. The direct
+hit never creates validation workers.
 
-# GOAL 2 — descoberta de dependências e pacotes — 08/12/2026
+## Goal 2 — Dependency and package discovery — December 8, 2026
 
-Mesma máquina (Ryzen 9 5900X, 24 threads). Launcher Release (GCC 14.2).
-Compiladores: `g++-14` (14.2) e `clang++`/`clang-scan-deps` 23.1.2. Cada valor
-é a mediana de 15 amostras do tempo de parede de uma invocação completa
-(identificação da toolchain a partir do store incluída), com os casos de cada
-grupo intercalados após 2 aquecimentos. Reproduzir:
-`cxx_execute benchmarks/scan_benchmark.cpp <cxx_execute> 15 out.json`. Dados
-brutos: [goal2-results.json](goal2-results.json).
+The same Ryzen 9 5900X ran the GCC 14.2 Release launcher. Each value is the
+median of fifteen full invocations including stored toolchain identification.
+Cases within a group were interleaved after two warmups. Compilers were
+`g++-14` 14.2 and `clang++` / `clang-scan-deps` 23.1.2. Reproduce with
+`cxx_execute benchmarks/scan_benchmark.cpp LAUNCHER 15 out.json`.
+[Raw data](goal2-results.json)
 
-## Uma unidade (ms)
+### Single unit (ms)
 
-| Varredura | GCC 14 | Clang 23 |
-|---|---:|---:|
-| Convencional `-M -MG` (unidade com `<iostream>`, `<vector>`, `<map>`, 4 headers locais) | 62.81 | 52.25 |
-| P1689 + depfile, mesma unidade | 85.71 | 62.67 |
-| P1689 + depfile, interface de módulo | 52.18 | 43.94 |
-| Resultado armazenado (hit) | 7.49 | 7.86 |
+| Scan | GCC 14 | Clang 23 |
+| --- | ---: | ---: |
+| Conventional `-M -MG` (unit with `<iostream>`, `<vector>`, `<map>`, and four local headers) | 62.81 | 52.25 |
+| P1689 + depfile, same unit | 85.71 | 62.67 |
+| P1689 + depfile, module interface | 52.18 | 43.94 |
+| Stored result (hit) | 7.49 | 7.86 |
 
-P1689 custa 37% (GCC, efeito de `-fmodules-ts`) e 20% (Clang) a mais que o
-pré-processamento convencional, por isso `auto` só o usa em unidades com
-módulos. O hit valida todos os arquivos lidos e os diretórios de busca.
+P1689 added 37% on GCC (with `-fmodules-ts`) and 20% on Clang compared
+with conventional preprocessing. Automatic selection uses it for module
+units. A stored result validates the files read and search directories.
 
-## 16 interfaces de módulo (ms)
+### Sixteen module interfaces (ms)
 
-| Configuração | `--jobs 1` | `--jobs auto` (8) |
-|---|---:|---:|
-| GCC 14, um processo por unidade | 754.36 | 115.16 |
-| Clang, um processo por unidade | 544.28 | 87.40 |
-| Clang, uma compilation database | 269.07 | 86.48 |
-| Clang, resultados armazenados | — | 37.91 |
+| Configuration | `--jobs 1` | `--jobs auto` (8) |
+| --- | ---: | ---: |
+| GCC 14, one process per unit | 754.36 | 115.16 |
+| Clang, one process per unit | 544.28 | 87.40 |
+| Clang, one compilation database | 269.07 | 86.48 |
+| Clang, stored results | — | 37.91 |
 
-A compilation database compartilha os caches de arquivos e diretivas do
-scanner: metade do trabalho sequencial e o mesmo tempo com 8 jobs. Ela é
-usada sempre que várias unidades Clang não estão no store; se falhar, cada
-unidade é varrida isoladamente. Os resultados são iguais aos das varreduras
-isoladas e ainda trazem o caminho do provedor de cada import.
+One Clang compilation database shared file and directive caches, roughly
+halving sequential work with similar wall time at eight jobs. The launcher
+batches multiple uncached units and falls back to individual scans if the
+batch fails. The results agree with isolated scans and include provider
+paths.
 
-## Pacotes (ms)
+### Package operations (ms)
 
-| Operação | Mediana |
-|---|---:|
-| `dpkg-query -S '*/curl/curl.h'` (referência) | 1701.98 |
-| `packages find curl/curl.h`, busca direta nas listas (6091 listas, 137 MB) | 58.89 |
-| idem, índice SQLite (verificação de frescor 0.014 ms, consulta < 1 ms) | 9.23 |
-| idem, resolução armazenada | 2.06 |
-| construção do índice a partir de nada (608684 caminhos, 40 MB) | 1297.02 |
+| Operation | Median |
+| --- | ---: |
+| `dpkg-query -S '*/curl/curl.h'` (reference) | 1701.98 |
+| `packages find curl/curl.h`, direct file-list search (6,091 lists, 137 MB) | 58.89 |
+| Same lookup with SQLite index (freshness check 0.014 ms, query < 1 ms) | 9.23 |
+| Same lookup with cached resolution | 2.06 |
+| Build the index from scratch (608,684 paths, 40 MB) | 1297.02 |
 | `packages resolve libcurl` (pkg-config) | 7.18 |
-| idem, armazenada | 1.96 |
-| `scan --resolve` com libxml2 e SDL2 ausentes do caminho padrão | 215.23 |
-| idem, com resoluções armazenadas | 75.21 |
+| Same resolution, cached | 1.96 |
+| `scan --resolve` with libxml2 and SDL2 outside the default include paths | 215.23 |
+| Same scan with cached resolutions | 75.21 |
 
-O `scan --resolve` armazenado ainda faz duas varreduras: a primeira é parcial
-(includes ausentes) e resultados parciais nunca são armazenados; só a segunda,
-completa, vem do store. Duas buscas pelo índice levam o tempo de uma consulta
-cada. Uma rodada anterior, com 3 amostras, deu os mesmos valores (±3%).
+A repeated `scan --resolve` still performs the initial partial scan for
+missing includes, then reuses the cached complete result. Two index lookups
+take one query each. An earlier three-sample run agreed within 3%.
 
-## Decisões medidas
+### Measured decisions
 
-| Decisão | Medição | Resultado |
-|---|---|---|
-| Índice reverso do dpkg | busca direta 47 ms por header (cache de páginas quente); `dpkg-query -S` 1.1–1.8 s; stat das 6091 listas 15 ms; consulta 0.25 ms | SQLite via `dlopen`, frescor pelo `info/` e pelo `status` do dpkg, atualização incremental, só caminhos sob `include/` |
-| Formato do índice | tabela única 117 MB; diretórios e pacotes normalizados 40 MB | normalizado; compactação acima de 25% de páginas livres |
-| Concorrência do índice | 6 construções simultâneas | uma escreve, as outras esperam o lock e não reescrevem; `integrity_check` ok, sem duplicatas |
-| Lote do Clang | 17 unidades: 1 processo 129 ms (`-j1`) contra 17 processos 415 ms; 57 ms com 8 jobs nos dois | compilation database para unidades Clang não armazenadas |
-| Modos de cache da execução | hit `source` 2.15 ms (2.21 antes), `exists` 2.08, `strict` 7.22 (7.26 antes) | `--cache=off|exists|source|strict`, sem regressão no hit padrão |
+| Decision | Measurement | Result |
+| --- | --- | --- |
+| Reverse dpkg index | Direct search 47 ms per header (warm page cache), `dpkg-query -S` 1.1–1.8 s, stat across 6,091 lists 15 ms, query 0.25 ms | SQLite via `dlopen`; freshness checks of dpkg `info/` and `status`; incremental updates for paths under `include/` |
+| Index format | Single table 117 MB, normalized directories and packages 40 MB | Normalized, with compaction when more than 25% of pages are free |
+| Concurrent indexing | Six simultaneous builds | One writer, the others wait on the lock and reuse the index; `integrity_check` passed with no duplicates |
+| Clang batching | For 17 units, one process took 129 ms at `-j1` and 17 processes took 415 ms; both took 57 ms with eight jobs | Compilation database for uncached Clang units |
+| Executable cache modes | `source` hit 2.15 ms (2.21 before), `exists` 2.08, `strict` 7.22 (7.26 before) | `--cache=off`, `--cache=exists`, `--cache=source`, and `--cache=strict`; default hits stayed level |
 
-# GOAL 3 — políticas de build na execução — 09/12/2026
+## Goal 3 — Runtime build policies — December 9, 2026
 
-Mesma máquina (Ryzen 9 5900X, 24 threads). Launcher Release (GCC 14.2).
-Compiladores: `g++-14` (14.2) e `clang++`/`clang-scan-deps` 23.1.2. Cada valor
-é a mediana de 15 amostras do tempo de parede de uma invocação completa (do
-spawn ao fim do programa trivial), com os casos de cada grupo intercalados após
-dois aquecimentos também intercalados. "Linha de base" é o launcher do commit
-anterior ao GOAL 3 (`0ed1213`), compilado igual e intercalado com o atual.
-Reproduzir: `cxx_execute benchmarks/build_benchmark.cpp <cxx_execute> 15
-out.json [launcher-base]`. Dados brutos: [goal3-results.json](goal3-results.json).
+The same Ryzen 9 5900X ran the GCC 14.2 Release launcher and measured GCC
+14.2 and Clang/clang-scan-deps 23.1.2. Times are medians over fifteen
+invocations from spawn until the trivial program exits. Cases were
+interleaved after two interleaved warmups. Both launchers were built alike,
+with `0ed1213` as the baseline. Reproduce with
+`cxx_execute benchmarks/build_benchmark.cpp LAUNCHER 15 out.json BASELINE`.
+[Raw data](goal3-results.json)
 
-## Hit direto (ms)
+### Direct hits (ms)
 
-| Caso | GCC 14 | Clang 23 |
-|---|---:|---:|
-| Uma unidade, sem política | 2.20 | 2.23 |
-| Uma unidade, linha de base (antes do GOAL 3) | 2.15 | 2.27 |
-| Uma unidade, `--dependency-tracking` | 2.22 | 2.09 |
-| Uma unidade, `--cache=strict` | 7.60 | 7.37 |
-| 8 unidades (`--source`) | 2.49 | 2.45 |
-| 8 unidades, store do workspace | 2.34 | 2.26 |
-| 7 módulos + importador (`--modules`) | 1.89 | 2.34 |
+| Case | GCC 14 | Clang 23 |
+| --- | ---: | ---: |
+| Single unit, no policy | 2.20 | 2.23 |
+| Single unit, baseline (before Goal 3) | 2.15 | 2.27 |
+| Single unit, `--dependency-tracking` | 2.22 | 2.09 |
+| Single unit, `--cache=strict` | 7.60 | 7.37 |
+| Eight units (`--source`) | 2.49 | 2.45 |
+| Eight units, workspace store | 2.34 | 2.26 |
+| Seven modules + importer (`--modules`) | 1.89 | 2.34 |
 
-Sem regressão no caminho padrão: a diferença para a linha de base (±0.05 ms)
-está dentro da variação entre amostras. Um hit com políticas custa o mesmo: o
-recibo direto é lido antes de qualquer estágio, e nenhum scanner, compilador,
-thread ou consulta a pacote é iniciado (verificado por strace na suíte). O
-modo `strict` continua em ≈7.5 ms (7.22 no GOAL 2).
+Default hits differed from baseline by at most 0.05 ms, within sample
+variation. The direct receipt is read before policy stages. The integration
+trace confirmed no compiler, scanner, worker, or package lookup. Strict
+hits stayed near 7.5 ms, compared with 7.22 ms in Goal 2.
 
-## Builds completos (ms, `--rebuild`: sem reuso de objetos; varredura e
-toolchain vindos do store)
+### Full rebuilds with cached scan and toolchain (ms)
 
-| Caso | GCC 14 | Clang 23 |
-|---|---:|---:|
-| Uma unidade, sem política | 300.26 | 285.53 |
-| Uma unidade, com rastreamento | 307.19 | 304.63 |
-| 8 unidades, `--jobs 1` | 1887.19 | 1469.78 |
-| 8 unidades, `--jobs auto` | 361.86 | 312.00 |
-| 7 módulos + importador, `--jobs 1` | 271.77 | 354.90 |
-| 7 módulos + importador, `--jobs auto` | 143.79 | 199.18 |
+| Case | GCC 14 | Clang 23 |
+| --- | ---: | ---: |
+| Single unit, no policy | 300.26 | 285.53 |
+| Single unit, dependency tracking | 307.19 | 304.63 |
+| Eight units, `--jobs 1` | 1887.19 | 1469.78 |
+| Eight units, `--jobs auto` | 361.86 | 312.00 |
+| Seven modules + importer, `--jobs 1` | 271.77 | 354.90 |
+| Seven modules + importer, `--jobs auto` | 143.79 | 199.18 |
 
-O rastreamento com a varredura armazenada custa 7–19 ms (validação do
-resultado e plano). O escalonador compila unidades independentes em paralelo:
-5.2× (GCC) e 4.7× (Clang) com 8 unidades; com módulos, a cadeia m0 → m1 → m2
-limita o ganho a 1.9×.
+Stored dependency tracking took 7–19 ms for validation and planning.
+Parallel scheduling sped up the eight-unit case by 5.2× with GCC and 4.7×
+with Clang. The module chain m0 → m1 → m2 limited speedup to 1.9×.
 
-## Builds incrementais (ms, uma edição nova a cada amostra)
+### Incremental builds, one fresh edit per sample (ms)
 
-| Edição | GCC 14 | Clang 23 |
-|---|---:|---:|
-| 1 de 8 unidades | 338.86 | 308.75 |
-| Corpo de função numa interface folha | 263.56 | 338.26 |
-| Interface na raiz da cadeia (3 interfaces + importador) | 321.07 | 371.57 |
+| Edit | GCC 14 | Clang 23 |
+| --- | ---: | ---: |
+| One of eight units | 338.86 | 308.75 |
+| Function body in a leaf module interface | 263.56 | 338.26 |
+| Root interface in a chain (three interfaces + importer) | 321.07 | 371.57 |
 
-Uma unidade editada recompila só ela e liga os demais objetos do store. Com o
-GCC, mudar só o corpo da interface gera a mesma CMI (com `SOURCE_DATE_EPOCH`
-fixo) e o importador é reutilizado; o Clang grava o hash do fonte na BMI e
-recompila o importador (+75 ms). Antes do `SOURCE_DATE_EPOCH`, o GCC também
-recompilava os importadores sempre que a recompilação caía em outro segundo.
+Only the edited unit recompiles, with the link reusing remaining objects.
+A body-only edit in a GCC interface can produce the same CMI with
+`SOURCE_DATE_EPOCH` fixed, preserving importer objects. Clang includes the
+source digest in its BMI and recompiles the importer (about 75 ms more).
+Before normalizing the timestamp, GCC also rebuilt importers when the
+interface was rebuilt in another second.
 
-## Auto-link (ms, libcurl e SQLite do sistema)
+### Auto-link with system libcurl and SQLite (ms)
 
-| Caso | Mediana |
-|---|---:|
-| `--auto-link`, build (varredura e resoluções armazenadas) | 216.48 |
+| Case | Median |
+| --- | ---: |
+| `--auto-link`, build with cached scan and package resolutions | 216.48 |
 | `--package=libcurl --package=sqlite3`, build | 194.18 |
 | `--lib=-lcurl --lib=-lsqlite3`, build | 194.01 |
-| `--auto-link`, hit direto | 5.18 |
+| `--auto-link`, direct hit | 5.18 |
 
-O auto-link custa ≈22 ms num build (varredura validada, duas consultas
-armazenadas, confirmação pelo depfile do link). O hit de 5 ms é o do próprio
-programa: numa medição separada de 30 execuções, o hit com auto-link (4.27 ms)
-e com as flags manuais (4.30 ms) são iguais, e o binário sozinho leva 3.18 ms
-para carregar libcurl e suas dependências.
+Auto-link added about 22 ms to the build for scan validation, cached
+package lookups, and linker depfile confirmation. A separate thirty-run
+test measured hits of 4.27 ms with auto-link and 4.30 ms with explicit
+flags. The executable alone spent 3.18 ms loading libcurl and dependencies.
 
-## Decisões medidas
+### Measured decisions
 
-| Decisão | Medição | Resultado |
-|---|---|---|
-| Recibo direto antes dos estágios | hit com políticas 2.1–2.5 ms, igual ao padrão | políticas não custam nada num hit |
-| CMI reprodutível no GCC | CMIs de compilações em segundos diferentes diferiam no byte 559 (`buildtime`); com `SOURCE_DATE_EPOCH` são idênticas | importadores reutilizados quando só corpos mudam |
-| Paralelismo por grafo | 8 unidades 1887 → 362 ms; módulos 272 → 144 ms | `run_graph` com `--jobs` |
-| Aquecimento intercalado no benchmark | uma 1ª versão mostrava `strict` 236 ms: o store do workspace criado por outro caso mudava o diretório de busca depois do aquecimento | aquecimento na mesma ordem das amostras; edições com conteúdo inédito (conteúdo alternado dava hit no binário) |
+| Decision | Measurement | Result |
+| --- | --- | --- |
+| Direct receipt before build phases | Hits with policies took 2.1–2.5 ms, matching the default path | No measured hit overhead from policies |
+| Reproducible GCC CMI | CMIs written in different seconds differed at byte 559 (`buildtime`); with `SOURCE_DATE_EPOCH` they matched | Imports reuse cached artifacts after body-only edits |
+| Graph-based parallelism | Eight units 1887 → 362 ms; modules 272 → 144 ms | `run_graph` com `--jobs` |
+| Interleaved benchmark warmups | An early version reported 236 ms for a `strict` hit because a later case created a workspace store and changed a search directory after warmup | Warm up in sample order and edit to unique content; alternating old content caused executable hits |
 
-# Scripting: baseline com fixtures — 09/12/2026
+## Scripting baseline with generated fixtures — December 9, 2026
 
-Máquina: AMD Ryzen 9 5900X (24 threads), Linux 6.14.0-1020-oem. Host
-compartilhado, sem isolamento de CPU. Compiladores: GCC 14.2.0 e Clang 23.1.2
-(o `clang++` do PATH, instalado com o [llvmup](https://github.com/Fabio3rs/llvmup);
-também o do `import std`, com a libc++ e seus módulos).
-Launchers compilados em Release com o mesmo Clang 23.1.2:
+AMD Ryzen 9 5900X, 24 threads, Linux 6.14.0-1020-oem, shared host, no CPU
+isolation. The measured toolchains were GCC 14.2.0 and Clang 23.1.2 built
+with libc++ modules as installed by llvmup. Both Release launchers were built
+with Clang 23.1.2.
 
-- **atual**: `481603d` (lookup tracking, correções do passo 1, métricas),
-  SHA-256 `a308fb88e3e01a99fc01e3f367cff7aefd52c2ee7afdd861e14d029d42a8f8c8`;
-- **baseline**: `567458f` (antes do lookup tracking: varredura recursiva dos
-  diretórios de busca), SHA-256 `6bf9acaee6480634bb56aa0becefd509edd30d452853a2eb8faab5354c12919a`.
+- Current: `481603d` (include lookup tracking, initial fixes, and metrics),
+  SHA-256 `a308fb88e3e01a99fc01e3f367cff7aefd52c2ee7afdd861e14d029d42a8f8c8`.
+- Baseline: `567458f` (recursive search-directory inspection),
+  SHA-256 `6bf9acaee6480634bb56aa0becefd509edd30d452853a2eb8faab5354c12919a`.
 
-Fonte: [scripting_benchmark.cpp](scripting_benchmark.cpp); dados brutos,
-amostras, etapas e métricas por caso: [scripting-results.json](scripting-results.json).
-Dois aquecimentos e dez amostras por caso e launcher. Cada amostra é o tempo de
-parede de uma invocação completa (criação do processo até a saída, programa
-trivial incluído). Os casos de um grupo e os dois launchers são intercalados
-amostra a amostra, em ordem alternada; cada launcher tem seu próprio cache.
-Valores em ms, mediana / p95.
+Two warmups and ten samples per case and launcher. Each sample measures
+from process creation through the trivial program's exit. Cases and
+launchers were interleaved sample by sample, in alternating order and
+with separate caches. Values are median / p95 in milliseconds.
+The harness is `benchmarks/scripting_benchmark.cpp`.
+[Samples, phases, and metrics](scripting-results.json) · [llvmup](https://github.com/Fabio3rs/llvmup)
 
-## Script isolado (GCC 14)
+### Isolated script (GCC 14)
 
-| Cenário | atual | baseline |
-|---|---:|---:|
-| `source` frio (cache vazio) | 411.0 / 443.6 | 393.6 / 424.2 |
-| `source` morno (`--rebuild`) | 346.2 / 371.0 | 335.1 / 359.2 |
-| `source` edição do script | 351.2 / 375.5 | 338.8 / 351.7 |
+| Scenario | Current | Baseline |
+| --- | ---: | ---: |
+| Cold `source` (empty cache) | 411.0 / 443.6 | 393.6 / 424.2 |
+| Warm `source` (`--rebuild`) | 346.2 / 371.0 | 335.1 / 359.2 |
+| `source`, script edit | 351.2 / 375.5 | 338.8 / 351.7 |
 | `source` hit | 2.78 / 2.96 | 2.90 / 3.16 |
-| `strict` frio | 419.4 / 447.0 | 588.6 / 617.5 |
-| `strict` edição do script | 361.9 / 377.1 | 539.8 / 569.9 |
-| `strict` header editado | 360.4 / 388.9 | 527.9 / 556.8 |
+| Cold `strict` | 419.4 / 447.0 | 588.6 / 617.5 |
+| `strict`, script edit | 361.9 / 377.1 | 539.8 / 569.9 |
+| `strict`, header edit | 360.4 / 388.9 | 527.9 / 556.8 |
 | `strict` hit | 4.75 / 5.93 | 8.41 / 9.93 |
-| rastreamento: edição do script | 412.1 / 468.1 | 571.3 / 617.6 |
-| rastreamento: hit | 2.88 / 3.35 | 2.77 / 3.18 |
-| `source`, o mesmo script numa pasta nova | 413.0 / 445.8 | 394.8 / 423.5 |
+| Dependency tracking, script edit | 412.1 / 468.1 | 571.3 / 617.6 |
+| Dependency tracking, hit | 2.88 / 3.35 | 2.77 / 3.18 |
+| `source`, same script in a new directory | 413.0 / 445.8 | 394.8 / 423.5 |
 
-Com Clang 23 a forma é a mesma (`strict` hit 4.60 contra 9.09; edição em
-`strict` 295.2 contra 466.1; pasta nova 454.9 contra 441.2).
+Clang 23 showed a similar pattern. Strict hits took 4.60 versus 9.09 ms,
+strict edits took 295.2 versus 466.1 ms, and a new directory took 454.9
+versus 441.2 ms.
 
-## Pastas grandes e scripts vizinhos (GCC 14)
+### Large directories and neighboring scripts (GCC 14)
 
-| Fixture | `strict` morno | `strict` hit | rastreamento morno |
-|---|---:|---:|---:|
-| 1.000 diretórios irrelevantes | 345.6 · 554.9 | 5.01 · 9.50 | 330.3 · 336.6 |
-| 10.000 | 340.7 · 850.2 | 4.80 · 19.50 | 331.0 · 339.5 |
-| 20.000 | 354.4 · 877.6 | 5.11 · **883.5** | 354.6 · 960.0 |
-| 100.000 | 349.3 · 849.2 | 4.75 · **847.1** | 339.8 · 919.1 |
-| repositório (`.git`, `build/`, vendor) | 338.3 · 515.9 | 4.40 · 8.09 | 399.6 · 568.9 |
-| 1.000 scripts na pasta | 348.0 · 512.4 | 4.56 · 8.49 | 334.0 · 552.3 |
+| Fixture | Warm `strict` | `strict` hit | Warm dependency tracking |
+| --- | ---: | ---: | ---: |
+| 1,000 irrelevant directories | 345.6 · 554.9 | 5.01 · 9.50 | 330.3 · 336.6 |
+| 10,000 | 340.7 · 850.2 | 4.80 · 19.50 | 331.0 · 339.5 |
+| 20,000 | 354.4 · 877.6 | 5.11 · **883.5** | 354.6 · 960.0 |
+| 100,000 | 349.3 · 849.2 | 4.75 · **847.1** | 339.8 · 919.1 |
+| Repository (`.git`, `build/`, vendored dependencies) | 338.3 · 515.9 | 4.40 · 8.09 | 399.6 · 568.9 |
+| 1,000 scripts in one directory | 348.0 · 512.4 | 4.56 · 8.49 | 334.0 · 552.3 |
 
-Medianas, atual · baseline. Acima de 20.000 diretórios a baseline desiste do
-cache (`strict` "hit" = build completo). No atual, o custo não depende do tamanho
-da árvore. Salvar um script vizinho (rename) mantém o `strict` hit no atual (4.54
-com 100 scripts, 4.84 com 1.000); na baseline o hit vira build (496.4 / 505.9).
-Os hits `source` e com rastreamento ficam entre 2.5 e 3.0 ms em todas as
-fixtures, nos dois launchers.
+Each pair is current · baseline median in milliseconds. At the recursive
+search limit, the baseline's supposed strict hit became a full build.
+With targeted probes the cost stayed flat across the tested directory
+counts. Saving a neighboring script via rename kept the strict hit
+(4.54 ms with 100 scripts, 4.84 ms with 1,000). The baseline rebuilt
+(496.4 and 505.9 ms). Source hits and hits with dependency tracking took
+2.5–3.0 ms across these fixtures on both launchers.
 
-## Módulos e `import std`
+### Modules and import std
 
-| Caso | atual | baseline |
-|---|---:|---:|
-| GCC: script editado, módulo compartilhado reutilizado | 149.5 / 156.7 | 365.3 / 375.7 |
-| Clang: script editado, módulo compartilhado reutilizado | 128.8 / 134.2 | 344.8 / 366.6 |
-| GCC: `strict` hit com módulos | 6.45 / 6.96 | 18.26 / 19.76 |
-| Clang: `strict` hit com módulos | 17.49 / 19.48 | 29.63 / 30.90 |
-| `import std`: frio (módulo `std` construído) | 2433.7 / 2665.6 | 2577.6 / 2705.0 |
-| `import std`: script editado (`std` em cache) | 441.9 / 511.7 | 634.9 / 685.7 |
+| Case | Current | Baseline |
+| --- | ---: | ---: |
+| GCC, edited script with a reused shared module | 149.5 / 156.7 | 365.3 / 375.7 |
+| Clang, edited script with a reused shared module | 128.8 / 134.2 | 344.8 / 366.6 |
+| GCC, `strict` hit with modules | 6.45 / 6.96 | 18.26 / 19.76 |
+| Clang, `strict` hit with modules | 17.49 / 19.48 | 29.63 / 30.90 |
+| `import std`, cold (builds `std`) | 2433.7 / 2665.6 | 2577.6 / 2705.0 |
+| `import std`, edited script (cached `std`) | 441.9 / 511.7 | 634.9 / 685.7 |
 | `import std`: hit | 3.01 / 3.17 | 2.79 / 3.08 |
-| `import std`: o mesmo script numa pasta nova | 607.8 / 676.6 | 805.6 / 878.0 |
+| `import std`, same script in a new directory | 607.8 / 676.6 | 805.6 / 878.0 |
 
-## Para onde vai o tempo (atual, `--timings` e `--metrics`)
+### Where the current build spends time
 
-- **Pasta nova** (`import std`, 607.8 ms): identidade do compilador 158.6 ms, dos
-  quais 105.8 ms de hash de 287 MiB da toolchain que já estava identificada em
-  outra pasta; a chave inclui o diretório do script e o cwd. Com GCC: 61.9 ms. →
-  Etapa 5.
-- **`import std` editado** (441.9 ms): compilação da unidade 340.3 ms e link 48.4 ms
-  (subprocessos: 417 ms); o launcher gasta 58 ms. Dentro disso, 12 ms de
-  identificação do `clang-scan-deps` (dois `--version`) e 7.1 ms em `Module graph`,
-  que roda `-print-library-module-manifest-path` e relê os fontes do `std` a cada
-  build. → Etapas 5 e 8.3.
-- **`strict` hit com módulos no Clang** (17.5 ms): 10.8 ms são a identificação do
-  scanner (dois subprocessos) num hit. No GCC, sem esse passo, 6.45 ms. → Etapa 5.
-- **`strict` hit** (4.75 ms): 3 manifests validados em 1.6 ms, com 206 lookups
-  positivos e 276 negativos; nenhum hash e nenhum subprocesso.
-- **Rastreamento morno no repositório** (399.6 ms, 61 ms acima de `source`): a
-  varredura leva 66.9 ms, dos quais 30.3 ms no scanner e o resto no registro
-  (hash de 329 arquivos/10.6 MiB, lookups). → Etapa 6.
-- **Builds mornos**: `Dependency validation + publication` fica entre 30 e 40 ms
-  em `strict` e também em `source` numa pasta nova (32 ms), além do compilador.
-  A limpeza do cache custa 1–3 ms com estes caches pequenos.
+- A new directory for `import std` took 607.8 ms. Compiler identity cost
+  158.6 ms, including 105.8 ms hashing 287 MiB of already known toolchain
+  files. GCC spent 61.9 ms rediscovering its toolchain.
+- Editing an `import std` script took 441.9 ms, with 340.3 ms for unit
+  compilation and 48.4 ms for linking. Subprocess waits totaled 417 ms.
+  Launcher work totaled 58 ms, including 12 ms for two scanner version
+  subprocesses and 7.1 ms for the module graph (libc++ manifest query and
+  rereading the `std` sources).
+- The Clang strict module hit took 17.5 ms, of which scanner identification
+  cost 10.8 ms. GCC skipped that step and took 6.45 ms. An ordinary strict
+  hit took 4.75 ms, including 1.6 ms validating three manifests, with 206
+  positive and 276 negative lookups and no hashing or subprocesses.
+- A warm repository build with tracking took 399.6 ms, 61 ms more than
+  `source`. The scan took 66.9 ms, including 30.3 ms for the scanner and
+  the remainder for recording (329 files, 10.6 MiB hashed, plus lookups).
+- Dependency validation and publication took 30–40 ms on warm strict
+  builds and 32 ms in a new directory in `source` mode. Collection took
+  1–3 ms for these small caches.
 
-## Erros de método encontrados e corrigidos
+### Benchmark corrections
 
-Registrados porque mudaram os números antes de serem corrigidos:
+- Sharing caches made the current launcher read baseline manifests with
+  directory records and 10,000 recursively visited entries. That yielded
+  18 ms strict hits and rebuilds on neighboring saves. Each launcher now
+  has its own cache and configuration.
+- Separate edit counters generated repeated contents, making later edits
+  accidental hits. A single counter now produces one fresh edit per
+  sample before both launchers run.
+- Fixed ordering made current hits appear 0.25 ms slower. In a separate
+  run of 300 hits per launcher, both took about 1.5 ms overall and 0.28 ms
+  to exec. The main benchmark now alternates order.
 
-- **Cache compartilhado entre launchers.** Com o mesmo `format_version`, as chaves
-  coincidem: o atual lia manifests gravados pela baseline (registros de
-  diretório e as 10.000 entradas percorridas por ela). Isso produziu `strict` hits
-  de 18 ms e builds após salvar um vizinho que não eram do atual. Agora cada
-  launcher tem cache e configuração próprios.
-- **Edições repetidas.** Cada cenário de edição tinha seu contador; dois cenários
-  geravam o mesmo conteúdo e o segundo virava hit. Agora há um contador único, e
-  a edição acontece uma vez por amostra, antes dos dois launchers.
-- **Ordem fixa.** O atual rodava sempre antes da baseline, e os hits pareciam
-  0.25 ms mais lentos. Numa sequência de 300 hits por launcher a diferença
-  desapareceu (≈1.5 ms nos dois; 0.28 ms até o `exec` nos dois); a ordem agora
-  alterna entre as amostras, e os hits ficaram equivalentes.
 
-# Passo 3.1: identidade do compilador sem a pasta do script — 09/12/2026
+## Step 3.1 — Compiler identity independent of the script directory — December 9, 2026
 
-A chave da identidade do compilador incluía as flags com `-iquote <pasta do
-script>` e o cwd: cada pasta nova repetia as sondagens e o hash da toolchain
-(62 ms com GCC, 159 ms com o Clang do `import std`, dos quais 106 ms de hash de
-287 MiB). A pasta passou a ser acrescentada depois da descoberta, e o cwd só
-entra na chave quando a descoberta lê um caminho relativo a ele.
+Putting `-iquote <script directory>` and the working directory in the
+compiler identity previously repeated the probes and file hashes for a
+new script directory. That cost 62 ms with GCC and 159 ms for Clang
+`import std`, of which 106 ms hashed 287 MiB. The launcher now adds the
+script path after discovery and keys on the working directory only when
+relative lookup requires it.
 
-Mesmo benchmark, grupos `isolated` e `std`, 6 amostras, 1 aquecimento; atual
-contra `4ebf65a` (Release, Clang 23.1.2), mediana / p95 em ms:
+Groups `isolated` and `std`, six samples and one warmup. The current
+launcher and `4ebf65a` were Release builds with Clang 23.1.2. Median / p95
+in milliseconds.
 
-| Caso | atual | `4ebf65a` |
-|---|---:|---:|
-| GCC: `source`, pasta nova | 366.0 / 373.3 | 429.1 / 439.8 |
-| GCC: `source` morno (referência) | 362.9 / 381.8 | 362.1 / 371.1 |
-| Clang: `source`, pasta nova | 288.4 / 312.7 | 456.4 / 466.7 |
-| Clang: `source` morno (referência) | 293.4 / 326.1 | 291.9 / 315.5 |
-| `import std`, pasta nova | 458.4 / 469.0 | 622.4 / 636.2 |
-| `import std`, script editado (referência) | 457.2 / 484.0 | 454.2 / 482.2 |
+| Case | Current | `4ebf65a` |
+| --- | ---: | ---: |
+| GCC, `source` in a new directory | 366.0 / 373.3 | 429.1 / 439.8 |
+| GCC, warm `source` (reference) | 362.9 / 381.8 | 362.1 / 371.1 |
+| Clang, `source` in a new directory | 288.4 / 312.7 | 456.4 / 466.7 |
+| Clang, warm `source` (reference) | 293.4 / 326.1 | 291.9 / 315.5 |
+| `import std`, new directory | 458.4 / 469.0 | 622.4 / 636.2 |
+| `import std`, edited script (reference) | 457.2 / 484.0 | 454.2 / 482.2 |
 
-Uma pasta nova agora custa o mesmo que um build morno. Hits (2.7–2.9 ms;
-`strict` 4.5–5.0 ms) não mudaram: não passam pela descoberta.
+A fresh script directory now costs about the same as a warm rebuild.
+Source hits were 2.7–2.9 ms and strict hits 4.5–5.0 ms because they bypass
+this discovery work.
 
-# Passo 3.2: hashes da toolchain compartilhados entre conjuntos de flags — 09/12/2026
+## Step 3.2 — Sharing toolchain hashes across flag sets — December 9, 2026
 
-Flags novas (outro `.cxx.conf`, `-D`, `-O`, `-l`) mudam a chave da identidade
-e exigem sondagens novas (macros, search paths, helpers, link), mas os
-arquivos da toolchain eram lidos de novo. Agora os registros já calculados
-com o mesmo driver são reaproveitados quando metadados e alvo de symlink
-coincidem.
+A new configuration or flag can change macros, search paths, helpers, and
+link settings, requiring new probes. Toolchain file records computed for
+the same driver can now be reused when metadata and symlink targets
+match. The `source new flags` benchmark uses a fresh `-D` per sample.
+Six samples, median / p95 in milliseconds.
 
-Caso novo no benchmark, `source new flags`: um `-D` nunca usado a cada
-amostra. 6 amostras, atual contra o passo 3.1, mediana / p95 em ms:
-
-| Caso | atual | passo 3.1 |
-|---|---:|---:|
+| Case | Current | Step 3.1 |
+| --- | ---: | ---: |
 | GCC: `source new flags` | 367.7 / 372.2 | 381.5 / 401.1 |
-| GCC: `source` morno (referência) | 322.1 / 339.3 | 331.3 / 351.9 |
+| GCC, warm `source` (reference) | 322.1 / 339.3 | 331.3 / 351.9 |
 | Clang: `source new flags` | 373.6 / 386.8 | 457.2 / 497.6 |
-| Clang: `source` morno (referência) | 299.8 / 321.9 | 299.5 / 322.2 |
+| Clang, warm `source` (reference) | 299.8 / 321.9 | 299.5 / 322.2 |
 
-Com `--timings`, a identidade com flags novas leva 42–44 ms no GCC e 62–68 ms
-no Clang: o hash caiu para menos de 1 ms (19 e 15 arquivos reaproveitados) e
-quase tudo é das sondagens dependentes das flags (37 ms e 56–62 ms).
-Hipótese descartada: guardar também as sondagens independentes das flags
-(`--version`, `-dumpmachine`, `specs`, configuração do Clang). Elas rodam em
-paralelo com as dependentes, que formam o caminho crítico; o ganho de parede
-seria próximo de zero.
+With new flags, compiler identity took 42–44 ms on GCC and 62–68 ms on
+Clang. Hashing was below 1 ms, with 19 and 15 files reused. Flag-dependent
+probes accounted for 37 ms and 56–62 ms respectively. Reusing the
+flag-independent probes would yield little wall-time benefit because those
+already run in parallel with the probes on the critical path.
 
-# Passo 3.3: identidade do `clang-scan-deps` e manifesto da libc++ guardados — 09/12/2026
+## Step 3.3 — Caching scanner selection and the libc++ manifest — December 9, 2026
 
-A cada execução que consultava resultados de scan com Clang, o launcher
-identificava o `clang-scan-deps` (`clang++ --version` e `clang-scan-deps
---version`, 10.8 ms), inclusive em `strict` hits. A cada build com `import
-std`, perguntava `-print-library-module-manifest-path` ao Clang (7 ms em
-`Module graph`). A escolha do scanner passou a ser guardada por identidade da
-toolchain, revalidada pelo `stat` das pastas consultadas e do scanner. O
-caminho do manifesto virou uma sondagem paralela da descoberta do compilador.
+Before this change the launcher identified `clang-scan-deps` with two
+version commands, taking 10.8 ms even in strict module hits. Each build
+with `import std` also queried `-print-library-module-manifest-path`,
+adding about 7 ms to module graph work. Scanner selection is now cached by
+toolchain identity and checked against scanner and directory metadata.
+The manifest path is probed in parallel during compiler discovery.
 
-Grupos `modules` e `std`, 8 amostras, 2 aquecimentos; atual contra o passo 3.2,
-mediana / p95 em ms (host mais carregado que nas medições anteriores):
+Groups `modules` and `std`, eight samples and two warmups on a busier
+host than earlier runs. Median / p95 in milliseconds.
 
-| Caso | atual | passo 3.2 |
-|---|---:|---:|
-| Clang: `strict` hit com módulos | 7.27 / 9.88 | 20.25 / 24.15 |
-| GCC: `strict` hit com módulos (referência) | 6.82 / 7.28 | 6.65 / 7.14 |
-| Clang: script editado, módulo reutilizado | 127.0 / 145.3 | 141.6 / 160.1 |
-| `import std`: script editado | 499.7 / 520.0 | 515.3 / 542.2 |
-| `import std`: pasta nova | 496.3 / 516.5 | 533.6 / 558.5 |
-| `import std`: frio | 2826.3 / 2915.7 | 2787.5 / 2934.1 |
+| Case | Current | Step 3.2 |
+| --- | ---: | ---: |
+| Clang, `strict` hit with modules | 7.27 / 9.88 | 20.25 / 24.15 |
+| GCC, `strict` hit with modules (reference) | 6.82 / 7.28 | 6.65 / 7.14 |
+| Clang, edited script with reused module | 127.0 / 145.3 | 141.6 / 160.1 |
+| `import std`, edited script | 499.7 / 520.0 | 515.3 / 542.2 |
+| `import std`, new directory | 496.3 / 516.5 | 533.6 / 558.5 |
+| `import std`, cold | 2826.3 / 2915.7 | 2787.5 / 2934.1 |
 
-O `strict` hit com módulos no Clang agora custa o mesmo que no GCC. No caso
-frio, a diferença está em `Unit compilation` (2531 contra 2485 ms, o Clang
-compilando o módulo `std`). As etapas do launcher ficaram iguais ou menores, e
-`Module graph` caiu de 8.6 para 0.1 ms.
+The Clang strict module hit reached the GCC range. The cold comparison
+spent 2531 versus 2485 ms in Clang unit compilation of `std`. Launcher
+phases were steady or lower and module graph time fell from 8.6 to 0.1 ms.
 
-Hipótese descartada: registrar o `clang-scan-deps` pelo conteúdo. O binário do
-LLVM 23 tem 72 MB. Pela taxa de hash medida no caso frio (331 MiB em 226 ms),
-seriam cerca de 45 ms a cada identificação. É uma estimativa: a diferença no
-caso frio da primeira medição (+46 ms) não foi isolada desse custo. Basta o `stat`: qualquer mudança só repete a sondagem
-(11 ms), e a checagem de versão decide.
+Hashing the 72 MB scanner binary on each identification was estimated to
+cost 45 ms, using 331 MiB in 226 ms as the hashing reference. The 46 ms
+cold difference was not isolated from compilation variance. The
+implementation uses `stat` and repeats the version probes on a metadata
+change, which cost about 11 ms.
 
-# Passo 4: limpeza do cache amortizada — 09/12/2026
+## Step 4 — Amortized cache collection — December 9, 2026
 
-Antes, todo build percorria o cache inteiro antes do `exec`, mesmo bem abaixo
-do limite: cerca de 11 µs por script em cache. Agora cada build soma os bytes
-que publicou em `metadata/collection`. A varredura completa só roda quando
-esses bytes chegam a 1/16 do limite, quando a última passou de 24 h, ou sem um
-estado válido.
+The previous implementation walked the whole cache after every build,
+at about 11 microseconds per cached script. The launcher now accumulates
+published bytes in `metadata/collection` and scans the cache after
+one-sixteenth of the byte limit, after 24 hours, or when the state is
+missing or invalid.
 
-Grupo novo, `cache N`: um script editado a cada amostra, com N binários
-sintéticos (4 KiB cada, bem abaixo do limite) de outros scripts no cache. Duas
-variantes: coleta adiada, e coleta devida (estado removido antes de cada
-amostra). 8 amostras, 2 aquecimentos; atual contra o passo 3, mediana / p95 em
-ms, com a etapa `Cache cleanup` (que inclui remover o diretório temporário do
-job):
+The `cache N` group edits a script per sample with N synthetic 4 KiB
+binaries under the byte limit. The due variant removes the state before
+each sample. Eight samples, two warmups, median / p95 in milliseconds.
+`Cache cleanup` includes removal of the job's temporary directory.
 
-| N | caso | atual | `Cache cleanup` | passo 3 | `Cache cleanup` |
-|---:|---|---:|---:|---:|---:|
-| 1.000 | coleta adiada | 324.3 / 334.0 | 0.28 | 331.9 / 348.4 | 10.86 |
-| 1.000 | coleta devida | 327.3 / 333.1 | 11.01 | 329.7 / 334.1 | 11.12 |
-| 10.000 | coleta adiada | 324.2 / 328.5 | 0.29 | 433.0 / 462.5 | 108.79 |
-| 10.000 | coleta devida | 435.9 / 447.6 | 109.65 | 433.5 / 445.0 | 109.81 |
-| 50.000 | coleta adiada | 332.2 / 376.3 | 0.30 | 871.5 / 910.7 | 542.56 |
-| 50.000 | coleta devida | 875.0 / 915.9 | 545.30 | 880.2 / 941.0 | 549.43 |
+| N | Case | Current | `Cache cleanup` | Step 3 | `Cache cleanup` |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Collection deferred | 324.3 / 334.0 | 0.28 | 331.9 / 348.4 | 10.86 |
+| 1,000 | Collection due | 327.3 / 333.1 | 11.01 | 329.7 / 334.1 | 11.12 |
+| 10,000 | Collection deferred | 324.2 / 328.5 | 0.29 | 433.0 / 462.5 | 108.79 |
+| 10,000 | Collection due | 435.9 / 447.6 | 109.65 | 433.5 / 445.0 | 109.81 |
+| 50,000 | Collection deferred | 332.2 / 376.3 | 0.30 | 871.5 / 910.7 | 542.56 |
+| 50,000 | Collection due | 875.0 / 915.9 | 545.30 | 880.2 / 941.0 | 549.43 |
 
-Um build comum não depende mais do tamanho do cache. A coleta, quando devida,
-custa o mesmo de antes. No grupo `isolated` (GCC), os casos ficaram iguais ao
-passo 3, dentro do ruído (`source` hit 2.58 contra 2.65; `strict` hit 4.66 contra
-4.49; edição 321.5 contra 319.4).
+With collection deferred, a regular build stayed flat as the cache grew.
+When due, collection took about as long as before. In the isolated GCC
+group, source hits were 2.58 versus 2.65 ms, strict hits 4.66 versus
+4.49 ms, and script edits 321.5 versus 319.4 ms.
 
-Corrigido no caminho: a primeira versão gravava o estado com `atomic_write`
-(dois `fsync`), e a etapa ficou em 1.7 ms contra 0.3 ms antes, mesmo num cache
-vazio. O estado é só uma pista. Perdido ou corrompido num crash, ele fica
-inválido e o próximo build coleta. Por isso agora é gravado com rename e sem
-`fsync`.
+An initial implementation used `atomic_write` and two syncs, increasing
+cleanup from around 0.3 ms to 1.7 ms even with an empty cache. Collection
+state is a hint. Losing it in a crash causes the next build to collect.
+The update now uses a rename without an `fsync`.
 
-# Passo 5: `modules = auto` e `import std` sem flags — 10/12/2026
+## Step 5 — Automatic modules and flag-free import std — December 10, 2026
 
-O teste léxico agora roda em toda execução, inclusive nos hits, para decidir
-o `modules = auto`. Medido contra o passo 4 (grupos `isolated` com GCC e
-`modules`, 6 amostras, mediana / p95 em ms):
+The lexical module check runs even on hits to support `modules = auto`.
+Comparison against Step 4 used six samples in GCC `isolated` and
+`modules` groups, median / p95 in milliseconds.
 
-| Caso | atual | passo 4 |
-|---|---:|---:|
+| Case | Current | Step 4 |
+| --- | ---: | ---: |
 | `source` hit | 2.97 / 3.17 | 2.86 / 3.16 |
 | `strict` hit | 5.08 / 5.82 | 5.08 / 5.49 |
-| rastreamento: hit | 3.07 / 3.51 | 3.01 / 4.10 |
-| `source` edição | 348.2 / 366.7 | 353.8 / 361.8 |
-| módulos: hit | 2.98 / 4.72 | 3.12 / 4.41 |
-| módulos: `strict` hit | 6.89 / 7.32 | 6.96 / 7.60 |
+| Dependency tracking, hit | 3.07 / 3.51 | 3.01 / 4.10 |
+| `source`, script edit | 348.2 / 366.7 | 353.8 / 361.8 |
+| Modules, hit | 2.98 / 4.72 | 3.12 / 4.41 |
+| Modules, `strict` hit | 6.89 / 7.32 | 6.96 / 7.60 |
 
-As diferenças ficam dentro do ruído. Com um script de 21 KB (400 funções),
-300 hits seguidos levaram 2.45–2.57 ms por execução nos dois launchers.
+Differences were within variance. For a 21 KB script with 400 functions,
+300 consecutive hits per launcher took 2.45–2.57 ms per execution.
 
-Com a configuração global `compiler = "<clang++ 23>"` e `cxxflags =
-["-stdlib=libc++"]`, o `teste.cpp` do objetivo roda com `./teste.cpp`. A
-primeira execução constrói o módulo `std` (~2.4 s, uma vez por toolchain); um
-script novo que importa `std` leva ~440 ms; o hit, 3 ms. Um `import std` dentro
-de um header (invisível ao teste léxico) custa uma compilação tradicional que
-falha (os erros não aparecem) e uma varredura antes do build com módulos;
-`modules = true` no `.cxx.conf` do script evita essa primeira tentativa.
+With Clang 23 and libc++ in global configuration, the test script runs
+directly as an executable script. Building `std` took about 2.4 s once
+per toolchain, building another script using it about 440 ms, and a hit
+about 3 ms. An `import std` in a header is invisible to the lexical check
+of the script. It can require an initial failed traditional build followed
+by the scan and module build. `modules = true` selects the module path
+from the start.
 
-# Passo 6.5: perfil do compilador (`--time-trace`) — 10/12/2026
+## Step 6.5 — Compiler profiling with time-trace — December 10, 2026
 
-Investigação dos ~300–400 ms de compilação de um script que importa `std` já
-construído (Clang 23.1.2, libc++, `-O0`):
+The test investigated 300–400 ms of compilation for a script importing
+an already-built `std`, using Clang 23.1.2 with libc++ and `-O0`.
 
 ```cpp
 import std;
 int main(){std::println("x {}", 1);}
 ```
 
-A compilação isolada (o mesmo comando do launcher, 3 execuções) leva 0.37–0.40
-s e 147 MB de RSS. Com `-ftime-trace` (totais por categoria, que se sobrepõem):
+The isolated compiler command ran in 0.37–0.40 s over three runs and used
+147 MB RSS. `-ftime-trace` category totals overlap.
 
-| Etapa | ms |
-|---|---:|
+| Phase | ms |
+| --- | ---: |
 | `ExecuteCompiler` (total) | 435 |
 | Frontend | 353 |
-| instanciação de funções (`PerformPendingInstantiations`) | 268–273 |
-| satisfação de constraints | 158 |
-| instanciação de classes | 32 |
-| parsing do próprio script | 18 |
-| carga da BMI do `std` (`Module Load` / `ReadAST`) | 2.6 |
-| Backend (geração de código e otimização `-O0`) | 79 |
+| Function instantiation (`PerformPendingInstantiations`) | 268–273 |
+| Constraint satisfaction | 158 |
+| Class instantiation | 32 |
+| Script parsing | 18 |
+| Loading the `std` BMI (`Module Load` / `ReadAST`) | 2.6 |
+| Backend (code generation and `-O0` optimization) | 79 |
 
-A BMI do `std` (37 MB) carrega em 2.6 ms. O custo está em instanciar
-`std::format`/`std::println` para os tipos do script, o que nenhuma BMI
-guarda, e em gerar o código dessas instanciações. É trabalho do próprio
-script: o launcher só o evita não recompilando (o hit custa 3 ms). Uma
-alternativa seria pré-instanciar trechos comuns do `<format>` num artefato
-compartilhado, mas dependeria dos tipos e formatos usados. Não foi feita.
+The 37 MB BMI loaded in 2.6 ms. The compiler spent most of the time
+instantiating `std::format` and `std::println` for the script's types
+and generating their code. A cached executable avoids the recompilation.
+Pre-instantiating common formatting code would depend on the consumer's
+types and format strings. Linking the two objects with libc++ and the
+default `ld` took 50–60 ms.
 
-No mesmo build, o link de dois objetos com a libc++ leva ~50–60 ms, com o `ld`
-padrão. É candidato da Etapa 9.2 (linker).
+## Step 6.2 — Dependency signatures — December 10, 2026
 
-# Passo 6.2: assinatura de dependências — 10/12/2026
+The earlier scanner key hashed the whole source. The dependency
+signature now records directives and module/import lines with their
+physical line numbers, letting a body edit reuse a scan result while
+headers are still validated. The fallback hashes the entire source for
+`_Pragma`, `__pragma`, and `__COUNTER__`, unterminated block comments
+or raw strings, or continued module/import lines. See
+[scan cache behavior](../docs/architecture.md#scan-cache-and-preprocessing-hazards).
 
-Antes, a chave do scan guardado incluía o hash do texto inteiro do fonte, então
-qualquer edição refazia o scan. Agora a chave usa a assinatura de dependências:
-as linhas de diretiva e de `module`/`import`, cada uma com o número da linha
-física (ver README). O fonte deixa de estar entre os inputs validados do
-resultado. Uma edição do corpo reaproveita o scan; os headers continuam
-validados como antes.
+Physical line numbers handle macros defined in headers that expand to
+`__LINE__` in the script, where checking for that token in the script
+alone missed cases. Inserting lines above a directive therefore costs a
+new scan.
 
-Não há assinatura, e o texto inteiro continua na chave, nestes casos:
+`--timings` for an edit of an `import std` script with Clang 23 and
+libc++ showed `Dependency scan` dropping from 12.0–17.7 ms to 0.7–1.0 ms.
+The comparison with Step 5 alternated launchers over fifteen samples.
+Medians are in milliseconds. [Raw data](scripting-results-step6.json)
 
-- `_Pragma`, `__pragma` ou `__COUNTER__` no texto;
-- comentário de bloco ou raw string sem fechamento;
-- `import`/`module` continuado na linha seguinte.
+| Case | Step 5 | Step 6.2 |
+| --- | ---: | ---: |
+| g++-14 modules, edited script | 138.9 | 124.5 |
+| clang++ modules, edited script | 110.8 | 100.5 |
+| `import std`, edited script | 439.8 | 423.2 |
+| Hits (modules, std, repository) | 2.8–6.7 | 2.9–6.5 |
+| Repository, `--rebuild` with dependency tracking | 406.5 | 405.5 |
 
-Em todos eles o resto do texto pode alterar o estado do pré-processador, ou o
-lexer do launcher pode divergir do compilador.
+Executable hits bypass the scan and a forced rebuild still runs it.
 
-Uma versão anterior procurava `__LINE__` e `#line` no texto do script. Ela foi
-trocada pelos números de linha na assinatura, porque não cobria uma macro de
-header que expande para `__LINE__` e é usada num `#if` do script. O custo da
-troca é que inserir linhas acima de uma diretiva refaz o scan.
+### Steps 6.1, 6.3, and 6.4 evaluated
 
-`--timings` de uma edição de `import std` (Clang 23, libc++):
-`Dependency scan` foi de 12.0–17.7 ms para 0.7–1.0 ms.
+- **Persistent build plans.** After Step 6.2, the stages avoided by a
+  persisted plan cost about 1 ms for the scan, 0.08 ms for the graph, and
+  0.09 ms for planning on an edit. A hit already bypasses the plan and
+  package resolution has its own cache. This offered little benefit for an
+  additional versioned cache format.
+- **Scanner internals.** Clang exposes no cross-process persistence for
+  scanner directive or filesystem caches. When directives or headers
+  change, the implementation batches multiple units into one process.
+- **Intermediate artifacts.** Objects, BMIs, and PCHs already have caches.
+  Loading the `std` BMI took 2.6 ms. Clangd's preamble supports analysis,
+  while the dominant remaining costs are consumer-specific instantiation,
+  code generation, and linking (50–60 ms). No additional artifact was
+  introduced.
 
-Benchmark contra o passo 5 (15 amostras, ordem alternada, medianas em ms;
-dados em `scripting-results-step6.json`):
+## Module facades for existing libraries
 
-| Caso | Passo 5 | Passo 6.2 |
-|---|---:|---:|
-| módulos g++-14, script editado | 138.9 | 124.5 |
-| módulos clang++, script editado | 110.8 | 100.5 |
-| `import std`, edição | 439.8 | 423.2 |
-| hits (módulos, std, repositório) | 2.8–6.7 | 2.9–6.5 |
-| repositório, `--rebuild` com rastreamento | 406.5 | 405.5 |
+### Baseline before facade generation
 
-Os hits e os casos com `--rebuild` não mudam: neles o scan já não rodava ou
-continua rodando por causa do `--rebuild`.
+Baseline `d62fb30`, GCC 14, Clang 23.1.2, ten samples and two warmups
+per case with no other load. Six CTest suites passed in 112 s and GCC 14
+built without warnings. [Raw data](scripting-results-modgen-baseline.json)
 
-## 6.1, 6.3 e 6.4: avaliados, não implementados
+| Case (median / p95, ms) | g++-14 | clang++ |
+| --- | ---: | ---: |
+| Isolated script, cold | 355.9 / 359.9 | 395.9 / 400.3 |
+| Isolated script, warm (`--rebuild`) | 297.0 / 302.1 | 250.7 / 258.8 |
+| Isolated script, edited | 300.6 / 302.6 | 249.7 / 255.8 |
+| Direct hit (`source`) | 2.59 / 2.87 | 2.59 / 2.79 |
+| `strict` hit | 4.39 / 4.62 | 4.28 / 4.51 |
+| Shared module, edited script | 109.4 / 111.7 | 88.4 / 89.9 |
+| Module hit / `strict` hit | 2.60 / 5.89 | 2.62 / 6.11 |
+| `import std`, cold / edited / hit | — | 2233.5 / 372.9 / 2.62 |
 
-- **Plano persistido (6.1).** Depois da 6.2, as etapas que um plano guardado
-  evitaria custam, numa edição: `Dependency scan` ~1 ms, `Module graph` 0.08 ms
-  e `Build planning` 0.09 ms. Num hit, o binário é encontrado antes de qualquer
-  plano (~3 ms no total). A resolução de pacotes já tem cache próprio. Um
-  formato novo, com versionamento e invalidação, economizaria menos de 1 ms.
-  Não foi feito.
-- **Caches internos do scanner (6.3).** O `clang-scan-deps` não expõe nenhuma
-  forma de persistir entre processos o cache de diretivas ou de filesystem. O
-  roteiro também proíbe serializar estruturas internas do LLVM. Com a 6.2, o
-  scanner só roda quando as diretivas ou os headers mudam; nesse caso, todas as
-  unidades passam por um único processo, numa compilation database. Não foi
-  feito.
-- **Artefatos intermediários (6.4).** Objetos, BMIs (Clang e GCC) e PCH já são
-  reutilizados. No perfil da 6.5, a BMI do `std` carrega em 2.6 ms. O tempo da
-  unidade está na instanciação e na geração de código do próprio script, que
-  nenhum artefato persistível evita sem depender dos tipos usados. A
-  `PrecompiledPreamble` do clangd serve à análise, não à geração de código. O
-  maior custo restante do launcher numa edição é o link (~50–60 ms), tema da
-  Etapa 9. Nenhum artefato novo foi adicionado.
+With 100 or 1,000 sibling scripts, hits stayed at 2.3–2.7 ms (3.9–4.4 ms
+in strict mode). With 50,000 entries, a build took 828 ms when collection
+was due and 306 ms when deferred.
 
-# Fachadas de módulos para bibliotecas existentes (roteiro 2)
+### Proofs of concept
 
-## Etapa 1.1: baseline (`d62fb30`, antes do gerador)
+Separate temporary builds and installations used xlnt 1.7.0 at `5e903160`
+and CppRequests at `5786127`. The xlnt checkout already had modified
+submodules and untracked files. Both input checkouts kept their original
+status. The xlnt shared library used GCC 14 and C++23. CppRequests was
+built with modules, POCO, and nlohmann/json.
 
-Ambiente: g++-14, clang++ 23.1.2, 10 amostras e 2 aquecimentos por caso, sem
-outra carga na máquina. Dados completos em
-`scripting-results-modgen-baseline.json`. Todos os testes existentes passam:
-ctest 6/6 em 112 s, e o build com GCC 14 sai sem avisos.
+AST output from `clang -fsyntax-only -Xclang -ast-dump=json`:
 
-| Caso (mediana / p95, ms) | g++-14 | clang++ |
-|---|---:|---:|
-| script isolado, frio | 355.9 / 359.9 | 395.9 / 400.3 |
-| script isolado, quente (`--rebuild`) | 297.0 / 302.1 | 250.7 / 258.8 |
-| script isolado, edição | 300.6 / 302.6 | 249.7 / 255.8 |
-| hit direto (`source`) | 2.59 / 2.87 | 2.59 / 2.79 |
-| hit `strict` | 4.39 / 4.62 | 4.28 / 4.51 |
-| módulo compartilhado, script editado | 109.4 / 111.7 | 88.4 / 89.9 |
-| hit com módulos / `strict` | 2.60 / 5.89 | 2.62 / 6.11 |
-| `import std` frio / edição / hit | — | 2233.5 / 372.9 / 2.62 |
-
-Os casos com 100 e 1.000 scripts vizinhos mantêm os hits entre 2.3 e 2.7 ms
-(`strict`: 3.9 a 4.4 ms). A coleta de cache "due" com 50.000 entradas leva
-828 ms; a mesma coleta adiada, 306 ms.
-
-## Provas de conceito (antes de qualquer mudança no código)
-
-Feitas em um diretório temporário próprio, com builds e instalações separados.
-Os repositórios de entrada não foram modificados:
-- xlnt em `5e903160` (1.7.0). O checkout já tinha submódulos modificados e
-  arquivos não rastreados antes dos testes. O `git status` é o mesmo antes e
-  depois.
-- CppRequests em `5786127`, limpo.
-
-O xlnt foi compilado em C++23 com g++-14 (biblioteca compartilhada). O
-CppRequests foi compilado com módulos, POCO e nlohmann/json.
-
-**Volume do AST JSON** (`clang -fsyntax-only -Xclang -ast-dump=json`):
-
-| TU | completo | `-skip-function-bodies` | tempo / RSS do clang |
-|---|---:|---:|---:|
+| TU | Full | `-skip-function-bodies` | Clang time / RSS |
+| --- | ---: | ---: | ---: |
 | `xlnt/xlnt.hpp` | 818 MB | 465 MB | 1.6 s / 137 MB |
-| 7 headers do CppRequests | 1845 MB | 894 MB | 2.6 s / 168 MB |
+| Seven CppRequests headers | 1845 MB | 894 MB | 2.6 s / 168 MB |
 
-- **O DOM não serve.** O parser JSON do launcher monta um DOM com limite de 64
-  níveis. A profundidade chega a 75 no xlnt e a 123 no CppRequests, e o
-  tamanho também inviabiliza um DOM.
-- **Estado do dumper.** O JSONNodeDumper escreve `file` e `line` só quando
-  mudam, na ordem do documento. Os nós pulados também contam, e o `file` de
-  `includedFrom` não altera o estado. Um leitor especializado tem de percorrer
-  tudo e só materializar o escopo de namespace.
-- **Leitor em streaming.** Com pipe e lendo enquanto o clang escreve, o
-  protótipo leva 1.6 s no xlnt e 2.2 s no CppRequests, no total.
-- **`-ast-dump-filter`.** Reduz o xlnt para 24 MB, mas exige conhecer os
-  namespaces. Não serve para o CppRequests (namespace global e vários
-  namespaces). Hipótese rejeitada como mecanismo principal.
+The default JSON DOM reader has a 64-level limit, and the dump reaches
+depth 75 for xlnt and 123 for CppRequests. Volume also makes a DOM
+impractical. Clang's JSONNodeDumper emits file and line fields only when
+they change in document order. Skipped nodes affect this state while
+`includedFrom` does not. The specialized reader traverses the stream
+and materializes only namespace-scope declarations. The piped prototype
+took 1.6 s for xlnt and 2.2 s for CppRequests. An AST filter reduced xlnt
+to 24 MB but requires prior knowledge of namespaces and missed the
+CppRequests API spread across namespaces and global scope.
 
-**Regras confirmadas pelo AST:**
-- Ligações por id: `UsingShadowDecl.target` e
-  `UsingDirectiveDecl.nominatedNamespace`.
-- Enumeradores de enum sem escopo precisam de using-declaration própria.
-- Namespaces inline são escritos `export namespace a::inline v1`.
-- Deduction guides aparecem como `FunctionTemplateDecl "<deduction guide
-  for X>"` e acompanham o template.
-- `const` não inline em escopo de namespace tem linkage interno e não pode ser
-  exportado.
-- O `std` não é reexportado. O importador inclui ou importa o `std` para usar
-  operadores dele: o `operator!=` de `std::string` não é visível só com o
-  `import`.
+The AST confirmed declaration IDs in `UsingShadowDecl.target` and
+`UsingDirectiveDecl.nominatedNamespace`, independent using-declarations
+for unscoped enumerators, syntax such as `export namespace a::inline v1`,
+and deduction-guide templates that follow their class template. Namespace
+scope non-inline `const` has internal linkage. Standard-library entities
+are not re-exported automatically. Consumers still include or import the
+standard library for operations such as `std::string`'s `operator!=`.
 
-**Validação dos protótipos:**
-- **xlnt.** Fachada de 124 nomes. Um consumidor via `import` cria, grava e
-  relê XLSX com células, fórmula, estilos, data, range, merge e leitura em
-  streaming. Funciona com clang 23 e g++-14, e também com TUs mistas (header e
-  módulo).
-- **CppRequests.** O conjunto de nomes gerado é igual ao do módulo manual (168
-  = 168, com os mesmos tipos de dependência pedidos explicitamente). Os 4
-  testes de `tests/consumers/modules` passam com a interface gerada (clang),
-  usando servidor HTTP local.
+The xlnt prototype exported 124 names. A consumer created and reread an
+XLSX containing cells, formulas, styles, dates, ranges, and merged cells,
+including streamed reading. It passed on Clang 23 and GCC 14 and with
+both header and module translation units. With the same explicit
+dependency exports as the hand-written module, the CppRequests facade
+matched all 168 names. All four upstream `tests/consumers/modules`
+cases passed with Clang and a local HTTP server.
 
-**Limitações encontradas:**
-- **`streaming_workbook_writer` do xlnt.** Grava a pasta padrão sem as células,
-  tanto com `#include` quanto com o módulo. É comportamento da biblioteca, e o
-  teste usa o reader.
-- **GCC 14 no CppRequests.** O módulo manual dá ICE na variante com json
-  (limitação documentada no próprio CppRequests). O gerado falha antes, com o
-  bug de CTAD em class template redeclarado em outro namespace, reproduzido na
-  fixture.
+The xlnt streaming writer emitted the default workbook without the cells
+using either headers or modules, so the test exercised the reader. GCC
+14 crashed importing CppRequests' JSON variant with the manual module.
+The generated prototype hit the separate CTAD bug for class templates
+re-exported to another namespace, reproduced with a small fixture.
 
-**Problemas que já existiam no launcher** (não são do subsistema novo):
-1. **`__has_include` desativa o cache.** Um header fora do sistema com
-   `__has_include` (`xlnt/internal/features.hpp`) faz o cache de objeto e de
-   binário ser contornado ("opaque lookup"). Todo hit de um script que usa o
-   xlnt, por header ou por módulo, recompila: 1.0 a 1.15 s.
-2. **Sem rpath para prefixo privado.** A biblioteca compartilhada num prefixo
-   privado compila e linka, mas o programa não a encontra em execução.
-3. **Diagnóstico pouco útil com umask 002.** Um ancestral do cache com escrita
-   de grupo é recusado (comportamento correto), mas a mensagem não sugere a
-   correção.
+This baseline also exposed pre-existing launcher behavior. A non-system
+`__has_include` in `xlnt/internal/features.hpp` forced object and
+binary cache bypass and made each run compile again in 1.0–1.15 s.
+A shared library in a private prefix linked but failed to load without
+rpath. A cache ancestor writable by the group under umask 002 was
+correctly rejected, though the diagnostic did not suggest a fix.
 
-# Descoberta automática de módulos — 10/12/2026
+## Automatic module discovery — December 10, 2026
 
-AMD Ryzen 9 5900X, Linux 6.14, GCC 14.2, clang++ do sistema e Clang 23.1.2
-(libc++ para `import std`). `benchmarks/scripting_benchmark.cpp`, com 10
-amostras e 2 aquecimentos por caso. Na comparação, o launcher de antes
-(`debb258`) e o atual rodam intercalados amostra a amostra, cada um com seu
-cache. Os resultados completos estão em `discovery-compare-results.json` e
-`discovery-results.json`.
+AMD Ryzen 9 5900X, Linux 6.14, GCC 14.2, system Clang, and Clang 23.1.2
+with libc++ for `import std`. Runs used ten samples and two warmups per
+case. Comparison interleaved the baseline launcher (`debb258`) and the
+current launcher with separate caches.
+[Comparison data](discovery-compare-results.json) · [Discovery data](discovery-results.json)
 
 ```sh
 cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
-  --baseline <cxx_execute de debb258> --groups isolated,siblings,modules,std \
-  --scripts 100,1000 --gcc g++-14 --clang clang++ --std-clang <clang 23>
+  --baseline /path/to/debb258/cxx_execute --groups isolated,siblings,modules,std \
+  --scripts 100,1000 --gcc g++-14 --clang clang++ --std-clang /path/to/clang-23/bin/clang++
 cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
-  --groups discovery --gcc g++-14 --clang clang++ --std-clang <clang 23>
+  --groups discovery --gcc g++-14 --clang clang++ --std-clang /path/to/clang-23/bin/clang++
 ```
 
-## Sem regressão nos casos existentes (mediana, ms)
+### Existing cases (median, ms)
 
-| Caso | antes | agora |
-|---|---:|---:|
-| g++-14 source hit | 2,70 | 2,68 |
-| g++-14 strict hit | 4,39 | 4,50 |
-| clang++ source hit | 2,56 | 2,83 |
-| 1000 scripts irmãos, source hit | 2,55 | 2,67 |
-| 1000 scripts irmãos, strict hit | 4,36 | 4,22 |
-| módulos g++-14 (`--source`), hit | 2,66 | 2,52 |
-| módulos clang++, script editado | 122,37 | 104,08 |
-| `import std`, hit | 2,60 | 2,75 |
-| `import std`, frio (módulo std construído) | 2245,95 | 2243,09 |
-| g++-14 source cold | 370,95 | 371,68 |
-| clang++ source cold | 518,19 | 540,19 |
+| Case | Before | After |
+| --- | ---: | ---: |
+| g++-14 source hit | 2.70 | 2.68 |
+| g++-14 strict hit | 4.39 | 4.50 |
+| clang++ source hit | 2.56 | 2.83 |
+| 1,000 sibling scripts, `source` hit | 2.55 | 2.67 |
+| 1,000 sibling scripts, `strict` hit | 4.36 | 4.22 |
+| g++-14 modules (`--source`), hit | 2.66 | 2.52 |
+| clang++ modules, edited script | 122.37 | 104.08 |
+| `import std`, hit | 2.60 | 2.75 |
+| `import std`, cold (`std` built) | 2245.95 | 2243.09 |
+| g++-14 source cold | 370.95 | 371.68 |
+| clang++ source cold | 518.19 | 540.19 |
 
-As diferenças nos hits (±0,3 ms) estão dentro do ruído das amostras
-intercaladas. Um hit direto não monta plano nem consulta módulos: são 0
-subprocessos e 0 buscas. O único custo novo é no frio do Clang, cerca de
-+20 ms (+4%): as sondagens de capacidades de módulos (compilar e importar um
-módulo de teste) rodam uma vez por toolchain e depois ficam guardadas com a
-identidade do compilador. No GCC elas cabem no tempo das outras sondagens
-paralelas.
+Hit differences were within 0.3 ms, consistent with interleaved sample
+variance. Direct hits performed zero searches and started zero
+subprocesses. On Clang, initial discovery added about 20 ms (4%) for
+probes that compile and import a test module. They run once per toolchain
+identity. On GCC, the probes fit within the time taken by parallel
+probing already underway.
 
-## Descoberta (mediana, ms; sem `--modules`, `--source` ou `--package`)
+### Discovery without explicit module, source, or package flags (median, ms)
 
-| Caso | g++-14 | clang++ | Subprocessos | Buscas / índices construídos / consultas ao pkg-config |
-|---|---:|---:|---|---|
-| módulo local, cadeia de 2, entre 1000 scripts irmãos, frio | 189,8 | 498,0 | 31 / 33 | 2 / 0 / 0 |
-| módulo local, hit | 2,01 | 2,53 | 0 | 0 / 0 / 0 |
-| módulo local, strict hit | 5,65 | 6,03 | 0 | 2 / 0 / 0 |
-| interface local editada | 58,2 | 148,0 | 2 / 3 | 1 / 0 / 0 |
-| módulo de pacote (pkg-config), hit | 2,57 | 2,68 | 0 | 0 / 0 / 0 |
-| módulo de pacote, strict hit | 8,53 | 8,79 | 0 | 1 / 0 / 0 |
-| módulo de pacote, script novo (BMI reutilizada) | 131,6 | 135,1 | 4 / 3 | 1 / 1 / 0 |
-| `modules find` (índice de pacotes reutilizado) | 8,73 | 9,14 | 0 | 1 / 1 / 0 |
-| auto-link `auto`, script novo com sqlite3 (link falha, acha o pacote, refaz) | 112,6 | 196,4 | 3 | — |
-| auto-link `auto`, edição com a dica | 56,9 | 95,7 | 1 | — |
-| `import std` + módulo local + pacote (Clang 23, libc++), frio | — | 2409 | 46 | 3 / 2 / 4 |
-| idem, edição do script | — | 410,5 | 2 | 3 / 0 / 0 |
-| idem, hit | — | 2,89 | 0 | 0 / 0 / 0 |
+| Case | g++-14 | clang++ | Subprocesses | Searches / indexes built / pkg-config queries |
+| --- | ---: | ---: | --- | --- |
+| Local module chain of two among 1,000 sibling scripts, cold | 189.8 | 498.0 | 31 / 33 | 2 / 0 / 0 |
+| Local module, hit | 2.01 | 2.53 | 0 | 0 / 0 / 0 |
+| Local module, `strict` hit | 5.65 | 6.03 | 0 | 2 / 0 / 0 |
+| Edited local interface | 58.2 | 148.0 | 2 / 3 | 1 / 0 / 0 |
+| Installed pkg-config module, hit | 2.57 | 2.68 | 0 | 0 / 0 / 0 |
+| Installed module, `strict` hit | 8.53 | 8.79 | 0 | 1 / 0 / 0 |
+| Installed module, new script (BMI reused) | 131.6 | 135.1 | 4 / 3 | 1 / 1 / 0 |
+| `modules find` (cached package index) | 8.73 | 9.14 | 0 | 1 / 1 / 0 |
+| Auto-link in `auto` mode, new sqlite3 script (link failure, package lookup, rebuild) | 112.6 | 196.4 | 3 | — |
+| Auto-link in `auto` mode, edited script with cached hint | 56.9 | 95.7 | 1 | — |
+| `import std` + local module + package (Clang 23, libc++), cold | — | 2409 | 46 | 3 / 2 / 4 |
+| Same, script edited | — | 410.5 | 2 | 3 / 0 / 0 |
+| Same, hit | — | 2.89 | 0 | 0 / 0 / 0 |
 
-Decisões medidas:
+- Pkg-config indexed only files advertising modules and made four
+  subprocess queries on the cold case. A new script using an installed
+  module pays for scanning, lookup (5 ms), its object, and linking. The
+  package BMI comes from the global store.
+- The script directory index was rebuilt when sample setup created a
+  subdirectory. Listing 1,000 entries for manifests took about 6 ms and
+  occurred during builds.
+- Strict hits validated the full receipt and repeated provider lookup
+  without subprocesses. Provider lookup took 0.03 ms for the local case
+  and 1.8 ms for the package case.
+- The initial auto-link build paid for a failed link before package lookup.
+  Its hint allowed the next GCC build to start with auto-link and finish
+  in 57 ms instead of 113 ms.
+- Cold samples clear the entire launcher cache. A separate benchmark
+  group keeps them from cooling caches for the cases that follow.
 
-- **Índice do pkg-config.** Ele é construído uma vez e depois validado por
-  `stat`. As 4 consultas ao `pkg-config` (só os `.pc` que declaram módulos)
-  acontecem apenas no frio. Um script novo que importa um módulo de pacote
-  paga a varredura, a busca (5 ms), a compilação do próprio objeto e o link;
-  a BMI do pacote vem do store global.
-- **Índice do diretório do script.** É o "1 índice construído" do script novo
-  e do `modules find`. Ele é refeito quando o diretório muda, o que no
-  benchmark acontece porque cada amostra cria subdiretórios. Listar 1000
-  entradas para achar `*.modules.json` custa cerca de 6 ms e só ocorre em
-  builds, nunca num hit.
-- **Strict hit.** Revalida o recibo com todos os insumos e refaz a busca de
-  provedores (0,03 ms para o local, 1,8 ms para o pacote), sem subprocessos.
-- **Auto-link preguiçoso.** Custa um link que falha antes de achar o pacote.
-  A dica deixada pelo build bem-sucedido faz a edição seguinte começar já com
-  auto-link (57 ms contra 113 ms no GCC).
-- **Cold no benchmark.** Um caso frio remove o cache inteiro a cada amostra.
-  Por isso fica num grupo próprio: na primeira medição, ele deixava frios os
-  casos seguintes do mesmo grupo.
+## AST extraction with a precompiled prefix — December 10, 2026
 
-# cxx_make_module: AST com prefixo pré-compilado — 10/12/2026
-
-A mesma máquina, com Clang 23.1.2 para o AST. `benchmarks/ast_pch_benchmark.py`
-roda 5 amostras e 1 aquecimento por variante; os resultados completos estão em
-`ast-pch-results.json`. As bibliotecas são as dos testes reais:
-
-- xlnt 1.7.0 (`5e903160`), instalado por `cxx_make_module --build-install` a
-  partir do checkout local, sem modificá-lo;
-- CppRequests `5786127` (com POCO e nlohmann/json), nas duas configurações do
-  teste real: os 7 headers com o prelude, e os mesmos com os 6
-  `--export-dependency` do módulo manual.
+The same machine used Clang 23.1.2 for AST extraction.
+`ast_pch_benchmark.py` ran five samples and one warmup per variant.
+xlnt 1.7.0 (`5e903160`) was installed from the local checkout with
+`--build-install`. CppRequests `5786127` used POCO and nlohmann/json,
+with the seven headers and prelude tested both with and without the six
+explicit dependency exports. [Raw data](ast-pch-results.json)
 
 ```sh
 g++-14 -O2 -std=c++23 -Iinclude -Isrc benchmarks/ast_dump_reader.cpp \
   build/libcxx_execute_lib.a -o build/ast_dump_reader
 python3 benchmarks/ast_pch_benchmark.py --tool build/cxx_make_module \
-  --reader build/ast_dump_reader --clang <clang 23> \
-  --xlnt <prefixo do xlnt> --cpprequests <prefixo do CppRequests>
+  --reader build/ast_dump_reader --clang /path/to/clang-23/bin/clang++ \
+  --xlnt /path/to/xlnt-prefix --cpprequests /path/to/cpprequests-prefix
 ```
 
-O mesmo Clang roda as variantes 1 a 4, e a saída vai por pipe para
-`ast_dump_reader`, que lê o dump com o leitor em streaming do gerador. O tempo
-do leitor é a CPU da sua thread, sem a espera pelo Clang. A PCH das variantes
-3 e 4 é construída a partir do prefixo que o `cxx_make_module` escolheu.
+All four variants used the same Clang. Output was piped into
+`ast_dump_reader`, which uses the generator's streaming parser. Reader
+CPU time excludes waiting for Clang. The generator selected the
+precompiled prefix for variants 3 and 4.
 
-**Equivalência.** O inventário é o conjunto de declarações do pacote em escopo
-de namespace, com todos os campos que a fachada lê exceto os ids (que são
-endereços). Em cada biblioteca, as variantes 1 a 4 dão o mesmo inventário, com
-o mesmo digest. A interface gerada é idêntica com e sem o prefixo, e
-`--ast-pch=verify` passa. No CppRequests com dependências, a comparação com o
-módulo manual continua com 168 nomes em comum e nenhuma diferença.
+The inventory contains package declarations in namespace scope and all
+facade input fields except address-based IDs. The four variants matched
+inventory digests and produced identical interfaces in each measured
+case. `--ast-pch=verify` passed, and the CppRequests comparison with
+explicit dependency exports still matched all 168 hand-written exports.
 
-## xlnt (14 de 14 headers externos pré-compilados)
+### xlnt (14 of 14 external headers precompiled)
 
-| Variante | JSON | Clang (mediana / p95) | Leitor (CPU) | RSS do Clang | Declarações do pacote |
-|---|---:|---:|---:|---:|---|
-| 1. AST completo | 824 MB | 2,41 / 2,42 s | 1,42 s | 178 MB | 417 (`e16bbcd9`) |
-| 2. `-skip-function-bodies` (antes) | 471 MB | 1,54 / 1,57 s | 0,90 s | 133 MB | 417 (`e16bbcd9`) |
-| 3. PCH | 36,9 MB | 0,51 / 0,52 s | 0,07 s | 138 MB | 417 (`e16bbcd9`) |
-| 4. PCH + skip | 30,7 MB | 0,49 / 0,49 s | 0,07 s | 135 MB | 417 (`e16bbcd9`) |
+| Variant | JSON | Clang (median / p95) | Reader CPU time | Clang RSS | Package declarations |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1. Full AST | 824 MB | 2.41 / 2.42 s | 1.42 s | 178 MB | 417 (`e16bbcd9`) |
+| 2. `-skip-function-bodies` (baseline) | 471 MB | 1.54 / 1.57 s | 0.90 s | 133 MB | 417 (`e16bbcd9`) |
+| 3. PCH | 36.9 MB | 0.51 / 0.52 s | 0.07 s | 138 MB | 417 (`e16bbcd9`) |
+| 4. PCH + skip | 30.7 MB | 0.49 / 0.49 s | 0.07 s | 135 MB | 417 (`e16bbcd9`) |
 
-Construir a PCH custa 0,64 s, gera 14 MB e usa 155 MB de RSS.
+Building the PCH took 0.64 s, produced 14 MB, and used 155 MB RSS.
 
-## CppRequests (18 de 18 headers externos pré-compilados)
+### CppRequests (18 of 18 external headers precompiled)
 
-| Variante | JSON | Clang (mediana / p95) | Leitor (CPU) | RSS do Clang | Declarações do pacote |
-|---|---:|---:|---:|---:|---|
-| 1. AST completo | 1848 MB | 4,92 / 5,03 s | 3,05 s | 256 MB | 201 (`d21ee775`) |
-| 2. `-skip-function-bodies` (antes) | 898 MB | 2,35 / 2,46 s | 1,50 s | 165 MB | 201 (`d21ee775`) |
-| 3. PCH | 23,6 MB | 0,79 / 0,81 s | 0,04 s | 191 MB | 201 (`d21ee775`) |
-| 4. PCH + skip | 4,5 MB | 0,62 / 0,63 s | 0,01 s | 175 MB | 201 (`d21ee775`) |
+| Variant | JSON | Clang (median / p95) | Reader CPU time | Clang RSS | Package declarations |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1. Full AST | 1848 MB | 4.92 / 5.03 s | 3.05 s | 256 MB | 201 (`d21ee775`) |
+| 2. `-skip-function-bodies` (baseline) | 898 MB | 2.35 / 2.46 s | 1.50 s | 165 MB | 201 (`d21ee775`) |
+| 3. PCH | 23.6 MB | 0.79 / 0.81 s | 0.04 s | 191 MB | 201 (`d21ee775`) |
+| 4. PCH + skip | 4.5 MB | 0.62 / 0.63 s | 0.01 s | 175 MB | 201 (`d21ee775`) |
 
-Construir a PCH custa 1,19 s, gera 25 MB e usa 229 MB de RSS.
+Building the PCH took 1.19 s, produced 25 MB, and used 229 MB RSS.
+With the six dependency exports, `nlohmann/json.hpp` and `curl.h` stayed
+in the dump and 16 of 18 headers entered the PCH. Variant 4 produced
+370 MB in 1.06 s. Variant 2 still produced 898 MB in 2.31 s.
 
-Com os 6 `--export-dependency`, `nlohmann/json.hpp` e `curl.h` ficam no dump,
-e 16 de 18 headers vão para a PCH. A variante 4 cai para 370 MB e 1,06 s; a
-variante 2 continua em 898 MB e 2,31 s.
+### End to end with validation disabled (median / p95)
 
-## Ponta a ponta (`cxx_make_module --no-validate`, mediana / p95)
+| Library | `--ast-pch=off` (baseline) | PCH built (first run) | PCH reused | Break-even |
+| --- | ---: | ---: | ---: | ---: |
+| xlnt | 1.60 / 1.60 s | 1.38 / 1.42 s | 0.60 / 0.61 s | First run |
+| CppRequests | 2.39 / 2.47 s | 2.07 / 2.12 s | 0.77 / 0.79 s | First run |
+| CppRequests with dependency exports and `--compare` | 4.69 / 4.73 s | 4.54 / 4.59 s | 3.58 / 3.68 s | First run |
 
-| Biblioteca | `--ast-pch=off` (antes) | PCH construída (1ª vez) | PCH reutilizada | Empate |
-|---|---:|---:|---:|---:|
-| xlnt | 1,60 / 1,60 s | 1,38 / 1,42 s | 0,60 / 0,61 s | 1ª execução |
-| CppRequests | 2,39 / 2,47 s | 2,07 / 2,12 s | 0,77 / 0,79 s | 1ª execução |
-| CppRequests com dependências e `--compare` | 4,69 / 4,73 s | 4,54 / 4,59 s | 3,58 / 3,68 s | 1ª execução |
+Amortized cost per run with a one-time PCH build:
 
-Custo amortizado por execução, com a PCH construída uma vez:
+| Runs | 1 | 2 | 5 | 10 |
+| --- | ---: | ---: | ---: | ---: |
+| xlnt | 1.38 s | 0.99 s | 0.75 s | 0.68 s |
+| CppRequests | 2.07 s | 1.42 s | 1.03 s | 0.90 s |
 
-| Execuções | 1 | 2 | 5 | 10 |
-|---|---:|---:|---:|---:|
-| xlnt | 1,38 s | 0,99 s | 0,75 s | 0,68 s |
-| CppRequests | 2,07 s | 1,42 s | 1,03 s | 0,90 s |
+With a reused PCH, xlnt took 90 ms for preprocessing analysis, 86 ms
+for the second token comparison pass in parallel with dumping, 1 ms to
+validate the PCH manifest, and 450 ms to dump the AST. CppRequests took
+115, 115, 1, and 591 ms respectively. Peak RSS matched the earlier
+135 MB and 175 MB figures for the AST pass, with PCH construction
+peaking at 155 MB and 229 MB on first use.
 
-Com a PCH reutilizada, o tempo se divide assim. No xlnt: pré-processamento
-para a análise, 90 ms; segunda passagem da prova, 86 ms (em paralelo com o
-dump); validação da PCH pelo manifesto, 1 ms; dump, 450 ms. No CppRequests:
-115, 115, 1 e 591 ms. O RSS máximo fica igual ao de antes (135 e 175 MB),
-mais o da construção da PCH quando ela acontece (155 e 229 MB).
+### Measured decisions
 
-## Decisões medidas
+- A smaller AST already saved time on the first run after counting PCH
+  construction. `auto` became the default based on matching inventories,
+  matching facades, `verify`, references to hand-written interfaces, and
+  passing regression tests on the measured cases.
+- A heuristic initially rejected external headers that read any prior
+  package-context macro. It moved only six of fourteen xlnt headers
+  because GCC 14's `<cstring>` rereads `<bits/version.h>` and redefines
+  `__glibcxx_want_*` without changing the preprocessed output. Per-file
+  token comparison costs another preprocessor pass (86–115 ms) and
+  allowed fourteen of fourteen headers to move.
+- Individual headers can remain in place while later headers move into
+  the PCH. For the CppRequests dependency-export variant, comparison of
+  the resulting order allowed sixteen of eighteen headers instead of
+  fourteen.
+- Finding dependency headers by source text avoided constructing a
+  second PCH for the first run, cutting the dependency-export case from
+  7.37 s to 4.54 s. Filtered dumping remains available for macro-generated
+  names.
+- Per-file token comparison does not account for all consequences of
+  visibility changes. A non-dependent call in a declaration can see a
+  larger overload set when an external header moves ahead of it.
+  `--ast-pch=verify` compares generated results and found no differences
+  in the measured cases. See the [generation guide](../docs/module-generation.md#ast-extraction-with-a-precompiled-prefix)
+  for the scope of this comparison.
 
-- **Ganho na primeira execução.** Mesmo pagando a construção da PCH, a
-  primeira execução já é mais rápida, porque o dump completo custa mais que
-  construir a PCH e fazer o dump reduzido. Por isso `auto` é o padrão: há
-  evidência de preservação semântica (inventário, interface, `verify`,
-  comparação com o módulo manual, testes de regressão) e ganho em todos os
-  casos.
-- **Prova por tokens, não por heurística.** A primeira versão rejeitava todo
-  header externo que lesse uma macro definida antes pelo contexto do pacote.
-  No xlnt, ela parou em 6 de 14: o `<cstring>` do GCC 14 relê o
-  `<bits/version.h>` fora do include guard e redefine as macros
-  `__glibcxx_want_*`, sem efeito líquido. Comparar os tokens pré-processados
-  da unidade reordenada com os da original é exato e custa uma passagem do
-  pré-processador (86 a 115 ms). Com isso, 14 de 14 headers vão para a PCH.
-- **Prefixo não contíguo.** Um header que não pode mudar de lugar (uma
-  dependência reexportada, uma configuração por macro) fica onde está, e os
-  seguintes ainda podem ir para a PCH. A prova cobre a ordem resultante. No
-  CppRequests com dependências, isso dá 16 de 18 em vez de 14.
-- **Localização de dependências.** Achar os headers pelo texto evita uma
-  segunda PCH na primeira execução: o caso com dependências caiu de 7,37 s
-  para 4,54 s. O dump filtrado através da PCH continua como recurso para
-  nomes formados por macro.
-- **O que a prova não cobre.** Com a PCH, o código do pacote que vem antes de
-  um include externo passa a ver as declarações desse header. Isso afeta
-  apenas uma chamada não dependente, no tipo de uma declaração, cujo conjunto
-  de overloads o header estende. `--ast-pch=verify` compara os resultados, e
-  os casos medidos não mostram diferença.
+## Reproducing the benchmarks
+
+Run from the repository root with a Release build, the measured
+compilers, and `cxx_execute` on `PATH`. Avoid concurrent builds and tests.
+The default harness uses three warmups and twenty samples and saves
+samples, medians, p95, versions, commands, and sizes as JSON.
+
+```sh
+cxx_execute benchmarks/benchmark.cpp build/cxx_execute --profiles base
+cxx_execute benchmarks/benchmark.cpp build/cxx_execute \
+  --profiles O2,pipe,lld --scenarios no_pch,prepared_pch \
+  --output /tmp/flags-results.json
+```
+
+The scripting harness generates an isolated script, directories with up
+to 1,000 sibling scripts or 100,000 irrelevant directories, a repository
+fixture, shared-module scripts, and an `import std` case in temporary
+directories. A sample measures a full invocation. Per-sample
+`--timings` and a separate `--metrics` run go into the report. With
+`--baseline`, each launcher gets its own cache, sample order alternates,
+and a new edit happens once before both launchers run.
+
+```sh
+cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
+  --samples 10 --baseline /path/to/baseline/cxx_execute \
+  --std-clang /path/to/clang++ --output /tmp/scripting-results.json
+```

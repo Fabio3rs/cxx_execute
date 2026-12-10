@@ -1,50 +1,48 @@
-# Descoberta automática de módulos e dependências
+# Automatic module and dependency discovery
 
-Com a toolchain escolhida uma vez (por exemplo, Clang com libc++ na
-configuração global), um script como este roda com `chmod +x teste.cpp;
-./teste.cpp`, sem `--modules`, `--source`, `--package`, flags de include ou de
-link e sem caminhos de BMI:
+With the toolchain configured once, a script can import a standard-library
+module, an interface beside the script, and modules from installed packages.
+With a compatible Clang/libc++ toolchain and the corresponding providers
+installed, save this as `example.cpp`, mark it executable, and run
+`./example.cpp`.
 
 ```cpp
 #!/usr/bin/env -S cxx_execute
 import std;
-import database;     // database.cppm ao lado do script
-import cpprequests;  // pacote instalado com metadados de módulo
-import httplib;      // o módulo não tem o nome do pacote (cpp-httplib)
-#include <sqlite3.h> // ligado por auto_link = auto
+import database;     // database.cppm beside the script
+import cpprequests;  // Installed package with module metadata
+import httplib;      // Module supplied by the cpp-httplib package
+#include <sqlite3.h> // Linked by auto_link = auto when used
+
+int main() {}
 ```
 
-O launcher orquestra e não analisa C++. Quem diz o que um script importa é o
-scanner do compilador (P1689 no GCC, `clang-scan-deps` no Clang). Quem diz
-onde está cada módulo são os metadados instalados (pkg-config, manifestos,
-convenção de nomes) e os caminhos configurados. Quem lê as interfaces é o
-compilador, com a busca nativa dele. O launcher não varre diretórios
-recursivamente, não compila os `.cpp` de uma pasta, não chama o CMake por
-script, não baixa nem instala nada e nunca troca o compilador, a biblioteca
-padrão ou a ABI.
+The compiler's scanner supplies the imports, using P1689 on GCC or
+`clang-scan-deps` on Clang. The launcher finds providers through configured
+paths, naming conventions, and installed metadata. The compiler reads the
+interfaces using its native search rules. Discovery uses targeted lookups
+and the selected toolchain and ABI.
 
-## Como um `import` é resolvido
+## Import resolution
 
-1. A varredura do script (com cache) lista os módulos importados.
-2. Para cada módulo sem provedor entre as unidades do programa, o resolvedor
-   procura um provedor, na ordem da seção seguinte. O primeiro nível que tem
-   um provedor ganha; os de nível menor ficam como "shadowed" (aparecem em
-   `modules find`).
-3. As interfaces encontradas, as unidades de implementação delas e os pacotes
-   que exigem entram no programa. Tudo o que foi acrescentado é varrido, e os
-   imports novos são resolvidos do mesmo jeito. Isso se repete até nada mudar.
-   Não há limite de profundidade: a parada vem de conjuntos de visitados e da
-   detecção de estado repetido.
-4. Uma interface achada pelo nome do arquivo precisa declarar o módulo:
-   `other.cppm` com `export module something_else;` é rejeitada, com a
-   declaração no diagnóstico, e a busca continua abaixo dela. Um arquivo
-   apontado por metadados de pacote que declara outro módulo é erro do pacote.
-5. O grafo é validado (provedores duplicados, ciclos, partições), ordenado e
-   construído como sempre: BMIs no store, compilação paralela, link e
-   execução.
+1. The cached scan identifies imported modules.
+2. For each import without a provider among the program's translation units,
+   the resolver searches the levels below. The first level that supplies a
+   provider wins. `modules find` reports lower-priority providers as shadowed.
+3. The launcher adds the interfaces, their implementation units, and their
+   required packages to the build. It scans the added units and resolves
+   further imports until the graph stops changing. Visited sets and
+   repeated-state detection terminate the search at any depth.
+4. An interface found by filename must declare the requested module. For
+   example, `other.cppm` containing `export module something_else;` is
+   rejected and the search continues. A declaration mismatch in an
+   interface named by package metadata is a package error.
+5. The launcher checks for duplicate providers, cycles, and invalid
+   partitions, then builds BMIs and objects in dependency order, links, and
+   runs the result.
 
-Um import sem provedor é um erro que lista o que foi consultado e o que foi
-rejeitado:
+A missing provider produces a diagnostic listing searched locations and
+rejected candidates.
 
 ```text
 cxx_execute: modules cannot be built:
@@ -58,58 +56,53 @@ cxx_execute: modules cannot be built:
   hint: put the interface beside the script (<name>.cppm), ...
 ```
 
-## Caminho de busca (precedência)
+## Search order
 
-| Ordem | Origem | Rótulo | Tipo |
+| Order | Source | Label | Kind |
 |---|---|---|---|
-| 1 | diretório do script (sem script, o diretório atual) | `script` | projeto |
-| 2 | `--module-path DIR` (repetível, na ordem dada) | `cli` | projeto |
-| 3 | `CXX_MODULE_PATH` (separado por `:`) | `env` | projeto |
-| 4 | `module_paths = [...]` no `script.cpp.cxx.conf` (relativo a ele) | `script-config` | projeto |
-| 5 | `module_paths = [...]` no `.cxx.conf` do diretório do script (sem script, do diretório atual; relativo a ele) | `directory-config` | projeto |
-| 6 | `module_paths = [...]` na configuração global (relativo a ela) | `config` | projeto |
-| 7 | `$XDG_DATA_HOME/cxx/modules` | `default` | instalado |
-| 8 | registro do `cxx_make_module` (`$XDG_DATA_HOME/cxx_execute/packages/*`) | `registry` | instalado |
-| 9 | `$XDG_DATA_DIRS/cxx/modules` (padrão `/usr/local/share:/usr/share`) | `default` | instalado |
-| 10 | pacotes pkg-config que declaram módulos | `pkg-config` | instalado |
-| 11 | manifestos nos diretórios de biblioteca da toolchain | `toolchain` | instalado |
-| 12 | BMIs pré-compiladas (`<nome>.pcm`, `<nome>.gcm`) nos diretórios acima | `prebuilt` | conforme o diretório |
+| 1 | Script directory, or current directory if no script is selected | `script` | Project |
+| 2 | Repeated `--module-path DIR` options, in order | `cli` | Project |
+| 3 | Colon-separated `CXX_MODULE_PATH` | `env` | Project |
+| 4 | `module_paths = [...]` in `script.cpp.cxx.conf` | `script-config` | Project |
+| 5 | `module_paths = [...]` in `.cxx.conf` beside the script, or in the current directory if no script is selected | `directory-config` | Project |
+| 6 | `module_paths = [...]` in global configuration | `config` | Project |
+| 7 | `$XDG_DATA_HOME/cxx/modules` | `default` | Installed |
+| 8 | `cxx_make_module` registry at `$XDG_DATA_HOME/cxx_execute/packages/*` | `registry` | Installed |
+| 9 | `cxx/modules` under each `$XDG_DATA_DIRS` directory, defaulting to `/usr/local/share:/usr/share` | `default` | Installed |
+| 10 | pkg-config packages that advertise modules | `pkg-config` | Installed |
+| 11 | Manifests in the toolchain's library directories | `toolchain` | Installed |
+| 12 | Prebuilt `<name>.pcm` or `<name>.gcm` in the directories above | `prebuilt` | Depends on directory |
 
-- **Defaults:** `--no-default-module-paths` (ou `default_module_paths = false`)
-  remove os níveis 6 a 8.
-- **`std` e `std.*`:** vêm só da toolchain (manifesto da libc++). Nenhum
-  diretório os sobrepõe.
-- **Caminhos:** relativos são resolvidos contra quem os declarou (CLI e
-  ambiente contra o diretório atual, configurações contra o arquivo).
-  Duplicatas são removidas pelo caminho canônico, mantendo a primeira
-  ocorrência. Diretórios ausentes não são erro: ficam em `modules paths` como
-  `missing` e são observados, de modo que criá-los depois é percebido. Links
-  simbólicos são seguidos.
-- **Ambiguidade:** dentro de um diretório, um arquivo com o nome do módulo
-  ganha dos manifestos. Entre pacotes pkg-config, vários pacotes que apontam a
-  mesma interface (mesmo caminho canônico) são um só provedor. Interfaces
-  diferentes para o mesmo módulo são erro (`ambiguous: several installed
-  packages provide X`), resolvido com `--package=<pacote>` (ou `packages =
-  [...]`).
-- **Confiança:** interfaces e manifestos de diretórios graváveis por todos, ou
-  de outro dono que não o usuário nem o root, são rejeitados com o motivo.
-  Arquivos graváveis pelo grupo são aceitos. Os arquivos da toolchain (o
-  manifesto da libc++) seguem a regra mais estrita de antes. Conteúdo de
-  manifesto nunca é executado: só são lidos caminhos, nomes e as opções
-  `-I`/`-isystem`/`-D`.
+- `--no-default-module-paths` or `default_module_paths = false` removes
+  the default XDG paths and the registry (levels 7–9).
+- `std` and `std.*` come exclusively from the toolchain's libc++ manifest.
+- Relative CLI and environment paths resolve against the current directory.
+  Paths from configuration files resolve against their file's directory.
+  Canonical paths are deduplicated in first-seen order and symlinks are
+  followed. `modules paths` marks missing directories as `missing`. The
+  resolver records their absence so it can detect their later creation.
+- Within a directory, a matching interface filename takes precedence over
+  manifests. Multiple packages naming the same canonical interface count
+  as one provider. If packages name different interfaces for the same
+  module, select the desired package with `--package=<package>` or
+  `packages = [...]`.
+- Discovery rejects interfaces and manifests from world-writable
+  directories or owners other than the current user and root. Group-writable
+  files are accepted. The libc++ toolchain manifest follows stricter
+  ownership and permission checks. Manifests supply paths, names, and
+  `-I`, `-isystem`, and `-D` options.
 
-### Busca dentro de um diretório
+### Lookup within a directory
 
-Para `import a.b;`, o diretório é consultado por nome, sem listagem. Os
-candidatos são `a.b.cppm`, `a.b.ccm`, `a.b.cxxm`, `a.b.c++m`, `a.b.ixx` e
-`a.b.mpp`. Uma partição `a:p` corresponde a `a-p.<ext>` e é procurada
-primeiro no diretório de quem a importa. Milhares de scripts num diretório
-não custam nada: o launcher não lê os outros arquivos, e um `.cpp` com o nome
-do módulo nunca vira unidade.
+For `import a.b;`, the resolver probes `a.b.cppm`, `a.b.ccm`,
+`a.b.cxxm`, `a.b.c++m`, `a.b.ixx`, and `a.b.mpp`. For a partition
+`a:p`, it looks for `a-p.<ext>` starting in the importing unit's
+directory. These filename probes require no directory listing. The resolver
+does not add a matching ordinary `.cpp` file to the build.
 
-Quando o nome do módulo não é o nome do arquivo, ou quando há unidades de
-implementação, um manifesto `*.modules.json` no diretório os declara. O
-formato é o da libc++:
+A `*.modules.json` manifest maps module names to interface files with
+different names and declares implementation units. It uses the libc++
+manifest format.
 
 ```json
 {
@@ -126,53 +119,51 @@ formato é o da libc++:
 }
 ```
 
-- **Caminhos:** são relativos ao manifesto.
-- **`is-interface: false`:** são unidades de implementação do módulo.
-- **`local-arguments`:** `include-directories`, `system-include-directories`
-  e `definitions` valem só para a interface.
-- **Extensões de fornecedor:** objetos `_<fornecedor>` (como `_cpprequests` e
-  `_cxx_execute`) podem trazer `"pkg-config"`, o pacote que dá as flags e as
-  bibliotecas, e `"imports"`, informativo. O scanner sempre confirma as
-  dependências reais.
+- Paths resolve relative to the manifest.
+- `is-interface: false` marks a module implementation unit.
+- The `local-arguments` entries `include-directories`,
+  `system-include-directories`, and `definitions` apply to the interface.
+- Vendor-extension objects such as `_cpprequests` and `_cxx_execute` can
+  supply a `"pkg-config"` package name and informational `"imports"`.
+  The compiler scanner confirms the actual dependencies.
 
-Os índices desses diretórios ficam no cache (artefatos `module-index`) e são
-validados pelo `DirRecord` do diretório e pelo `FileRecord` de cada
-manifesto.
+The cache stores directory indexes as `module-index` artifacts. Validation
+uses the directory's `DirRecord` and each manifest's `FileRecord`.
 
-## Pacotes pkg-config (guia do produtor)
+## Publishing modules through pkg-config
 
-Um pacote declara seus módulos com variáveis no `.pc`. É a mesma convenção do
-cpprequests:
+Advertise the modules in the package's `.pc` file. CppRequests uses this
+convention.
 
 ```ini
 prefix=${pcfiledir}/../..
-cxx_modules_manifest=${libdir}/cpprequests.modules.json   # opcional
+cxx_modules_manifest=${libdir}/cpprequests.modules.json
 cxx_module_dir=${prefix}/share/cpprequests/modules
 cxx_modules=cpprequests
 cxx_module_cpprequests=${cxx_module_dir}/cpprequests.cppm
 ```
 
-- **`cxx_modules`:** os módulos que o pacote fornece, separados por espaço.
-- **`cxx_module_<nome>`:** a interface. O nome tem `.` e `:` trocados por
-  `_`: `cxx_module_cpprequests_poco` para `cpprequests.poco`.
-- **`cxx_modules_manifest`:** um manifesto no formato acima. Traz flags da
-  interface, unidades de implementação e módulos extras, e cada módulo pode
-  nomear o próprio pacote. É o caso de `cpprequests.poco` no manifesto do
-  `cpprequests`, que aponta `cpprequests-poco`.
-- **`${pcfiledir}`:** torna o pacote relocável. O índice resolve as variáveis
-  com o próprio `pkg-config`.
+- `cxx_modules` lists the provided names separated by spaces.
+- `cxx_module_<name>` points to the interface. Replace `.` and `:` in
+  the name with `_`, as in `cxx_module_cpprequests_poco`.
+- `cxx_modules_manifest` points to a manifest with interface flags,
+  implementation units, and additional modules. An entry may name its own
+  package. The `cpprequests.poco` entry in the CppRequests manifest, for
+  example, names `cpprequests-poco`.
+- `${pcfiledir}` keeps the package relocatable. The index uses pkg-config
+  to expand variables.
 
-O módulo não precisa ter o nome do pacote: `httplib` vem de `cpp-httplib.pc`
-e `cpprequests.poco` de `cpprequests-poco.pc`. A ligação vem só dos metadados,
-nunca do nome. As flags e as bibliotecas são as de consumidor do pacote
-(`--cflags`/`--libs`, com `Requires`; `Requires.private` e `Libs.private`
-com `--static`). Um pacote que distribui o objeto da própria interface (como
-`libcpprequests-modules.a`) não deve colocá-lo em `Libs`: o launcher compila a
-interface e ligar os dois define o inicializador do módulo duas vezes.
+The metadata links modules to packages: `httplib` comes from
+`cpp-httplib.pc` and `cpprequests.poco` from `cpprequests-poco.pc`. The
+launcher reads consumer flags through `--cflags` and `--libs`, including
+`Requires` and, with `--static`, `Requires.private` and `Libs.private`.
+Exclude precompiled interface objects such as `libcpprequests-modules.a`
+from `Libs` because the launcher builds the interface and linking both
+would define its initializer twice.
 
-Um adaptador para uma biblioteca que já distribui a interface, mas não os
-metadados, é só um `.pc`. O teste real usa este para o cpp-httplib, cuja
-interface vem do próprio `generate_module.py`:
+A library shipping an interface can supply metadata through a `.pc`
+adapter. The integration test uses this adapter for the cpp-httplib
+interface produced by its own `generate_module.py`.
 
 ```ini
 prefix=${pcfiledir}/../..
@@ -186,93 +177,80 @@ Cflags: -I${includedir} -DCPPHTTPLIB_OPENSSL_SUPPORT
 Libs: -pthread
 ```
 
-Para uma biblioteca sem interface nenhuma (o dotenv-cpp, por exemplo),
-`cxx_make_module <prefixo> --publish` gera uma fachada no registro, que já
-está no caminho de busca. Depois disso, `import dotenv;` funciona sem flags.
+For a library without an interface, such as dotenv-cpp, publish a facade
+with `cxx_make_module <prefix> --publish`. The registry is on the search
+path and can then supply `import dotenv;`.
 
-Onde o pkg-config procura:
+The resolver searches `PKG_CONFIG_PATH` first. `PKG_CONFIG_LIBDIR` replaces
+the default `pc_path` when set, as in a cross-build or sysroot.
+Pkg-config applies `PKG_CONFIG_SYSROOT_DIR`. The first `.pc` for each package
+name wins. Only files declaring `cxx_modules=` or `cxx_modules_manifest=`
+are expanded in parallel by pkg-config. The persistent index tracks the
+pkg-config binary, search directories, and each file record, so even an
+in-place edit to a `.pc` file invalidates the index. Its key includes the
+`PKG_CONFIG_*` variables. Module discovery does not use dpkg.
 
-- **Ordem:** os diretórios de `PKG_CONFIG_PATH` vêm primeiro.
-- **`PKG_CONFIG_LIBDIR`:** quando definido, substitui o caminho padrão do
-  `pkg-config` (`pc_path`), como no próprio pkg-config. É o caso de sysroots e
-  de builds cruzados. `PKG_CONFIG_SYSROOT_DIR` é aplicado pelo `pkg-config`.
-- **Primeiro `.pc` ganha:** o primeiro `.pc` de cada nome é o que vale.
-- **Sem subprocesso por `.pc`:** só os `.pc` cujo texto declara `cxx_modules=`
-  ou `cxx_modules_manifest=` são expandidos pelo `pkg-config`, em paralelo. O
-  resultado fica num índice persistente.
-- **Validade do índice:** o índice é validado pelo binário do `pkg-config`,
-  pelos diretórios e pelo `FileRecord` de cada `.pc`. Um `.pc` alterado sem
-  mudar o mtime do diretório é percebido, e as variáveis `PKG_CONFIG_*` entram
-  na chave.
-- **dpkg:** não é usado para achar módulos.
+## Project and installed interfaces
 
-## Projeto ou instalado
+Project interfaces use the program's flags, including its script-directory
+`-iquote`. The direct-hit receipt records their file metadata and missing
+higher-priority candidates. In `source` mode, an edit to a project interface
+or a newly added `pick.cppm` that shadows it can invalidate the receipt
+without consulting packages or listing directories.
 
-- **Projeto:** interfaces do diretório do script e dos caminhos configurados
-  pelo usuário (níveis 1 a 5) são fontes do projeto. São compiladas com as
-  flags do programa (incluindo o `-iquote` do diretório do script). O recibo
-  do hit direto guarda os `FileRecord` delas e os candidatos ausentes de maior
-  precedência. Assim, no modo `source`, editar a interface, ou criar um
-  `pick.cppm` ao lado do script que passe a sombrear outro, é percebido sem
-  consultar pacotes nem diretórios.
-- **Instalado:** interfaces instaladas (níveis 6 a 10) são compiladas como
-  pacotes, com as flags base da toolchain, as flags dos próprios pacotes, as
-  flags "de linguagem" globais (`-pthread`, por exemplo) e as do manifesto.
-  Não entram as flags do script nem os `-I`/`-D` de outros pacotes. Ficam no
-  store global, então a BMI de `cpprequests` construída para um script é
-  reutilizada por todos os outros com a mesma toolchain e as mesmas flags. Os
-  headers delas são tratados como de sistema para os riscos de
-  pré-processamento (um `__has_include` num header do dotenv não torna o
-  programa não-cacheável). Avisos do compilador nelas são da biblioteca e só
-  aparecem com `--verbose`.
+Installed interfaces use the toolchain's base flags, the package's flags,
+global language flags such as `-pthread`, and manifest arguments. This
+excludes script-specific flags and other packages' `-I` or `-D`. The
+global store shares their BMIs across scripts with compatible toolchains
+and flags. Their headers count as system headers for preprocessing hazards.
+For example, an `__has_include` in an installed dotenv header does not
+disable executable caching by itself. `--verbose` shows compiler warnings
+from installed interfaces.
 
-## Contratos do cache
+## Cache behavior
 
-| Modo | O que um hit valida |
+| Mode | Validation on a hit |
 |---|---|
-| `exists` | nada (o binário existe) |
-| `source` (padrão) | o script, as unidades e os headers do projeto, as interfaces de projeto descobertas e os candidatos ausentes de maior precedência; não consulta pacotes, índices nem diretórios instalados |
-| `strict` | tudo: toolchain, headers de sistema, pacotes, interfaces instaladas, BMIs pré-compiladas |
-| `off` | sempre compila |
+| `exists` | The cached binary is available |
+| `source` (default) | Script, project translation units and headers, discovered project interfaces, and missing higher-priority project candidates |
+| `strict` | Project inputs, toolchain, system headers, packages, installed interfaces, and prebuilt BMIs |
+| `off` | Builds every time |
 
-No modo `source`, mudar um pacote instalado (um `.pc`, uma interface em
-`/usr/share`) só é percebido pelo próximo build (`--rebuild`, uma edição do
-script) ou no modo `strict`. É o mesmo contrato dos headers de sistema.
+In `source` mode, use `--rebuild` or `--cache=strict` to see a change to
+an installed interface or its `.pc` file immediately. A build triggered
+by a script edit also sees those changes.
 
-A identidade de cada BMI e de cada objeto inclui a toolchain, as flags
-efetivas da unidade, a biblioteca padrão e os digests das BMIs do fecho
-transitivo. A identidade do programa inclui as políticas, o caminho de busca
-ordenado quando configurado, os pacotes e as interfaces. Nada disso inclui o
-caminho do script para interfaces instaladas.
+Each BMI and object identity includes the toolchain, effective unit flags,
+standard library, and the digests of transitively imported BMIs. The program
+identity includes the policies, the configured search order, the packages,
+and the interfaces. Installed interfaces are shareable across script paths.
 
-## Integração com os compiladores
+## Compiler integration
 
-`cxx_execute modules capabilities` mostra o que foi sondado. As sondagens são
-reais (compilam e importam um módulo de teste) e ficam no cache junto com a
-identidade do compilador:
+`cxx_execute modules capabilities` reports probes that compile and import
+a test module. The launcher caches the results with the compiler identity.
 
-| Capacidade | Como é usada |
+| Capability | Use |
 |---|---|
-| `explicit_module_mapping` (Clang `-fmodule-file=M=P`) | toda interface construída do fonte |
-| `prebuilt_module_paths` (Clang `-fprebuilt-module-path`) | BMIs pré-compiladas sem fonte |
-| `module_mapper` (GCC `-fmodule-mapper`) | um mapper por unidade, com as BMIs do store e as pré-compiladas |
-| `modules_driver` (Clang `-fmodules-driver`) | só sondado: o launcher mantém seus próprios artefatos persistentes e paralelos, que o driver não reaproveita entre scripts |
-| `reduced_bmi` | `-fmodules-reduced-bmi` nas interfaces |
-| `standard_library_manifest` | `import std` com a libc++ |
+| `explicit_module_mapping` (Clang `-fmodule-file=M=P`) | Interfaces built from source |
+| `prebuilt_module_paths` (Clang `-fprebuilt-module-path`) | Prebuilt BMIs without source |
+| `module_mapper` (GCC `-fmodule-mapper`) | A mapper per unit with stored and prebuilt BMIs |
+| `modules_driver` (Clang `-fmodules-driver`) | Probe only. The launcher manages persistent artifacts and parallel builds itself |
+| `reduced_bmi` | `-fmodules-reduced-bmi` for interface builds |
+| `standard_library_manifest` | `import std` with libc++ |
 
-Flags `-fmodule*` passadas pelo usuário (`--cxxflag`) são opacas: o programa
-deixa de ser cacheável, como antes. As geradas pelo launcher não têm esse
-efeito.
+User-supplied `-fmodule*` options passed through `--cxxflag` disable
+persistent executable caching. Launcher-generated options participate in
+the managed cache.
 
-## BMIs pré-compiladas e ABI
+## Prebuilt BMIs and ABI
 
-O launcher prefere sempre construir a partir da interface instalada: uma BMI
-pertence a um build específico do compilador e às opções de linguagem dele.
-Uma `.pcm`/`.gcm` só é usada quando o módulo não tem fonte em lugar nenhum.
-Antes do uso, uma sondagem importa a BMI com o compilador e as flags do
-programa. O resultado fica guardado por toolchain, flags e digest da BMI.
-Uma BMI de outro Clang ou um arquivo corrompido é rejeitado com o motivo do
-compilador, e a busca continua:
+A BMI depends on the compiler build and language options. The launcher
+prefers an installed source interface and tries a prebuilt `.pcm` or
+`.gcm` only when it finds no source. It probes the import with the selected
+compiler and program flags, then caches the result by toolchain, flags,
+and BMI digest. An incompatible or corrupt BMI is rejected with the
+compiler's diagnostic and the search continues.
 
 ```text
 rejected: pre/answer.pcm: this compiler cannot import it (built by another
@@ -280,70 +258,56 @@ compiler or with other options): ... module file 'pre/answer.pcm' uses a newer
 format that cannot be read
 ```
 
-As bibliotecas de uma BMI pré-compilada vêm dos metadados ou do usuário
-(`--ldflag`). A libc++ e a libstdc++ não são compatíveis em ABI. Um pacote
-compilado com uma não pode ser ligado a um programa que usa a outra, e o
-launcher não tem como saber com qual o pacote foi feito. Use prefixos
-separados (os testes reais usam `cpprequests` e `cpprequests-libcxx`). Um
-programa ligado à libc++ de uma toolchain privada recebe um rpath para o
-diretório dela, senão carregaria a libc++ mais antiga do sistema.
+Supply libraries for a prebuilt BMI through metadata or `--ldflag`.
+Libc++ and libstdc++ have incompatible ABIs. Keep separate installation
+prefixes for each variant, as the integration tests do with `cpprequests`
+and `cpprequests-libcxx`. Metadata does not identify the standard library
+used to build a binary package. The launcher adds an rpath for the libc++
+directory of a private toolchain so the program loads the corresponding
+library at runtime.
 
-## auto_link
+## Auto-link policy
 
-| Valor | Efeito |
+| Value | Effect |
 |---|---|
-| `auto` (padrão) | o build tenta sem procurar pacotes; se falha com símbolos indefinidos ou header ausente, liga o auto-link, resolve os pacotes dos headers incluídos e refaz o build só se achou algum pacote; deixa uma dica para o próximo build já começar com auto-link |
-| `on` (`--auto-link`, `auto_link = true`) | sempre resolve os pacotes dos headers |
-| `off` (`--no-auto-link`, `--auto-link=off`) | nunca acrescenta bibliotecas: um módulo que exige um pacote não selecionado é recusado, com a sugestão de `--package` |
+| `auto` (default) | Builds with selected packages first. On an undefined symbol or missing header, resolves packages and rebuilds if it finds one. Later builds remember to start with auto-link |
+| `on` (`--auto-link` or `auto_link = true`) | Resolves packages for included headers up front |
+| `off` (`--no-auto-link` or `--auto-link=off`) | Adds no libraries implicitly. A module requiring an unselected package reports a `--package` hint |
 
-As marcas de falha não dependem do idioma: `undefined reference` e `undefined
-symbol`, e também `linker command failed` (Clang) e `collect2` (GCC), que não
-são traduzidos, e a linha `| #include` que o GCC ecoa. Um falso positivo
-custa uma consulta de pacotes. Se ela não acha nada, o erro original aparece,
-com uma nota. Um header de vários `.pc` (`openssl/sha.h` em `openssl`,
-`libssl` e `libcrypto`) é relatado como ambíguo, nunca escolhido por
-adivinhação.
+Failure signals include `undefined reference`, `undefined symbol`,
+`linker command failed` from Clang, `collect2` from GCC, and GCC's echoed
+`| #include` line. The latter signals also work for localized diagnostics.
+A false positive costs a package query. If it finds nothing, the original
+error appears with a note. A header claimed by multiple packages, such as
+`openssl/sha.h` in `openssl`, `libssl`, and `libcrypto`, is reported as
+ambiguous.
 
-## Diagnóstico
+## Diagnostics
 
 ```sh
-cxx_execute modules paths                # caminho de busca, pkg-config, toolchain
-cxx_execute modules capabilities         # o que o compilador suporta
-cxx_execute modules find cpprequests     # provedor, sombreados, rejeitados, flags
-cxx_execute --format=json modules find X # o mesmo em JSON
-cxx_execute modules list                 # tudo o que os índices conhecem
-cxx_execute modules refresh              # descarta os índices
-cxx_execute --script s.cpp modules find database  # como o script s.cpp veria
+cxx_execute modules paths                # Search paths, pkg-config, and toolchain
+cxx_execute modules capabilities         # Detected compiler support
+cxx_execute modules find cpprequests      # Provider, alternatives, rejections, and flags
+cxx_execute --format=json modules find X  # JSON output
+cxx_execute modules list                 # Indexed modules
+cxx_execute modules refresh              # Discard indexes
+cxx_execute --script s.cpp modules find database  # Resolve as seen by s.cpp
 ```
 
-Outras ferramentas:
+Use `--verbose` to print chosen providers, rejections, and the build plan.
+`--timings` reports `Module providers: N ms`. `--metrics` adds counts of
+searches, index builds, and pkg-config queries.
 
-- **`--verbose`:** mostra `Module X: <origem>` para cada provedor escolhido,
-  as rejeições e o plano.
-- **`--timings`:** mostra `Module providers: N ms`.
-- **`--metrics`:** mostra `module providers: N searches in X ms, N indexes
-  built, N pkg-config queries`.
+## Troubleshooting
 
-## Problemas comuns
-
-| Sintoma | Causa provável |
+| Symptom | Cause or action |
 |---|---|
-| `missing-provider` com o arquivo ao lado | o arquivo declara outro módulo (veja `rejected:`), ou a extensão não é uma das reconhecidas |
-| `ambiguous: several installed packages provide X` | dois pacotes, duas interfaces: `--package=` escolhe |
-| `auto_link is off: pass --package=...` | `auto_link = false` e o módulo vem de um pacote |
-| módulo de pacote não encontrado | o `.pc` não está no `PKG_CONFIG_PATH`/`PKG_CONFIG_LIBDIR` efetivo (`modules paths` mostra) ou não declara `cxx_modules` |
-| mudança num pacote ignorada | modo `source`: use `--rebuild` ou `--cache=strict` |
-| `symbol lookup error` em `libc++` | programa ligado antes da correção do rpath: `--rebuild` |
-| ICE do GCC 14 ao importar | bug do GCC 14 (nlohmann/json no GMF do cpprequests; o cpp-httplib não importa no GCC 14): use Clang ou GCC 15 |
+| `missing-provider` with the interface beside the script | Check `rejected:` for a different declared module name or verify the extension |
+| `ambiguous: several installed packages provide X` | Select a provider with `--package=` |
+| `auto_link is off: pass --package=...` | Enable auto-link or select the required package |
+| Package module is missing | Use `modules paths` to check the effective pkg-config directories and inspect the package's `cxx_modules` |
+| Changes to an installed package are ignored | Use `--rebuild` or `--cache=strict` in place of a `source` hit |
+| `symbol lookup error` in libc++ after running an older build | Rebuild so the launcher can apply the rpath |
+| GCC 14 fails to import cpp-httplib or CppRequests with nlohmann/json | Use Clang. GCC 14 fails to read cpp-httplib's compiled module and can crash when importing the CppRequests variant |
 
-## Limitações conhecidas
-
-- O GCC 14 não importa o módulo do cpp-httplib ("failed to read compiled
-  module cluster ... Bad file data", reproduzido sem o launcher). Também não
-  importa o cpprequests com nlohmann/json (ICE documentado pelo cpprequests).
-- Pacotes ligados por metadados não declaram a biblioteca padrão com que
-  foram feitos: misturar libc++ e libstdc++ só aparece no link.
-- No modo `source`, um provedor instalado novo ou alterado não é percebido
-  por um hit direto (contrato do modo).
-- Header units (`import <x>;`) continuam fora do escopo.
-- `-fmodules-driver` só é sondado, nunca usado.
+Header units (`import <x>;`) are outside the supported build model.

@@ -49,7 +49,29 @@ target_include_directories(cxx_make_module PRIVATE src)
 
 install(TARGETS cxx_execute cxx_make_module RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
-install(FILES docs/module-discovery.md DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+install(FILES
+  docs/architecture.md
+  docs/cache.md
+  docs/configuration.md
+  docs/module-discovery.md
+  docs/module-generation.md
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+install(FILES
+  benchmarks/RESULTS.md
+  benchmarks/ast-pch-results.json
+  benchmarks/discovery-compare-results.json
+  benchmarks/discovery-results.json
+  benchmarks/flags-results.json
+  benchmarks/goal1-after.json
+  benchmarks/goal1-before.json
+  benchmarks/goal2-results.json
+  benchmarks/goal3-results.json
+  benchmarks/results.json
+  benchmarks/scripting-results-modgen-baseline.json
+  benchmarks/scripting-results-step6.json
+  benchmarks/scripting-results.json
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}/benchmarks)
+install(FILES tests/validation.json DESTINATION ${CMAKE_INSTALL_DOCDIR}/tests)
 install(FILES third_party/picosha2/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party/picosha2)
 
 if(ENABLE_TESTS)
