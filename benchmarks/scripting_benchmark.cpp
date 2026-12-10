@@ -5,10 +5,13 @@
 //
 //   scripting_benchmark.cpp <cxx_execute> [--samples N] [--warmups N]
 //       [--output results.json] [--groups isolated,siblings,tree,
-//       repository,modules,std,cache] [--dirs 1000,10000,20000,100000]
+//       repository,modules,std,cache,discovery]
+//       [--dirs 1000,10000,20000,100000]
 //       [--scripts 100,1000] [--entries 1000,10000,50000] [--gcc PATH]
 //       [--clang PATH, empty for none]
 //       [--std-clang PATH] [--baseline <other cxx_execute>]
+//       [--cache-mb N]  (cache_size_mb of every launcher: a steady state
+//                        without collections evicting what is measured)
 //
 // Scenarios (wall time of one complete invocation, spawn to exit, the
 // trivial program included):
@@ -22,6 +25,11 @@
 //   new flags   a preprocessor flag never used before, every sample
 //   cache N     an edit with N other scripts' binaries in the cache, with
 //               the collection deferred or due (its state removed)
+// The discovery group (no --modules/--source/--package anywhere): a local
+// module chain found by name among 1000 sibling scripts, a pkg-config
+// package's module (relocatable .pc on PKG_CONFIG_PATH) reused by new
+// scripts, `modules find`, import std with both, and auto_link = auto
+// finding sqlite3 after a failed link (with and without the hint).
 // Each sample also records the --timings stages; one extra run per case
 // records the --metrics counters. With --baseline, every case also runs
 // with that launcher, interleaved sample by sample.
@@ -50,8 +58,9 @@ struct Case {
 struct Settings {
     std::string exe, baseline, output, gcc, clang, std_clang;
     int samples = 10, warmups = 2;
-    std::set<std::string> groups{"isolated", "siblings", "tree", "repository",
-                                 "modules",  "std",      "cache"};
+    int cache_mb = 0; // cache_size_mb for every launcher; 0: the default
+    std::set<std::string> groups{"isolated", "siblings", "tree",  "repository",
+                                 "modules",  "std",      "cache", "discovery"};
     std::vector<int> dirs{1000, 10000, 20000, 100000};
     std::vector<int> scripts{100, 1000};
     std::vector<int> entries{1000, 10000, 50000};
@@ -95,6 +104,8 @@ Settings parse(int argc, char **argv) {
             s.scripts = numbers(value);
         } else if (key == "--entries") {
             s.entries = numbers(value);
+        } else if (key == "--cache-mb") {
+            s.cache_mb = std::stoi(value);
         } else if (key == "--gcc") {
             s.gcc = which(value);
         } else if (key == "--clang") {
@@ -469,6 +480,162 @@ int main(int argc, char **argv) {
         }
     }
 
+    // 7. Automatic discovery: modules found by name and by package
+    // metadata, without any per-script flag.
+    if (wants("discovery")) {
+        const auto pc = root / "discovery-pc";
+        const auto prefix = root / "discovery-prefix";
+        fs::create_directories(pc);
+        fs::create_directories(prefix / "share/greet");
+        write(prefix / "share/greet/greet.core.cppm",
+              "module;\n#include <string>\nexport module greet.core;\n"
+              "export inline std::string greet() { return \"hi\"; }\n");
+        write(pc / "cxxgreet.pc",
+              "prefix=" + prefix.string() +
+                  "\ncxx_modules=greet.core\n"
+                  "cxx_module_greet_core=${prefix}/share/greet/"
+                  "greet.core.cppm\n\nName: cxxgreet\nDescription: b\n"
+                  "Version: 1\n");
+        for (const auto &c : compilers) {
+            write(root / "probe.cpp", "int main(){}\n");
+            if (run({settings.exe, "scan", "--compiler", c,
+                     label(c).starts_with("clang") ? "--backend=clang"
+                                                   : "--backend=gcc",
+                     (root / "probe.cpp").string()},
+                    env, root)
+                    .code != 0) {
+                skips.push("discovery " + label(c) + ": no module scanner");
+                continue;
+            }
+            const auto dir = root / ("discovery-" + label(c));
+            fs::create_directories(dir);
+            for (int i = 0; i < 1000; ++i) {
+                write(dir / ("sibling" + std::to_string(i) + ".cpp"),
+                      program(std::to_string(i)));
+            }
+            write(dir / "database.cppm",
+                  "export module database;\nimport utils;\n"
+                  "export int db() { return utils() - 21; }\n");
+            auto utils = [](int n) {
+                return "export module utils;\nexport int utils() { return 21"
+                       " + " +
+                       std::to_string(n) + " - " + std::to_string(n) + "; }\n";
+            };
+            write(dir / "utils.cppm", utils(0));
+            const auto local = dir / "teste.cpp";
+            write(local, "import database;\nint main() { return db(); }\n");
+            const auto g = "discovery " + label(c);
+            // A cold case removes the whole cache before each sample: alone
+            // in its group, so it does not make the others cold too.
+            cases.push_back({"discovery cold " + label(c),
+                             "local module, cold",
+                             base(c, {}, local),
+                             dir,
+                             {},
+                             true});
+            cases.push_back({g, "local module, hit", base(c, {}, local), dir});
+            cases.push_back(
+                {g, "local module, strict hit", base(c, strict, local), dir});
+            // Its own module: the hit cases above keep theirs unchanged.
+            auto counter = [](int n) {
+                return "export module counter;\nexport int counter() { "
+                       "return " +
+                       std::to_string(n) + " - " + std::to_string(n) + "; }\n";
+            };
+            write(dir / "counter.cppm", counter(0));
+            const auto edited = dir / "edited.cpp";
+            write(edited,
+                  "import counter;\nint main() { return counter(); }\n");
+            cases.push_back({g, "local interface edited", base(c, {}, edited),
+                             dir, editor(dir / "counter.cppm", counter)});
+            const auto pkg = dir / "pkg.cpp";
+            write(pkg, "import greet.core;\nint main() { return "
+                       "greet().size() == 2 ? 0 : 1; }\n");
+            cases.push_back({g, "package module, hit", base(c, {}, pkg), dir});
+            cases.push_back(
+                {g, "package module, strict hit", base(c, strict, pkg), dir});
+            auto fresh = std::make_shared<int>(0);
+            cases.push_back(
+                {g, "package module, new script", {}, {}, {}, false, [=] {
+                     auto d = dir / ("copy" + std::to_string(++*fresh));
+                     fs::create_directories(d);
+                     fs::copy_file(pkg, d / "pkg.cpp");
+                     return base(c, {}, d / "pkg.cpp");
+                 }});
+            cases.push_back({g,
+                             "modules find (index reused)",
+                             {"--compiler", c, "modules", "find", "greet.core"},
+                             dir});
+            if (run({"pkg-config", "--exists", "sqlite3"}).code == 0) {
+                const auto sq = dir / "sq.cpp";
+                auto sq_text = [](int n) {
+                    return "#include <sqlite3.h>\nint main() { return "
+                           "sqlite3_libversion() ? " +
+                           std::to_string(n) + " - " + std::to_string(n) +
+                           " : 1; }\n";
+                };
+                write(sq, sq_text(0));
+                auto fresh_sq = std::make_shared<int>(0);
+                cases.push_back(
+                    {"discovery auto-link " + label(c),
+                     "auto-link lazy, new script",
+                     {},
+                     {},
+                     {},
+                     false,
+                     [=] {
+                         auto d = dir / ("sq" + std::to_string(++*fresh_sq));
+                         fs::create_directories(d);
+                         fs::copy_file(sq, d / "sq.cpp");
+                         return base(c, {}, d / "sq.cpp");
+                     }});
+                cases.push_back({"discovery auto-link " + label(c),
+                                 "auto-link, edit with hint", base(c, {}, sq),
+                                 dir, editor(sq, sq_text)});
+            }
+        }
+        auto candidate =
+            settings.std_clang.empty() ? settings.clang : settings.std_clang;
+        auto manifest =
+            candidate.empty()
+                ? std::string()
+                : trimmed_output({candidate, "-stdlib=libc++",
+                                  "-print-library-module-manifest-path"});
+        if (!manifest.empty() && manifest.front() == '/') {
+            const auto dir = root / "discovery-std";
+            fs::create_directories(dir);
+            fs::copy_file(root / ("discovery-" + label(compilers.front())) /
+                              "utils.cppm",
+                          dir / "utils.cppm");
+            fs::copy_file(root / ("discovery-" + label(compilers.front())) /
+                              "database.cppm",
+                          dir / "database.cppm");
+            const auto script = dir / "teste.cpp";
+            auto text = [](int n) {
+                return "import std;\nimport database;\nimport greet.core;\n"
+                       "int main() { std::println(\"{} {}\", greet(), " +
+                       std::to_string(n) + "); return db(); }\n";
+            };
+            write(script, text(0));
+            const Args flags{"--cxxflag=-stdlib=libc++",
+                             "--ldflag=-stdlib=libc++"};
+            const auto g = std::string("discovery import std");
+            cases.push_back({"discovery import std cold",
+                             "std + local + package, cold",
+                             base(candidate, flags, script),
+                             dir,
+                             {},
+                             true});
+            cases.push_back({g, "std + local + package, edit",
+                             base(candidate, flags, script), dir,
+                             editor(script, text)});
+            cases.push_back({g, "std + local + package, hit",
+                             base(candidate, flags, script), dir});
+        } else {
+            skips.push("discovery import std: no Clang with libc++ modules");
+        }
+    }
+
     // 7. A cache holding many other scripts' binaries: what a build pays to
     // keep the cache within its limit.
     if (wants("cache") && !compilers.empty()) {
@@ -552,8 +719,16 @@ int main(int argc, char **argv) {
         fs::path cache;
     };
     auto runner = [&](const std::string &launcher, const std::string &tag) {
-        return Runner{launcher, tag, isolated(root / tag),
-                      root / tag / "cache"};
+        auto e = isolated(root / tag);
+        if (settings.cache_mb > 0) {
+            write(root / tag / "config/cxx_execute/config.conf",
+                  "cache_size_mb = " + std::to_string(settings.cache_mb) +
+                      "\n");
+        }
+        if (wants("discovery")) {
+            e["PKG_CONFIG_PATH"] = (root / "discovery-pc").string();
+        }
+        return Runner{launcher, tag, std::move(e), root / tag / "cache"};
     };
     std::vector<Runner> runners{runner(settings.exe, "current")};
     if (!settings.baseline.empty()) {

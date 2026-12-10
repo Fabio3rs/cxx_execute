@@ -901,10 +901,10 @@ void Invocation::resolve_modules() {
     std::map<std::string, ProviderSearch> missing;
     std::set<std::string> states; // (units, packages) seen: no repetition
     bool searched = false;
-    for (unsigned round = 0;; ++round) {
-        if (round == 256) {
-            throw Error("modules: provider resolution did not stabilize", 2);
-        }
+    // No depth limit (a chain of N modules takes N rounds). It ends because
+    // every round adds a file not yet a unit, rejects one for good, or
+    // stops; and a state (units, packages) already seen stops it too.
+    for (;;) {
         std::set<std::string> provided;
         std::map<std::string, fs::path> importer;
         for (const auto &u : units_) {

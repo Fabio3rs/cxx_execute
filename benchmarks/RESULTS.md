@@ -835,3 +835,83 @@ CppRequests foi compilado com módulos, POCO e nlohmann/json.
 3. **Diagnóstico pouco útil com umask 002.** Um ancestral do cache com escrita
    de grupo é recusado (comportamento correto), mas a mensagem não sugere a
    correção.
+
+# Descoberta automática de módulos — 10/12/2026
+
+AMD Ryzen 9 5900X, Linux 6.14, GCC 14.2, clang++ do sistema e Clang 23.1.2
+(libc++ para `import std`). `benchmarks/scripting_benchmark.cpp`, com 10
+amostras e 2 aquecimentos por caso. Na comparação, o launcher de antes
+(`debb258`) e o atual rodam intercalados amostra a amostra, cada um com seu
+cache. Os resultados completos estão em `discovery-compare-results.json` e
+`discovery-results.json`.
+
+```sh
+cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
+  --baseline <cxx_execute de debb258> --groups isolated,siblings,modules,std \
+  --scripts 100,1000 --gcc g++-14 --clang clang++ --std-clang <clang 23>
+cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
+  --groups discovery --gcc g++-14 --clang clang++ --std-clang <clang 23>
+```
+
+## Sem regressão nos casos existentes (mediana, ms)
+
+| Caso | antes | agora |
+|---|---:|---:|
+| g++-14 source hit | 2,70 | 2,68 |
+| g++-14 strict hit | 4,39 | 4,50 |
+| clang++ source hit | 2,56 | 2,83 |
+| 1000 scripts irmãos, source hit | 2,55 | 2,67 |
+| 1000 scripts irmãos, strict hit | 4,36 | 4,22 |
+| módulos g++-14 (`--source`), hit | 2,66 | 2,52 |
+| módulos clang++, script editado | 122,37 | 104,08 |
+| `import std`, hit | 2,60 | 2,75 |
+| `import std`, frio (módulo std construído) | 2245,95 | 2243,09 |
+| g++-14 source cold | 370,95 | 371,68 |
+| clang++ source cold | 518,19 | 540,19 |
+
+As diferenças nos hits (±0,3 ms) estão dentro do ruído das amostras
+intercaladas. Um hit direto não monta plano nem consulta módulos: são 0
+subprocessos e 0 buscas. O único custo novo é no frio do Clang, cerca de
++20 ms (+4%): as sondagens de capacidades de módulos (compilar e importar um
+módulo de teste) rodam uma vez por toolchain e depois ficam guardadas com a
+identidade do compilador. No GCC elas cabem no tempo das outras sondagens
+paralelas.
+
+## Descoberta (mediana, ms; sem `--modules`, `--source` ou `--package`)
+
+| Caso | g++-14 | clang++ | Subprocessos | Buscas / índices construídos / consultas ao pkg-config |
+|---|---:|---:|---|---|
+| módulo local, cadeia de 2, entre 1000 scripts irmãos, frio | 189,8 | 498,0 | 31 / 33 | 2 / 0 / 0 |
+| módulo local, hit | 2,01 | 2,53 | 0 | 0 / 0 / 0 |
+| módulo local, strict hit | 5,65 | 6,03 | 0 | 2 / 0 / 0 |
+| interface local editada | 58,2 | 148,0 | 2 / 3 | 1 / 0 / 0 |
+| módulo de pacote (pkg-config), hit | 2,57 | 2,68 | 0 | 0 / 0 / 0 |
+| módulo de pacote, strict hit | 8,53 | 8,79 | 0 | 1 / 0 / 0 |
+| módulo de pacote, script novo (BMI reutilizada) | 131,6 | 135,1 | 4 / 3 | 1 / 1 / 0 |
+| `modules find` (índice de pacotes reutilizado) | 8,73 | 9,14 | 0 | 1 / 1 / 0 |
+| auto-link `auto`, script novo com sqlite3 (link falha, acha o pacote, refaz) | 112,6 | 196,4 | 3 | — |
+| auto-link `auto`, edição com a dica | 56,9 | 95,7 | 1 | — |
+| `import std` + módulo local + pacote (Clang 23, libc++), frio | — | 2409 | 46 | 3 / 2 / 4 |
+| idem, edição do script | — | 410,5 | 2 | 3 / 0 / 0 |
+| idem, hit | — | 2,89 | 0 | 0 / 0 / 0 |
+
+Decisões medidas:
+
+- **Índice do pkg-config.** Ele é construído uma vez e depois validado por
+  `stat`. As 4 consultas ao `pkg-config` (só os `.pc` que declaram módulos)
+  acontecem apenas no frio. Um script novo que importa um módulo de pacote
+  paga a varredura, a busca (5 ms), a compilação do próprio objeto e o link;
+  a BMI do pacote vem do store global.
+- **Índice do diretório do script.** É o "1 índice construído" do script novo
+  e do `modules find`. Ele é refeito quando o diretório muda, o que no
+  benchmark acontece porque cada amostra cria subdiretórios. Listar 1000
+  entradas para achar `*.modules.json` custa cerca de 6 ms e só ocorre em
+  builds, nunca num hit.
+- **Strict hit.** Revalida o recibo com todos os insumos e refaz a busca de
+  provedores (0,03 ms para o local, 1,8 ms para o pacote), sem subprocessos.
+- **Auto-link preguiçoso.** Custa um link que falha antes de achar o pacote.
+  A dica deixada pelo build bem-sucedido faz a edição seguinte começar já com
+  auto-link (57 ms contra 113 ms no GCC).
+- **Cold no benchmark.** Um caso frio remove o cache inteiro a cada amostra.
+  Por isso fica num grupo próprio: na primeira medição, ele deixava frios os
+  casos seguintes do mesmo grupo.
