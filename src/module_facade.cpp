@@ -645,3 +645,61 @@ Facade build(const ast::Dump &dump, const Spec &spec,
 }
 
 } // namespace cxx::facade
+
+namespace cxx::facade {
+
+std::set<std::string> exported_names(const Facade &facade) {
+    std::set<std::string> names;
+    for (const auto &ns : facade.namespaces) {
+        std::string prefix;
+        for (const auto &p : ns.path) {
+            prefix += "::" + p;
+        }
+        for (const auto &e : ns.entries) {
+            names.insert(prefix + "::" + e.name);
+        }
+    }
+    return names;
+}
+
+std::set<std::string> interface_exports(const ast::Dump &dump,
+                                        const fs::path &interface) {
+    std::error_code ec;
+    const auto wanted = fs::weakly_canonical(interface, ec);
+    std::map<std::string, bool, std::less<>> in_interface;
+    auto here = [&](const std::string &file) {
+        auto [it, fresh] = in_interface.try_emplace(file, false);
+        if (fresh) {
+            std::error_code e;
+            it->second = fs::weakly_canonical(file, e) == wanted;
+        }
+        return it->second;
+    };
+    std::set<std::string> names;
+    for (const auto &d : dump.declarations) {
+        if (!d.exported || d.name.empty() || d.implicit || d.out_of_line ||
+            d.kind == "NamespaceDecl" || d.kind == "UsingShadowDecl" ||
+            d.kind == "UsingDirectiveDecl" || !here(d.file)) {
+            continue;
+        }
+        // A using-declaration's name is written qualified: the last
+        // component is the name it introduces (operator names may contain
+        // "::" only before "operator").
+        std::string_view name = d.name;
+        if (d.kind == "UsingDecl") {
+            auto end = name.find("operator");
+            auto cut = name.rfind("::", end == std::string_view::npos ? name.size() : end);
+            if (cut != std::string_view::npos) {
+                name.remove_prefix(cut + 2);
+            }
+        }
+        std::string qualified;
+        for (const auto &s : d.scope) {
+            qualified += "::" + s;
+        }
+        names.insert(qualified + "::" + std::string(name));
+    }
+    return names;
+}
+
+} // namespace cxx::facade

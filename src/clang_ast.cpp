@@ -376,6 +376,7 @@ class Collector {
         d.scope = scope_;
         d.inline_scope = inline_scope_;
         d.language = language_;
+        d.exported = exported_;
         bool has_kind = false;
         if (reader_.open('{', '}')) {
             return;
@@ -441,6 +442,7 @@ class Collector {
     Strings scope_;
     std::vector<bool> inline_scope_;
     std::string language_;
+    bool exported_ = false;
 
     // One string member of an object value; the others are skipped.
     std::string member(std::string_view owner, std::string_view wanted) {
@@ -468,6 +470,10 @@ class Collector {
         const bool ns = d.kind == "NamespaceDecl";
         const bool linkage = d.kind == "LinkageSpecDecl";
         auto saved_language = language_;
+        const bool saved_exported = exported_;
+        if (d.kind == "ExportDecl") {
+            exported_ = true;
+        }
         if (ns) {
             scope_.push_back(d.name);
             inline_scope_.push_back(d.inline_namespace);
@@ -485,6 +491,7 @@ class Collector {
             inline_scope_.pop_back();
         }
         language_ = saved_language;
+        exported_ = saved_exported;
     }
 
     void enumerators(Declaration &d) {

@@ -11,6 +11,7 @@
 // textual parse. What is not exported is recorded with a reason.
 #include "clang_ast.hpp"
 #include <map>
+#include <set>
 
 namespace cxx::facade {
 
@@ -95,6 +96,15 @@ std::string qualified(const ast::Declaration &declaration);
 bool gcc14_redeclared(const Strings &path, const Entry &entry);
 
 // Whether `name` is a valid module name (dot-separated identifiers).
+// The qualified names ("::ns::name") a facade exports.
+std::set<std::string> exported_names(const Facade &facade);
+
+// The names an existing module interface unit exports through
+// declarations written in it (export using-declarations and exported
+// declarations), from the AST of the interface itself.
+std::set<std::string> interface_exports(const ast::Dump &dump,
+                                        const fs::path &interface);
+
 bool valid_module_name(std::string_view name);
 
 } // namespace cxx::facade

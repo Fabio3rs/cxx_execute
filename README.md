@@ -817,6 +817,32 @@ cxx_make_module --inspect /opt/xlnt            # só a descoberta, em JSON
     como o CppRequests) é recusado sem `--force`.
   - Vários `.pc` sob um mesmo prefixo pedem `--package`.
 
+**Comparação com um módulo existente**
+
+`--compare=ref.cppm` lê o AST da interface de referência, um módulo escrito à
+mão. O conjunto exportado são as using-declarations e declarações dentro de
+`export` escritas nela. A ferramenta compara esse conjunto com o da fachada,
+nome qualificado por nome qualificado, e relata as diferenças em stderr e em
+`generation.json`. A comparação é informativa: as diferenças não fazem a
+geração falhar.
+
+No CppRequests, sem opções, a fachada cobre 162 dos 168 nomes do módulo
+manual. Os 6 restantes são nomes de dependências (`CURL*`, `curl_off_t`,
+`nlohmann::json`). Com `--export-dependency` para eles, os conjuntos ficam
+iguais (168 = 168).
+
+**Testes com bibliotecas reais (opcionais)**
+
+`tests/make_module_integration.cpp` roda os casos abaixo quando as variáveis
+apontam para as bibliotecas; sem elas, os casos são pulados.
+
+- **`CXX_MAKE_MODULE_XLNT_SOURCE`** (árvore do xlnt): `--build-install`,
+  publicação, e um consumidor que cria, grava e relê XLSX só via `import
+  xlnt`.
+- **`CXX_MAKE_MODULE_CPPREQUESTS_PREFIX`** (CppRequests instalado com seu
+  módulo): geração com `--compare` contra o módulo manual, sem diferença de
+  nomes.
+
 **Operações explícitas com CMake**
 
 A descoberta não configura nem compila nada. Uma árvore de fontes sem

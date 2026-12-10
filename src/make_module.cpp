@@ -10,6 +10,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
@@ -32,6 +34,7 @@ struct Settings {
          inspect_only = false, print = false, force = false;
     // Explicit CMake operations.
     std::string cmake_package, cmake_target, build_compiler;
+    fs::path compare; // an existing interface to compare the names with
     Strings cmake_args;
     bool build_install = false, keep_build = false;
     fs::path output;
@@ -98,6 +101,8 @@ Settings parse(const Strings &args) {
                     s.validate.push_back(rest);
                 }
             }
+        } else if (is("--compare")) {
+            s.compare = value("--compare");
         } else if (is("--cmake-package")) {
             s.cmake_package = value("--cmake-package");
         } else if (is("--cmake-target")) {
@@ -250,6 +255,12 @@ struct Context {
     std::vector<Validation> validations;
     Strings compile_flags; // consumer flags for the interface
     Strings link_flags;
+    struct Comparison {
+        fs::path reference;
+        std::size_t common = 0;
+        Strings only_generated, only_reference;
+    };
+    std::optional<Comparison> comparison;
 };
 
 std::string exported_name(const facade::Namespace &ns, const facade::Entry &e) {
@@ -442,7 +453,16 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << ", \"max-depth\": " << c.dump.dump.max_depth
         << ", \"declarations\": " << c.dump.dump.declarations.size()
         << ", \"milliseconds\": " << static_cast<long>(c.dump.milliseconds)
-        << "},\n  \"report\": " << c.facade.report()
+        << "},\n  \"report\": " << c.facade.report();
+    if (c.comparison) {
+        out << ",\n  \"comparison\": {\"reference\": "
+            << json::quote(c.comparison->reference.string())
+            << ", \"common\": " << c.comparison->common
+            << ", \"only-generated\": " << json_list(c.comparison->only_generated)
+            << ", \"only-reference\": " << json_list(c.comparison->only_reference)
+            << "}";
+    }
+    out
         << ",\n  \"validation\": [";
     for (std::size_t i = 0; i < c.validations.size(); ++i) {
         const auto &v = c.validations[i];
@@ -768,6 +788,53 @@ fs::path build_install(const Settings &s, std::ostream &err) {
     return prefix;
 }
 
+// The names the facade exports against those of an existing interface
+// (a hand-written module), both from Clang's AST: an informative coverage
+// report, recorded in generation.json.
+void compare(Context &c, const fs::path &scratch, std::ostream &err) {
+    Context::Comparison result;
+    result.reference = cxx::absolute(c.settings.compare);
+    std::error_code ec;
+    if (!fs::is_regular_file(result.reference, ec)) {
+        throw Error("--compare: no file " + result.reference.string(), 2);
+    }
+    ast::DumpRequest request;
+    request.command = {c.ast_compiler.path, "-std=" + c.settings.standard};
+    append(request.command, c.compile_flags);
+    append(request.command, {"-x", "c++-module"});
+    request.source = result.reference;
+    request.scratch = scratch;
+    auto dump = ast::dump_translation_unit(request);
+    if (dump.process.code != 0) {
+        err << excerpt(dump.process.stderr_output, 40);
+        throw Error("--compare: " + result.reference.string() +
+                        " does not compile with the package's flags",
+                    1);
+    }
+    auto reference = facade::interface_exports(dump.dump, result.reference);
+    auto generated = facade::exported_names(c.facade);
+    std::ranges::set_difference(generated, reference,
+                                std::back_inserter(result.only_generated));
+    std::ranges::set_difference(reference, generated,
+                                std::back_inserter(result.only_reference));
+    result.common = generated.size() - result.only_generated.size();
+    err << "cxx_make_module: compared with " << result.reference.string() << ": "
+        << result.common << " names in both, " << result.only_generated.size()
+        << " only generated, " << result.only_reference.size()
+        << " only in the reference\n";
+    auto show = [&](const char *what, const Strings &names) {
+        for (std::size_t i = 0; i < names.size() && i < 20; ++i) {
+            err << "  " << what << ": " << names[i] << "\n";
+        }
+        if (names.size() > 20) {
+            err << "  ... " << names.size() - 20 << " more in generation.json\n";
+        }
+    };
+    show("only generated", result.only_generated);
+    show("only in the reference", result.only_reference);
+    c.comparison = std::move(result);
+}
+
 int generate(Context &c, std::ostream &out, std::ostream &err) {
     auto &s = c.settings;
     if (s.build_install) {
@@ -904,6 +971,9 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
            << "), see generation.json for what is not\n"
            << "exported and why. Macros are not exported by named modules.";
     c.interface_text = c.facade.interface_unit(c.spec, header.str());
+    if (!s.compare.empty()) {
+        compare(c, scratch.path, err);
+    }
     if (c.facade.exported() == 0) {
         err << "cxx_make_module: no name to export";
         if (!c.facade.exclusions.empty()) {
@@ -1017,6 +1087,9 @@ directory or a header.
   --print                 print the interface
   --inspect               print what was found about the package (JSON)
   --force                 generate even if the package announces modules
+  --compare=FILE.cppm     compare the exported names with an existing
+                          interface (e.g. a hand-written module); reported
+                          and recorded in generation.json
 
 Explicit CMake operations (they run CMake; discovery alone never does):
   --cmake-package=NAME    evaluate find_package(NAME CONFIG) in a throwaway

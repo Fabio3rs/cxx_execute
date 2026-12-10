@@ -39,6 +39,8 @@ struct Declaration {
     // Declared in a namespace but belonging to a class or another
     // namespace (out-of-line member definitions, qualified declarations).
     bool out_of_line = false;
+    // Inside an export declaration (`export { }`, `export namespace`...).
+    bool exported = false;
 };
 
 struct Dump {

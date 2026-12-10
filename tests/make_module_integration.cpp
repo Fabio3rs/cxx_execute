@@ -91,10 +91,11 @@ using Test = std::pair<std::string, std::function<void(Fixture &)>>;
 
 // Compiles the interface and the consumer with Clang and runs it.
 Result consume(Fixture &f, const fs::path &interface, const fs::path &source,
-               const Args &cflags, const Args &libs, int compile_code = 0) {
+               const Args &cflags, const Args &libs, int compile_code = 0,
+               const std::string &module = "fx") {
     auto dir = f.root / ("consume-" + source.stem().string());
     fs::create_directories(dir);
-    auto pcm = dir / "fx.pcm";
+    auto pcm = dir / (module + ".pcm");
     Args iface{clang, "-std=c++23"};
     iface.insert(iface.end(), cflags.begin(), cflags.end());
     for (const auto &a : Args{"-fmodule-output=" + pcm.string(), "-x", "c++-module",
@@ -103,8 +104,11 @@ Result consume(Fixture &f, const fs::path &interface, const fs::path &source,
         iface.push_back(a);
     }
     checked(iface);
-    Args user{clang, "-std=c++23", "-fmodule-file=fx=" + pcm.string(), "-c",
-              source.string(), "-o", (dir / "user.o").string()};
+    Args user{clang, "-std=c++23", "-fmodule-file=" + module + "=" + pcm.string()};
+    user.insert(user.end(), cflags.begin(), cflags.end());
+    for (const auto &a : Args{"-c", source.string(), "-o", (dir / "user.o").string()}) {
+        user.push_back(a);
+    }
     auto r = run(user);
     require(r.code == 0 ? compile_code == 0 : compile_code != 0,
             "consumer compile status " + std::to_string(r.code) + "\n" + r.err);
@@ -115,7 +119,7 @@ Result consume(Fixture &f, const fs::path &interface, const fs::path &source,
               (dir / "user").string()};
     link.insert(link.end(), libs.begin(), libs.end());
     checked(link);
-    return checked({(dir / "user").string()}, environment());
+    return checked({(dir / "user").string()}, environment(), dir);
 }
 
 Args pkg_config(Fixture &f, const Args &args) {
@@ -145,6 +149,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     exe = fs::absolute(argv[1]);
+    fixture = fs::absolute(fixture);
     clang = which("clang++");
     for (const auto *name : {"g++-16", "g++-15", "g++-14", "g++"}) {
         auto c = which(name);
@@ -440,6 +445,89 @@ int main(int argc, char **argv) {
                       "not defined by fx");
              contains(f.tool({(f.root / "fxsrc").string(), "--no-validate"}, 2).err,
                       "--build-install");
+         }},
+
+        {"compare_with_reference", [&](Fixture &f) {
+             need_clang();
+             auto prefix = f.install();
+             auto out = f.root / "out";
+             auto r = f.tool({prefix.string(), "--no-validate", "--output", out.string(),
+                              "--compare=" + (fixture / "reference.cppm").string()},
+                             0);
+             contains(r.err, "6 names in both, 35 only generated, 1 only in the reference");
+             contains(r.err, "only in the reference: ::fx::extra::reference_only");
+             excludes(r.err, "not_exported");
+             auto gen = read(out / "generation.json");
+             contains(gen, "\"common\": 6");
+             contains(gen, "\"only-reference\": [\"::fx::extra::reference_only\"]");
+             contains(gen, "\"::fx::v1::widget\"");
+             contains(f.tool({prefix.string(), "--no-validate",
+                              "--compare=" + (f.root / "none.cppm").string()},
+                             2)
+                          .err,
+                      "--compare: no file");
+         }},
+
+        // Optional, with real libraries named by the environment (never
+        // by paths in this file); the inputs are only read.
+        {"real_xlnt", [&](Fixture &f) {
+             need_clang();
+             const char *source = std::getenv("CXX_MAKE_MODULE_XLNT_SOURCE");
+             if (source == nullptr || which("cmake").empty()) {
+                 throw Skip("set CXX_MAKE_MODULE_XLNT_SOURCE to an xlnt source tree");
+             }
+             auto r = f.tool({source, "--build-install", "--cmake-arg=-DTESTS=OFF",
+                              "--cmake-arg=-DSAMPLES=OFF", "--cmake-arg=-DBENCHMARKS=OFF",
+                              "--cmake-arg=-DPYTHON=OFF", "--publish"},
+                             0);
+             contains(r.out, "Published xlnt");
+             f.env["PKG_CONFIG_PATH"] = (f.registry() / "xlnt/pkgconfig").string();
+             auto iface = pkg_config(f, {"--variable=cxx_module_xlnt", "xlnt-modules"});
+             auto ran = consume(f, iface.at(0), fixture / "real/xlnt_consumer.cpp",
+                                pkg_config(f, {"--cflags", "xlnt-modules"}),
+                                pkg_config(f, {"--libs", "xlnt-modules"}), 0, "xlnt");
+             contains(ran.out, "xlnt module consumer OK");
+         }},
+
+        {"real_cpprequests", [&](Fixture &f) {
+             need_clang();
+             const char *prefix = std::getenv("CXX_MAKE_MODULE_CPPREQUESTS_PREFIX");
+             if (prefix == nullptr) {
+                 throw Skip("set CXX_MAKE_MODULE_CPPREQUESTS_PREFIX to a CppRequests "
+                            "installation with its module");
+             }
+             fs::path pcdir;
+             for (auto *sub : {"lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"}) {
+                 if (fs::exists(fs::path(prefix) / sub / "cpprequests.pc")) {
+                     pcdir = fs::path(prefix) / sub;
+                 }
+             }
+             require(!pcdir.empty(), "no cpprequests.pc under the prefix");
+             f.env["PKG_CONFIG_PATH"] = pcdir.string();
+             auto manual = pkg_config(f, {"--variable=cxx_module_cpprequests", "cpprequests"});
+             require(manual.size() == 1, "cpprequests announces no module");
+             auto out = f.root / "out";
+             // Without --force the announced module is respected.
+             f.tool({"--package=cpprequests", "--no-validate"}, 2);
+             // The hand-written module's choices (headers, the Curl backend,
+             // the dependency names it re-exports) as options: the same
+             // names, from the AST of both.
+             Args args{"--package=cpprequests", "--force", "--output", out.string(),
+                       "--validate", clang, "--compare=" + manual[0],
+                       "--prelude=#ifdef PREFER_POCO", "--prelude=#undef PREFER_POCO",
+                       "--prelude=#endif"};
+             for (auto *h : {"CppRequests.hpp", "CurlHttpRequest.hpp", "HttpConstants.hpp",
+                             "RequestBody.hpp", "Response.hpp", "SseParser.hpp",
+                             "cpprequests_config.hpp"}) {
+                 args.push_back(std::string("--header=\"") + h + "\"");
+             }
+             for (auto *d : {"CURL", "CURLcode", "CURLoption", "curl_off_t",
+                             "nlohmann::json", "nlohmann::ordered_json"}) {
+                 args.push_back(std::string("--export-dependency=") + d);
+             }
+             auto r = f.tool(args, 0);
+             contains(r.err, " 0 only generated, 0 only in the reference");
+             contains(r.err, "valid with " + clang);
          }},
 
         {"gcc_validation", [&](Fixture &f) {
