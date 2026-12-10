@@ -148,6 +148,10 @@ struct ProcessSpec {
     bool merge_output = true;
     // "NAME=value" entries replacing (or adding) inherited variables.
     Strings environment = {};
+    // When set, stdout is handed over in chunks as it is read instead of
+    // being collected in Result::output (with merge_output, stderr too).
+    // An exception thrown by the sink terminates the process group.
+    std::function<void(std::string_view)> stdout_sink = {};
 };
 
 struct Result {

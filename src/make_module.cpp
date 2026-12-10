@@ -1,0 +1,884 @@
+#include "make_module.hpp"
+#include "clang_ast.hpp"
+#include "internal.hpp"
+#include "json.hpp"
+#include "module_facade.hpp"
+#include "project_inspect.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <unistd.h>
+
+namespace cxx::modgen {
+namespace {
+
+constexpr std::string_view kVersion = "0.1.0";
+constexpr int kFormat = 1;
+
+struct Settings {
+    fs::path path;
+    std::string package, module_name, compiler = "clang++",
+                                      standard = "c++23";
+    Strings headers, prelude, cflags, libs, pkg_config_path;
+    facade::Filters filters;
+    Strings validate; // compilers; empty: automatic
+    bool no_validate = false, require_all = false, publish = false,
+         inspect_only = false, print = false, force = false;
+    fs::path output;
+};
+
+[[noreturn]] void bad(const std::string &message) { throw Error(message, 2); }
+
+Settings parse(const Strings &args) {
+    Settings s;
+    bool validate_given = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto &a = args[i];
+        auto value = [&](std::string_view name) -> std::string {
+            if (a.size() > name.size() && a.starts_with(name) &&
+                a[name.size()] == '=') {
+                return a.substr(name.size() + 1);
+            }
+            if (i + 1 >= args.size()) {
+                bad(std::string(name) + " requires a value");
+            }
+            return args[++i];
+        };
+        auto is = [&](std::string_view name) {
+            return a == name || (a.starts_with(name) && a.size() > name.size() &&
+                                 a[name.size()] == '=');
+        };
+        if (is("--package")) {
+            s.package = value("--package");
+        } else if (is("--module")) {
+            s.module_name = value("--module");
+        } else if (is("--header")) {
+            s.headers.push_back(value("--header"));
+        } else if (is("--prelude")) {
+            s.prelude.push_back(value("--prelude"));
+        } else if (is("--namespace")) {
+            s.filters.namespaces.push_back(value("--namespace"));
+        } else if (is("--exclude")) {
+            s.filters.exclude.push_back(value("--exclude"));
+        } else if (is("--private-namespace")) {
+            s.filters.private_suffixes.push_back(value("--private-namespace"));
+        } else if (is("--export-dependency")) {
+            s.filters.export_dependencies.push_back(value("--export-dependency"));
+        } else if (is("--cflag")) {
+            s.cflags.push_back(value("--cflag"));
+        } else if (is("--lib")) {
+            s.libs.push_back(value("--lib"));
+        } else if (is("--pkg-config-path")) {
+            s.pkg_config_path.push_back(value("--pkg-config-path"));
+        } else if (is("--compiler")) {
+            s.compiler = value("--compiler");
+        } else if (is("--std")) {
+            s.standard = value("--std");
+        } else if (is("--output")) {
+            s.output = value("--output");
+        } else if (is("--validate")) {
+            validate_given = true;
+            for (const auto &c : split_args(value("--validate"))) {
+                std::string rest = c;
+                for (std::size_t comma; (comma = rest.find(',')) != std::string::npos;) {
+                    s.validate.push_back(rest.substr(0, comma));
+                    rest = rest.substr(comma + 1);
+                }
+                if (!rest.empty()) {
+                    s.validate.push_back(rest);
+                }
+            }
+        } else if (a == "--no-validate") {
+            s.no_validate = true;
+        } else if (a == "--require-all") {
+            s.require_all = true;
+        } else if (a == "--publish") {
+            s.publish = true;
+        } else if (a == "--inspect") {
+            s.inspect_only = true;
+        } else if (a == "--print") {
+            s.print = true;
+        } else if (a == "--force") {
+            s.force = true;
+        } else if (a == "-h" || a == "--help") {
+            throw Error(usage(), 0);
+        } else if (a.starts_with("-")) {
+            bad("unknown option " + a + "\n" + usage());
+        } else if (s.path.empty()) {
+            s.path = a;
+        } else {
+            bad("unexpected argument " + a);
+        }
+    }
+    if (s.no_validate && validate_given) {
+        bad("--validate and --no-validate are exclusive");
+    }
+    if (s.no_validate && s.publish) {
+        bad("--publish requires validation: an unvalidated interface never "
+            "replaces a published one");
+    }
+    return s;
+}
+
+std::string first_line(std::string_view text) {
+    auto t = trim(text);
+    auto nl = t.find('\n');
+    return nl == std::string::npos ? t : t.substr(0, nl);
+}
+
+// The first lines of a diagnostic, for reports.
+std::string excerpt(std::string_view text, std::size_t lines = 12) {
+    std::string out;
+    std::size_t n = 0;
+    std::istringstream in{std::string(text)};
+    for (std::string line; std::getline(in, line) && n < lines; ++n) {
+        out += line + "\n";
+    }
+    return out;
+}
+
+std::string sanitize_module(std::string_view name) {
+    std::string out;
+    for (char c : name) {
+        out += (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+                c == '.')
+                   ? c
+                   : '_';
+    }
+    if (out.empty() || std::isdigit(static_cast<unsigned char>(out[0])) != 0) {
+        out = "m_" + out;
+    }
+    return out;
+}
+
+// Package directory names in the registry: no separators or dot names.
+void check_component(const std::string &name, std::string_view what) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\\n") != std::string::npos || name.front() == '.') {
+        bad("invalid " + std::string(what) + " '" + name + "'");
+    }
+}
+
+struct Toolchain {
+    std::string path, version, family; // family: clang or gcc
+};
+
+Toolchain identify(const std::string &compiler) {
+    Toolchain t;
+    try {
+        t.path = find_executable(compiler);
+    } catch (const Error &) {
+        return t;
+    }
+    auto r = process(ProcessSpec{{t.path, "--version"}, {}, false});
+    t.version = first_line(r.output);
+    t.family = t.version.find("clang") != std::string::npos ? "clang" : "gcc";
+    return t;
+}
+
+int gcc_major(const Toolchain &t) {
+    auto r = process(ProcessSpec{{t.path, "-dumpversion"}, {}, false});
+    return std::atoi(first_line(r.output).c_str());
+}
+
+struct Step {
+    std::string name;
+    bool ok = false;
+    double ms = 0;
+    std::string diagnostics;
+};
+
+struct Validation {
+    Toolchain toolchain;
+    bool required = false;
+    std::vector<Step> steps;
+    bool ok() const {
+        return !steps.empty() && std::ranges::all_of(steps, &Step::ok);
+    }
+};
+
+Step run_step(std::string name, const Strings &args, const fs::path &scratch) {
+    Step step;
+    step.name = std::move(name);
+    const auto start = std::chrono::steady_clock::now();
+    ProcessSpec spec{args, scratch, false};
+    auto r = process(spec);
+    step.ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - start)
+                  .count();
+    step.ok = r.code == 0;
+    if (!step.ok) {
+        step.diagnostics = excerpt(r.stderr_output.empty() ? r.output
+                                                           : r.stderr_output);
+        if (step.diagnostics.empty()) {
+            step.diagnostics = "exit status " + std::to_string(r.code) + "\n";
+        }
+    }
+    return step;
+}
+
+struct Context {
+    Settings settings;
+    inspect::Project project;
+    facade::Spec spec;
+    facade::Facade facade;
+    ast::DumpResult dump;
+    Toolchain ast_compiler;
+    std::string interface_text;
+    std::vector<Validation> validations;
+    Strings compile_flags; // consumer flags for the interface
+    Strings link_flags;
+};
+
+std::string exported_name(const facade::Namespace &ns, const facade::Entry &e) {
+    std::string out;
+    for (const auto &p : ns.path) {
+        out += "::" + p;
+    }
+    return out + "::" + e.name;
+}
+
+bool gcc14_guarded(const facade::Namespace &ns, const facade::Entry &e) {
+    return facade::gcc14_redeclared(ns.path, e);
+}
+
+// An importer naming every exported name where it is exported: a name the
+// module does not export (or exports unusably) fails to compile.
+std::string probe_unit(const Context &c) {
+    std::ostringstream out;
+    out << "import " << c.facade.module_name << ";\n";
+    std::size_t n = 0;
+    for (const auto &ns : c.facade.namespaces) {
+        out << "namespace cxx_make_module_probe_" << n++ << " {\n";
+        for (const auto &e : ns.entries) {
+            bool guarded = gcc14_guarded(ns, e);
+            if (guarded) {
+                out << "#if !defined(__GNUC__) || defined(__clang__) || "
+                       "__GNUC__ >= 15\n";
+            }
+            out << "using " << exported_name(ns, e) << ";\n";
+            if (guarded) {
+                out << "#endif\n";
+            }
+        }
+        out << "}\n";
+    }
+    out << "int main() {}\n";
+    return out.str();
+}
+
+std::string header_unit(const Context &c) {
+    std::ostringstream out;
+    for (const auto &line : c.spec.prelude) {
+        out << line << '\n';
+    }
+    for (const auto &h : c.spec.headers) {
+        out << "#include " << h << '\n';
+    }
+    return out.str();
+}
+
+Validation validate(const Context &c, const Toolchain &t, bool required,
+                    const fs::path &interface, const fs::path &scratch) {
+    Validation v{t, required, {}};
+    const bool clang = t.family == "clang";
+    const auto dir = scratch / ("validate-" + std::to_string(::getpid()) + "-" +
+                                hash(t.path).substr(0, 8));
+    fs::create_directories(dir);
+    const auto &m = c.facade.module_name;
+    Strings base{t.path, "-std=" + c.settings.standard};
+    append(base, c.compile_flags);
+    Strings module_args;
+    fs::path bmi = dir / (m + (clang ? ".pcm" : ".gcm"));
+    if (clang) {
+        module_args.push_back("-fmodule-file=" + m + "=" + bmi.string());
+    } else {
+        write_file(dir / "module.map", m + " " + bmi.string() + "\n");
+        module_args = {"-fmodules-ts", "-fmodule-mapper=" + (dir / "module.map").string()};
+    }
+    auto object = dir / "interface.o";
+    {
+        Strings args = base;
+        if (clang) {
+            append(args, {"-fmodule-output=" + bmi.string(), "-x", "c++-module"});
+        } else {
+            append(args, module_args);
+            append(args, {"-x", "c++"});
+        }
+        append(args, {"-c", interface.string(), "-o", object.string()});
+        v.steps.push_back(run_step("interface", args, dir));
+        if (!v.steps.back().ok) {
+            return v;
+        }
+    }
+    // Every exported name is visible to an importer.
+    write_file(dir / "probe.cpp", probe_unit(c));
+    {
+        Strings args = base;
+        append(args, module_args);
+        append(args, {"-fsyntax-only", (dir / "probe.cpp").string()});
+        v.steps.push_back(run_step("names", args, dir));
+    }
+    // Headers and import in different translation units, linked with the
+    // library and the interface object, then run.
+    write_file(dir / "header_tu.cpp",
+               header_unit(c) + "int cxx_make_module_header_tu() { return 0; }\n");
+    write_file(dir / "import_tu.cpp",
+               "import " + m + ";\nint cxx_make_module_header_tu();\n"
+               "int main() { return cxx_make_module_header_tu(); }\n");
+    auto header_obj = dir / "header_tu.o", import_obj = dir / "import_tu.o";
+    {
+        Strings args = base;
+        append(args, {"-c", (dir / "header_tu.cpp").string(), "-o", header_obj.string()});
+        auto a = run_step("header unit", args, dir);
+        args = base;
+        append(args, module_args);
+        append(args, {"-c", (dir / "import_tu.cpp").string(), "-o", import_obj.string()});
+        auto b = run_step("importing unit", args, dir);
+        v.steps.push_back(a);
+        v.steps.push_back(b);
+        if (a.ok && b.ok) {
+            auto exe = dir / "consumer";
+            Strings link{t.path, header_obj.string(), import_obj.string(),
+                         object.string(), "-o", exe.string()};
+            append(link, c.link_flags);
+            v.steps.push_back(run_step("link", link, dir));
+            if (v.steps.back().ok) {
+                v.steps.push_back(run_step("run", {exe.string()}, dir));
+            }
+        }
+    }
+    // Headers then import in one translation unit (GCC 14 cannot merge the
+    // imported global module fragment with the same headers).
+    if (clang) {
+        write_file(dir / "same_tu.cpp",
+                   header_unit(c) + "import " + m + ";\nint main() {}\n");
+        Strings args = base;
+        append(args, module_args);
+        append(args, {"-fsyntax-only", (dir / "same_tu.cpp").string()});
+        v.steps.push_back(run_step("headers and import in one unit", args, dir));
+    }
+    return v;
+}
+
+std::string iso_time() {
+    auto now = std::chrono::floor<std::chrono::seconds>(
+        std::chrono::system_clock::now());
+    return std::format("{:%FT%TZ}", now);
+}
+
+std::string json_list(const Strings &items) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        out += (i ? ", " : "") + json::quote(items[i]);
+    }
+    return out + "]";
+}
+
+std::string generation_json(const Context &c, const std::string &interface_name) {
+    std::ostringstream out;
+    const auto &s = c.settings;
+    out << "{\n  \"format\": " << kFormat
+        << ",\n  \"generator\": {\"name\": \"cxx_make_module\", \"version\": "
+        << json::quote(kVersion) << "},\n  \"created\": " << json::quote(iso_time())
+        << ",\n  \"package\": {\"name\": " << json::quote(c.project.name)
+        << ", \"version\": " << json::quote(c.project.version)
+        << ", \"pkg-config\": " << json::quote(c.project.pkg_config)
+        << ", \"origin\": " << json::quote(c.project.origin)
+        << ", \"library-type\": " << json::quote(c.project.library_type)
+        << ", \"library-dir\": " << json::quote(c.project.library_dir)
+        << "},\n  \"module\": " << json::quote(c.facade.module_name)
+        << ",\n  \"interface\": {\"path\": " << json::quote(interface_name)
+        << ", \"sha256\": " << json::quote(hash(c.interface_text)) << "}"
+        << ",\n  \"options\": {\"headers\": " << json_list(c.spec.headers)
+        << ", \"prelude\": " << json_list(c.spec.prelude)
+        << ", \"roots\": " << json_list(c.spec.roots)
+        << ", \"namespaces\": " << json_list(s.filters.namespaces)
+        << ", \"exclude\": " << json_list(s.filters.exclude)
+        << ", \"private-namespaces\": " << json_list(s.filters.private_suffixes)
+        << ", \"export-dependencies\": " << json_list(s.filters.export_dependencies)
+        << ", \"std\": " << json::quote(s.standard)
+        << ", \"compile-flags\": " << json_list(c.compile_flags)
+        << ", \"link-flags\": " << json_list(c.link_flags) << "}"
+        << ",\n  \"inputs\": {\"compiler\": {\"path\": "
+        << json::quote(c.ast_compiler.path) << ", \"version\": "
+        << json::quote(c.ast_compiler.version) << "}, \"pc-files\": [";
+    for (std::size_t i = 0; i < c.project.pc_files.size(); ++i) {
+        const auto &f = c.project.pc_files[i];
+        std::error_code ec;
+        out << (i ? ", " : "") << "{\"path\": " << json::quote(f)
+            << ", \"sha256\": "
+            << json::quote(fs::exists(f, ec) ? file_hash(f) : "") << "}";
+    }
+    out << "], \"headers\": [";
+    for (std::size_t i = 0; i < c.project.headers.size(); ++i) {
+        const auto &f = c.project.headers[i];
+        out << (i ? ",\n    " : "\n    ") << "{\"path\": " << json::quote(f)
+            << ", \"sha256\": " << json::quote(file_hash(f)) << "}";
+    }
+    out << "]},\n  \"ast\": {\"bytes\": " << c.dump.dump.bytes
+        << ", \"max-depth\": " << c.dump.dump.max_depth
+        << ", \"declarations\": " << c.dump.dump.declarations.size()
+        << ", \"milliseconds\": " << static_cast<long>(c.dump.milliseconds)
+        << "},\n  \"report\": " << c.facade.report()
+        << ",\n  \"validation\": [";
+    for (std::size_t i = 0; i < c.validations.size(); ++i) {
+        const auto &v = c.validations[i];
+        out << (i ? ",\n    " : "\n    ") << "{\"compiler\": "
+            << json::quote(v.toolchain.path) << ", \"version\": "
+            << json::quote(v.toolchain.version) << ", \"required\": "
+            << (v.required ? "true" : "false") << ", \"ok\": "
+            << (v.ok() ? "true" : "false") << ", \"steps\": [";
+        for (std::size_t j = 0; j < v.steps.size(); ++j) {
+            const auto &st = v.steps[j];
+            out << (j ? ", " : "") << "{\"name\": " << json::quote(st.name)
+                << ", \"ok\": " << (st.ok ? "true" : "false")
+                << ", \"milliseconds\": " << static_cast<long>(st.ms);
+            if (!st.diagnostics.empty()) {
+                out << ", \"diagnostics\": " << json::quote(st.diagnostics);
+            }
+            out << '}';
+        }
+        out << "]}";
+    }
+    out << "\n  ]\n}\n";
+    return out.str();
+}
+
+std::string pc_key(std::string_view module_name) {
+    std::string key(module_name);
+    std::ranges::replace(key, '.', '_');
+    return key;
+}
+
+std::string package_dir_name(const Context &c) {
+    return c.project.pkg_config.empty() ? c.project.name : c.project.pkg_config;
+}
+
+std::string complementary_pc(const Context &c) {
+    const auto pkg = package_dir_name(c);
+    const auto &m = c.facade.module_name;
+    std::ostringstream out;
+    out << "# Generated by cxx_make_module " << kVersion
+        << ": C++ named module facade " << m << " for " << pkg << ".\n"
+        << "# The package's own .pc files are not modified; this package "
+           "adds the module\n# variables (see generation.json).\n"
+        << "prefix=${pcfiledir}/..\n"
+        << "cxx_modules_manifest=${prefix}/" << pkg << ".modules.json\n"
+        << "cxx_module_dir=${prefix}/modules\n"
+        << "cxx_modules=" << m << "\n"
+        << "cxx_module_" << pc_key(m) << "=${cxx_module_dir}/" << m << ".cppm\n"
+        << "cxx_module_generated=yes\n\n"
+        << "Name: " << pkg << "-modules\n"
+        << "Description: C++ named module " << m << " for " << pkg
+        << " (generated facade)\n"
+        << "Version: " << (c.project.version.empty() ? "0" : c.project.version)
+        << "\n";
+    if (!c.project.pkg_config.empty()) {
+        out << "Requires: " << c.project.pkg_config;
+        if (!c.project.version.empty()) {
+            out << " = " << c.project.version;
+        }
+        out << "\n";
+    }
+    Strings cflags, libs;
+    if (c.project.pkg_config.empty()) {
+        for (const auto &d : c.project.include_dirs) {
+            cflags.push_back("-I" + d);
+        }
+    }
+    append(cflags, c.settings.cflags);
+    for (const auto &l : c.link_flags) {
+        // Everything the conventional package does not already provide.
+        if (std::ranges::find(c.project.libs, l) == c.project.libs.end()) {
+            libs.push_back(l);
+        }
+    }
+    auto line = [](const Strings &items) {
+        std::string s;
+        for (const auto &i : items) {
+            s += " " + i;
+        }
+        return s;
+    };
+    out << "Cflags:" << line(cflags) << "\nLibs:" << line(libs) << "\n";
+    return out.str();
+}
+
+std::string manifest_json(const Context &c) {
+    const auto pkg = package_dir_name(c);
+    const auto &m = c.facade.module_name;
+    std::ostringstream out;
+    out << "{\n  \"version\": 1,\n  \"revision\": 1,\n  \"modules\": [\n    {\n"
+        << "      \"logical-name\": " << json::quote(m) << ",\n"
+        << "      \"source-path\": " << json::quote("modules/" + m + ".cppm") << ",\n"
+        << "      \"is-interface\": true,\n      \"is-std-library\": false,\n"
+        << "      \"local-arguments\": {\"include-directories\": "
+        << json_list(c.project.include_dirs) << "},\n"
+        << "      \"_cxx_execute\": {\"pkg-config\": " << json::quote(pkg + "-modules")
+        << ", \"package\": " << json::quote(c.project.pkg_config)
+        << ", \"imports\": [], \"generated\": true}\n    }\n  ],\n"
+        << "  \"_cxx_execute\": {\"manifest-version\": 1, \"package-version\": "
+        << json::quote(c.project.version) << ", \"generator\": "
+        << json::quote("cxx_make_module " + std::string(kVersion))
+        << ", \"link-note\": \"Link with pkg-config --libs " << pkg
+        << "-modules; compile the interface with your own compiler and flags "
+           "(no BMI is distributed).\"}\n}\n";
+    return out.str();
+}
+
+// Writes the package's files into dir (which exists and is private).
+void write_package(const Context &c, const fs::path &dir) {
+    const auto pkg = package_dir_name(c);
+    const auto &m = c.facade.module_name;
+    fs::create_directories(dir / "modules");
+    fs::create_directories(dir / "pkgconfig");
+    write_file(dir / "modules" / (m + ".cppm"), c.interface_text);
+    write_file(dir / (pkg + ".modules.json"), manifest_json(c));
+    write_file(dir / "pkgconfig" / (pkg + "-modules.pc"), complementary_pc(c));
+    write_file(dir / "generation.json", generation_json(c, "modules/" + m + ".cppm"));
+}
+
+void fsync_path(const fs::path &path) {
+    Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY));
+    if (fd.value >= 0) {
+        ::fsync(fd.value);
+    }
+}
+
+// Replaces registry/<name> by `staged` atomically: readers see the old
+// package or the new one, never a mixture. Returns the replaced copy's
+// path (to remove), empty when there was none.
+fs::path swap_into_place(const fs::path &staged, const fs::path &final_dir) {
+    std::error_code ec;
+    if (!fs::exists(final_dir, ec)) {
+        if (::rename(staged.c_str(), final_dir.c_str()) != 0) {
+            throw Error("cannot publish " + final_dir.string() + ": " +
+                        std::strerror(errno));
+        }
+        return {};
+    }
+#ifdef RENAME_EXCHANGE
+    if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, final_dir.c_str(),
+                    RENAME_EXCHANGE) == 0) {
+        return staged; // now holds the previous package
+    }
+#endif
+    // Without an exchange: move the old one aside first (a reader can find
+    // no package for that instant, never a partial one).
+    auto aside = final_dir.parent_path() /
+                 (".old-" + final_dir.filename().string() + "-" +
+                  std::to_string(::getpid()));
+    if (::rename(final_dir.c_str(), aside.c_str()) != 0 ||
+        ::rename(staged.c_str(), final_dir.c_str()) != 0) {
+        throw Error("cannot publish " + final_dir.string() + ": " +
+                    std::strerror(errno));
+    }
+    return aside;
+}
+
+void prepare_registry(const fs::path &root) {
+    // ~/.local/share may be shared-readable; the launcher's own
+    // directories are private.
+    fs::create_directories(root.parent_path().parent_path());
+    private_dir(root.parent_path());
+    private_dir(root);
+    require_safe_ancestors(root);
+}
+
+int publish(Context &c, const fs::path &staged_interface_dir, std::ostream &out) {
+    (void)staged_interface_dir;
+    const auto root = packages_root();
+    prepare_registry(root);
+    const auto name = package_dir_name(c);
+    check_component(name, "package name");
+    Lock lock(root / (".lock-" + name));
+    std::string pattern = (root / ".staging-XXXXXX").string();
+    if (::mkdtemp(pattern.data()) == nullptr) {
+        throw Error("cannot create staging directory in " + root.string());
+    }
+    const fs::path staged = pattern;
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            if (!path.empty()) {
+                fs::remove_all(path, ec);
+            }
+        }
+    } cleanup{staged};
+    write_package(c, staged);
+    fsync_path(staged);
+    const auto final_dir = root / name;
+    auto previous = swap_into_place(staged, final_dir);
+    cleanup.path = previous;
+    fsync_path(root);
+    out << "Published " << c.facade.module_name << " (" << name << " "
+        << c.project.version << ") in " << final_dir.string() << "\n";
+    return 0;
+}
+
+std::string choose_compiler_for_gcc() {
+    for (const auto *name : {"g++-15", "g++-14", "g++"}) {
+        auto t = identify(name);
+        if (!t.path.empty() && t.family == "gcc" && gcc_major(t) >= 14) {
+            return t.path;
+        }
+    }
+    return {};
+}
+
+int generate(Context &c, std::ostream &out, std::ostream &err) {
+    auto &s = c.settings;
+    inspect::Request request{s.path, s.package, s.pkg_config_path};
+    c.project = inspect::inspect(request);
+    if (s.inspect_only) {
+        out << c.project.json();
+        return 0;
+    }
+    c.ast_compiler = identify(s.compiler);
+    if (c.ast_compiler.path.empty()) {
+        throw Error("compiler not found: " + s.compiler +
+                        " (the AST is read with Clang: pass --compiler)",
+                    2);
+    }
+    if (c.ast_compiler.family != "clang") {
+        throw Error(s.compiler + " is not Clang: declarations are read from "
+                                 "Clang's AST (pass --compiler=clang++)",
+                    2);
+    }
+    if (!c.project.modules.empty() && !s.force) {
+        std::string list;
+        for (const auto &m : c.project.modules) {
+            list += "\n  " + m.name + ": " + m.source + " (" + m.origin + ")";
+        }
+        throw Error("the package already announces module interfaces:" + list +
+                        "\nuse them, or pass --force to generate a facade anyway",
+                    2);
+    }
+    // Headers: explicit, the umbrella header, or every public header.
+    c.spec.module_name = s.module_name.empty() ? sanitize_module(c.project.name)
+                                               : s.module_name;
+    if (!s.headers.empty()) {
+        for (const auto &h : s.headers) {
+            bool spelled = h.starts_with('<') || h.starts_with('"');
+            c.spec.headers.push_back(spelled ? h
+                                     : inspect::header_spelling(cxx::absolute(h),
+                                                                c.project.include_dirs)
+                                               .empty()
+                                         ? "<" + h + ">"
+                                         : inspect::header_spelling(
+                                               cxx::absolute(h), c.project.include_dirs));
+        }
+    } else if (!c.project.umbrella.empty()) {
+        c.spec.headers.push_back(c.project.umbrella.front());
+    } else {
+        for (const auto &h : c.project.headers) {
+            auto spelled = inspect::header_spelling(h, c.project.include_dirs);
+            if (!spelled.empty()) {
+                c.spec.headers.push_back(spelled);
+            }
+        }
+    }
+    if (c.spec.headers.empty()) {
+        throw Error("no header to build the facade from (pass --header)", 2);
+    }
+    c.spec.prelude = s.prelude;
+    c.spec.filters = s.filters;
+    // The package's headers: its include directories, or the listed
+    // headers' directories when the include directory is shared.
+    std::set<std::string> roots;
+    for (const auto &d : c.project.include_dirs) {
+        bool shared = d == "/usr/include" || d == "/usr/local/include" ||
+                      d.starts_with("/usr/include/");
+        if (!shared) {
+            roots.insert(d);
+        }
+    }
+    if (roots.empty()) {
+        for (const auto &h : c.project.headers) {
+            roots.insert(fs::path(h).parent_path().string());
+        }
+    }
+    c.spec.roots.assign(roots.begin(), roots.end());
+    // Consumer flags: the package's metadata, never its private build flags.
+    for (const auto &f : c.project.cflags) {
+        c.compile_flags.push_back(f);
+    }
+    if (c.project.pkg_config.empty()) {
+        for (const auto &d : c.project.include_dirs) {
+            c.compile_flags.push_back("-I" + d);
+        }
+    }
+    append(c.compile_flags, s.cflags);
+    c.link_flags = c.project.libs;
+    append(c.link_flags, s.libs);
+    if (!c.project.library_dir.empty() && !c.project.library_dir_is_default &&
+        (c.project.library_type == "shared" || c.project.library_type == "both")) {
+        c.link_flags.push_back("-Wl,-rpath," + c.project.library_dir);
+    }
+
+    // The AST of a unit including the headers, read while Clang writes it.
+    TempDir scratch(fs::temp_directory_path());
+    auto unit = scratch.path / "facade-ast.cpp";
+    write_file(unit, header_unit(c));
+    ast::DumpRequest dump_request;
+    dump_request.command = {c.ast_compiler.path, "-std=" + s.standard};
+    append(dump_request.command, c.compile_flags);
+    dump_request.source = unit;
+    dump_request.scratch = scratch.path;
+    c.dump = ast::dump_translation_unit(dump_request);
+    if (c.dump.process.code != 0) {
+        err << excerpt(c.dump.process.stderr_output, 40);
+        throw Error("the headers do not compile with " + c.ast_compiler.path +
+                        " and the package's flags",
+                    1);
+    }
+    c.facade = facade::build(c.dump.dump, c.spec);
+    std::ostringstream header;
+    header << "Generated by cxx_make_module " << kVersion << " (experimental): "
+           << "named module facade for " << c.project.name
+           << (c.project.version.empty() ? "" : " " + c.project.version) << ".\n"
+           << "Do not edit; regenerate. The headers stay the only "
+              "declarations: the module\n"
+           << "re-exports their names (" << c.facade.exported()
+           << "), see generation.json for what is not\n"
+           << "exported and why. Macros are not exported by named modules.";
+    c.interface_text = c.facade.interface_unit(c.spec, header.str());
+    if (c.facade.exported() == 0) {
+        err << "cxx_make_module: no name to export";
+        if (!c.facade.exclusions.empty()) {
+            err << " (" << c.facade.exclusions.size()
+                << " declarations excluded, e.g. "
+                << c.facade.exclusions.front().name << ": "
+                << c.facade.exclusions.front().reason << ")";
+        }
+        err << "\n";
+        return 1;
+    }
+
+    // Validation in the scratch directory, from the interface as written.
+    auto interface = scratch.path / (c.facade.module_name + ".cppm");
+    write_file(interface, c.interface_text);
+    bool valid = true;
+    if (!s.no_validate) {
+        Strings compilers = s.validate;
+        if (compilers.empty()) {
+            compilers.push_back(c.ast_compiler.path);
+            if (auto gcc = choose_compiler_for_gcc(); !gcc.empty()) {
+                compilers.push_back(gcc);
+            }
+        }
+        for (std::size_t i = 0; i < compilers.size(); ++i) {
+            auto t = identify(compilers[i]);
+            if (t.path.empty()) {
+                throw Error("compiler not found: " + compilers[i], 2);
+            }
+            bool required = s.require_all || i == 0 || !s.validate.empty();
+            c.validations.push_back(validate(c, t, required, interface, scratch.path));
+            const auto &v = c.validations.back();
+            err << "cxx_make_module: " << (v.ok() ? "valid" : "INVALID")
+                << " with " << t.path << (required ? "" : " (informative)") << "\n";
+            for (const auto &st : v.steps) {
+                if (!st.ok) {
+                    err << "  " << st.name << " failed:\n" << st.diagnostics;
+                }
+            }
+            if (!v.ok() && required) {
+                valid = false;
+            }
+        }
+    }
+    err << "cxx_make_module: " << c.facade.module_name << ": "
+        << c.facade.exported() << " names exported, "
+        << c.facade.exclusions.size() << " excluded (AST "
+        << c.dump.dump.bytes / (1024 * 1024) << " MB in "
+        << static_cast<long>(c.dump.milliseconds) << " ms)\n";
+    if (s.print) {
+        out << c.interface_text;
+    }
+    if (!valid) {
+        err << "cxx_make_module: validation failed; nothing published\n";
+        if (!s.output.empty()) {
+            // The rejected attempt, for inspection, next to the output.
+            write_package(c, s.output / ".rejected");
+        }
+        return 1;
+    }
+    if (!s.output.empty()) {
+        fs::create_directories(s.output);
+        write_package(c, s.output);
+        out << "Wrote " << (s.output / "modules" / (c.facade.module_name + ".cppm")).string()
+            << "\n";
+    }
+    if (s.publish) {
+        return publish(c, scratch.path, out);
+    }
+    if (s.output.empty() && !s.print) {
+        out << c.interface_text;
+    }
+    return 0;
+}
+
+} // namespace
+
+fs::path packages_root() {
+    return xdg("XDG_DATA_HOME", ".local/share") / "cxx_execute" / "packages";
+}
+
+std::string usage() {
+    return R"(usage: cxx_make_module [options] PATH | --package=NAME
+
+Generates a C++ named module facade (global module fragment including the
+headers, export-using of their names) for an installed library, read from
+Clang's AST. PATH is an installation prefix, a .pc file, an include
+directory or a header.
+
+  --package=NAME          pkg-config package (or one of several under PATH)
+  --module=NAME           module name (default: the package name)
+  --header=H              header to include (repeatable; default: the
+                          umbrella header, else every public header)
+  --prelude=LINE          preprocessor line before the includes
+  --namespace=NS          export only names inside NS (repeatable)
+  --exclude=NAME          never export NAME or names inside it
+  --private-namespace=S   another implementation-namespace suffix
+  --export-dependency=N   re-export a dependency's name N
+  --cflag=F, --lib=F      extra compile / link flags
+  --pkg-config-path=DIR   extra PKG_CONFIG_PATH entry
+  --compiler=C            Clang driver for the AST (default clang++)
+  --std=STD               language standard (default c++23)
+  --validate=C1,C2        compilers that validate the interface (default:
+                          the AST compiler, required, and GCC 14+ when
+                          installed, informative)
+  --require-all           every validating compiler must succeed
+  --no-validate           skip validation (not with --publish)
+  --output=DIR            write the package files to DIR
+  --publish               publish into the registry ()" +
+           std::string("$XDG_DATA_HOME/cxx_execute/packages") + R"()
+  --print                 print the interface
+  --inspect               print what was found about the package (JSON)
+  --force                 generate even if the package announces modules
+)";
+}
+
+int main(const Strings &args, std::ostream &out, std::ostream &err) {
+    try {
+        Context c;
+        c.settings = parse(args);
+        return generate(c, out, err);
+    } catch (const Error &e) {
+        if (e.code == 0) {
+            out << e.what();
+            return 0;
+        }
+        err << "cxx_make_module: " << e.what() << "\n";
+        return e.code == 0 ? 1 : e.code;
+    }
+}
+
+} // namespace cxx::modgen

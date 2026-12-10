@@ -30,6 +30,43 @@ int main() {
             require(r.stderr_output == "err_msg\n", "stderr mismatch");
         }
 
+        // 1b. Streamed stdout: chunks reach the sink as they are read (none
+        //     collected), stderr stays separate; a throwing sink stops the
+        //     process instead of draining it.
+        {
+            std::string streamed;
+            std::size_t chunks = 0;
+            ProcessSpec spec{{"/bin/sh", "-c",
+                              "head -c 3000000 /dev/zero | tr '\\0' x; "
+                              "echo err_msg >&2"},
+                             {},
+                             false};
+            spec.stdout_sink = [&](std::string_view data) {
+                streamed.append(data);
+                ++chunks;
+            };
+            auto r = process(spec);
+            require(r.code == 0, "streamed exit code");
+            require(r.output.empty(), "streamed output collected");
+            require(streamed.size() == 3000000 &&
+                        streamed.find_first_not_of('x') == std::string::npos,
+                    "streamed bytes");
+            require(chunks > 1, "streamed in chunks");
+            require(r.stderr_output == "err_msg\n", "stderr with a sink");
+
+            ProcessSpec endless{{"/bin/sh", "-c", "yes"}, {}, false};
+            endless.stdout_sink = [](std::string_view) {
+                throw Error("enough");
+            };
+            bool thrown = false;
+            try {
+                process(endless);
+            } catch (const Error &) {
+                thrown = true;
+            }
+            require(thrown, "throwing sink");
+        }
+
         // 2. Large simultaneous stdout + stderr without pipe deadlock.
         {
             auto r = process(ProcessSpec{

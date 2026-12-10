@@ -19,7 +19,8 @@ add_library(cxx_execute_lib STATIC
   src/util.cpp src/sha256.cpp src/execution.cpp src/process.cpp
   src/config.cpp src/dependency.cpp src/lookup.cpp
   src/metrics.cpp src/cache.cpp src/artifact_store.cpp src/flags.cpp src/toolchain.cpp src/pch.cpp
-  src/runner.cpp src/build.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp)
+  src/runner.cpp src/build.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp
+  src/clang_ast.cpp src/module_facade.cpp src/project_inspect.cpp src/make_module.cpp)
 target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(cxx_execute_lib PRIVATE -Wall -Wextra -Wpedantic)
@@ -39,6 +40,12 @@ add_executable(cxx_execute src/main.cpp)
 target_link_libraries(cxx_execute PRIVATE cxx_execute_lib)
 
 include(GNUInstallDirs)
+# Experimental: named module facades for installed libraries (stage 1;
+# the same implementation backs cxx_execute's "modules" commands).
+add_executable(cxx_make_module src/make_module_main.cpp)
+target_link_libraries(cxx_make_module PRIVATE cxx_execute_lib)
+target_include_directories(cxx_make_module PRIVATE src)
+
 install(TARGETS cxx_execute RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
@@ -53,6 +60,11 @@ if(ENABLE_TESTS)
   target_link_libraries(scan_tests PRIVATE cxx_execute_lib)
   target_include_directories(scan_tests PRIVATE src)
   add_test(NAME scan COMMAND scan_tests)
+
+  add_executable(modgen_tests tests/modgen_test.cpp)
+  target_link_libraries(modgen_tests PRIVATE cxx_execute_lib)
+  target_include_directories(modgen_tests PRIVATE src)
+  add_test(NAME modgen COMMAND modgen_tests)
 
   add_executable(process_tests tests/process_test.cpp)
   target_link_libraries(process_tests PRIVATE cxx_execute_lib)
@@ -78,5 +90,13 @@ if(ENABLE_TESTS)
     $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/build_integration.cpp $<TARGET_FILE:cxx_execute>)
   set_tests_properties(build_integration PROPERTIES TIMEOUT 900
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME make_module_integration COMMAND ${CMAKE_COMMAND} -E env
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-cache"
+    "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/script-config"
+    $<TARGET_FILE:cxx_execute> --compiler ${CMAKE_CXX_COMPILER} --no-pch
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_module_integration.cpp
+    $<TARGET_FILE:cxx_make_module>)
+  set_tests_properties(make_module_integration PROPERTIES TIMEOUT 900
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()

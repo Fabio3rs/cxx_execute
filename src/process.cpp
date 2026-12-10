@@ -198,12 +198,17 @@ struct ChildReaper {
     }
 };
 
-bool drain_fd(int fd, std::string &target) {
-    char buffer[16384];
+bool drain_fd(int fd, std::string &target,
+              const std::function<void(std::string_view)> *sink = nullptr) {
+    char buffer[65536];
     for (;;) {
         ssize_t n = ::read(fd, buffer, sizeof buffer);
         if (n > 0) {
-            target.append(buffer, static_cast<std::size_t>(n));
+            if (sink != nullptr && *sink) {
+                (*sink)(std::string_view(buffer, static_cast<std::size_t>(n)));
+            } else {
+                target.append(buffer, static_cast<std::size_t>(n));
+            }
             continue;
         }
         if (n == 0) {
@@ -485,7 +490,8 @@ std::vector<Result> run_processes(const std::vector<ProcessSpec> &specs,
             auto &child = active[a_idx];
             auto &res = results[child.index];
             if (stream == 0) {
-                if (!drain_fd(child.stdout_fd.value, res.output)) {
+                if (!drain_fd(child.stdout_fd.value, res.output,
+                              &specs[child.index].stdout_sink)) {
                     child.stdout_fd = Fd();
                 }
             } else if (stream == 1) {

@@ -714,6 +714,119 @@ libc++ do sistema e a do toolchain forem de versões diferentes, o executável
 pode falhar ao carregar `libc++.so` — prefira o Clang e a libc++ do mesmo
 pacote.
 
+### Fachadas de módulos para bibliotecas existentes (experimental)
+
+`cxx_make_module` gera uma interface de módulo nomeado (`.cppm`) para uma
+biblioteca C/C++ instalada que não tem módulo próprio. Ainda é uma ferramenta
+separada: o `cxx_execute` não a chama, e scripts usam o resultado com
+`--modules --package=<pkg>-modules --source=<interface>`.
+
+```sh
+cxx_make_module /opt/xlnt --output out/        # prefixo com lib/pkgconfig/xlnt.pc
+cxx_make_module --package=libcurl --print      # pacote pkg-config do sistema
+cxx_make_module /opt/xlnt --publish            # registro persistente
+cxx_make_module --inspect /opt/xlnt            # só a descoberta, em JSON
+```
+
+**Como a interface é feita**
+
+- A interface inclui os headers no global module fragment e reexporta os
+  nomes com `export namespace ns { using ::ns::nome; }`, a mesma estratégia
+  do módulo `std` da libc++. As declarações continuam anexadas ao módulo
+  global. Quem inclui os headers e quem importa o módulo nomeiam as mesmas
+  entidades, e não há definição duplicada: o objeto da interface só define o
+  inicializador do módulo. Templates, CTAD, ADL e friends ocultos funcionam
+  como com `#include`.
+- Os nomes vêm do AST do Clang (`-ast-dump=json`, sem corpos de função), lido
+  em streaming enquanto o compilador escreve. Esse dump tem centenas de MB e
+  passa de 100 níveis de profundidade. Não há parser C++ baseado em regex,
+  nem LLM, nem libclang. O Clang instalado é chamado como subprocesso.
+- Pertence ao pacote o que está nos seus diretórios de include. Os flags são
+  os de consumidor declarados nos metadados (`pkg-config --cflags/--libs`),
+  nunca os flags privados de build da biblioteca. Nada é configurado ou
+  compilado durante a descoberta.
+
+**O que é exportado**
+
+- **Exportado:** classes, enums (e os enumeradores sem escopo), funções e
+  overloads, operadores e literais, templates de classe, função, alias e
+  variável, concepts, typedefs, variáveis `inline` ou `extern`, namespaces
+  inline e funções `extern "C"`. Também as using-declarations do próprio
+  pacote e as using-directives, expandidas nome a nome, porque uma
+  using-directive não pode ser exportada.
+- **Não exportado, com o motivo no relatório:**
+  - linkage interno: `static`, namespace anônimo, `const` não `inline` em
+    escopo de namespace;
+  - namespaces de implementação (`detail`, `internal`, `impl`, e sufixos como
+    `CurlDetail`; mais com `--private-namespace`);
+  - identificadores reservados;
+  - declarações de namespaces que o pacote não define, como a forward
+    declaration de `xml::parser` no xlnt;
+  - namespace aliases;
+  - nomes das dependências e do `std`.
+- **Cobertos sem using-declaration própria:** especializações, deduction
+  guides e definições out-of-line.
+- **Tipos de dependências:** `--export-dependency=nlohmann::json` reexporta
+  explicitamente um tipo de dependência que aparece nas assinaturas.
+- **Macros:** módulos nomeados não exportam macros; quem precisa delas inclui
+  os headers.
+- **Overrides:** `--module`, `--header`, `--prelude`, `--namespace`,
+  `--exclude`, `--cflag` e `--lib`.
+
+**Validação**
+
+- Com cada compilador, a validação compila a interface e um importador que
+  nomeia cada nome exportado onde ele é exportado. Um nome ausente ou
+  inutilizável falha aqui, e não só quando a BMI compila. Depois ela linka e
+  executa um programa com uma TU que inclui os headers e outra que importa o
+  módulo. No Clang, também compila headers e `import` na mesma TU.
+- O Clang usado para o AST é obrigatório. O GCC 14+, quando instalado, é
+  informativo: o resultado vai para `generation.json`, a não ser que se passe
+  `--require-all`.
+- O GCC 14 não deduz argumentos de class template através de um class
+  template redeclarado em outro namespace. Esses nomes ficam sob
+  `#if !defined(__GNUC__) || defined(__clang__) || __GNUC__ >= 15`; o
+  namespace de origem continua exportando-os.
+
+**Arquivos e publicação**
+
+- **Arquivos gerados:**
+  - `modules/<módulo>.cppm`;
+  - `<pkg>.modules.json`, no formato do `libc++.modules.json` com a extensão
+    `_cxx_execute`;
+  - `pkgconfig/<pkg>-modules.pc`;
+  - `generation.json`, com proveniência, opções, entradas com SHA-256,
+    compilador, estatísticas do AST, exportações, exclusões e o relatório de
+    validação.
+- **O `.pc` complementar.** Segue a convenção do CppRequests
+  (`cxx_modules_manifest`, `cxx_module_dir`, `cxx_modules`,
+  `cxx_module_<nome>`) e declara `Requires: <pkg> = <versão>`. Os `.pc`
+  originais não mudam. Para uma biblioteca compartilhada num prefixo fora dos
+  diretórios do linker, ele acrescenta `-Wl,-rpath,<libdir>`.
+- **Nada de BMIs.** Nenhuma BMI é distribuída: cada consumidor compila a
+  interface com o próprio compilador e os próprios flags.
+- **Registro.** `--publish` publica em
+  `$XDG_DATA_HOME/cxx_execute/packages/<pkg>` (sem a variável,
+  `~/.local/share/cxx_execute/packages`), em diretórios privados.
+- **Publicação atômica.** A geração é montada num diretório de staging e
+  trocada com a anterior por `renameat2(RENAME_EXCHANGE)`, sob um lock por
+  pacote. Uma geração interrompida, que falha ou cuja validação falha não
+  substitui um pacote válido, e `--publish` exige validação.
+- **Recusas.**
+  - Um pacote que já anuncia módulos (variáveis `cxx_modules` ou um manifesto,
+    como o CppRequests) é recusado sem `--force`.
+  - Vários `.pc` sob um mesmo prefixo pedem `--package`.
+
+**Limitações conhecidas desta etapa**
+
+- **Árvore de fontes sem instalação.** É inspecionada (`compile_commands.json`
+  e replies da CMake File API existentes), mas ainda não é compilada e
+  instalada pela ferramenta.
+- **Pacotes só com CMake.** A configuração de pacote CMake de quem não tem
+  pkg-config ainda não é avaliada.
+- **Headers por convenção de nome.** Num diretório de include compartilhado
+  (`/usr/include`), os headers do pacote são os nomeados como ele.
+
 ### Banco de compilação
 
 `compile_commands = true` escreve `.cxxexecute/compile_commands.json` com os
