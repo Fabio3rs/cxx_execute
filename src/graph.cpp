@@ -157,7 +157,7 @@ std::vector<GraphProblem> DependencyGraph::problems() const {
                 }
                 continue;
             }
-            if (!provided.contains(r.name)) {
+            if (!provided.contains(r.name) && !external.contains(r.name)) {
                 // The standard library modules are built from the
                 // toolchain's sources, which nothing here provides.
                 const bool standard = r.name == "std" || r.name == "std.compat";

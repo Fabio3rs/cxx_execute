@@ -88,11 +88,13 @@ inline Env isolated(const fs::path &root) {
     for (const auto *key :
          {"CXX", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LDLIBS", "CPATH",
           "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH",
-          "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"}) {
+          "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES", "CXX_MODULE_PATH"}) {
         e.erase(key);
     }
     e["XDG_CACHE_HOME"] = (root / "cache").string();
     e["XDG_CONFIG_HOME"] = (root / "config").string();
+    // Module search: no registry or module directory of the user's.
+    e["XDG_DATA_HOME"] = (root / "data").string();
     return e;
 }
 

@@ -94,6 +94,8 @@ class Invocation {
     fs::path script_;
     std::vector<BuildUnit> units_;         // the script first, then sources
     std::vector<BuildUnit> initial_units_; // before module resolution
+    std::map<std::string, Strings> prebuilt_rejections_;
+    bool prebuilt_usable(const PrebuiltModule &m, std::string &why);
     std::string selection_;
     Strings program_;
 
@@ -837,6 +839,54 @@ void Invocation::scan_units(const std::vector<std::size_t> &which) {
     run(base_compiler_, external, true);
 }
 
+// Whether this compiler, with the program's flags, can import a prebuilt
+// interface: a BMI belongs to one compiler build and its language options,
+// so it is never assumed compatible. One import probe, remembered per
+// (toolchain, flags, BMI contents).
+bool Invocation::prebuilt_usable(const PrebuiltModule &m, std::string &why) {
+    const bool clang = compiler_.family == "clang";
+    const auto key =
+        hash(pack({std::string(format_version), compiler_.identity,
+                   pack(compiler_.compile_flags), m.name, m.bmi_digest}));
+    const auto memo = cache_.root / "metadata" / ("prebuilt-" + key);
+    if (safe_file(memo)) {
+        auto text = read_file(memo);
+        if (text == "usable\n") {
+            return true;
+        }
+        why = text;
+        return false;
+    }
+    TempDir temp(cache_.root / "temporary");
+    const auto source = temp.path / "import.cpp";
+    write_file(source, "import " + m.name + ";\n");
+    Strings args = compiler_.command;
+    append(args, compiler_.compile_flags);
+    if (clang) {
+        args.push_back("-fmodule-file=" + m.name + "=" + m.bmi.string());
+    } else {
+        const auto map = temp.path / "module.map";
+        write_file(map, m.name + " " + m.bmi.string() + "\n");
+        append(args, {"-fmodules-ts", "-fmodule-mapper=" + map.string()});
+    }
+    append(args, {"-fsyntax-only", source.string()});
+    auto result = process(ProcessSpec{args, temp.path});
+    const bool usable = result.code == 0;
+    if (!usable) {
+        why = "this compiler cannot import it (built by another compiler "
+              "or with other options)";
+        auto first = result.output.substr(0, result.output.find('\n'));
+        if (!first.empty()) {
+            why += ": " + first;
+        }
+    }
+    try {
+        atomic_write(memo, usable ? std::string("usable\n") : why);
+    } catch (const Error &) {
+    }
+    return usable;
+}
+
 // Finds the providers of the modules the units import and nothing
 // provides yet, adds them (their units, packages and flags), scans what
 // was added, and repeats until every import is provided or known to be
@@ -881,18 +931,26 @@ void Invocation::resolve_modules() {
                     o_, base_compiler_, cache_, log_, policy_);
             }
             searched = true;
-            auto search = modules_->find(name, dir, rejected);
-            for (const auto &a : search.absent) {
-                receipt_.add_probe(a);
-            }
-            if (!search.provider) {
-                attempted.insert(name);
-                missing.emplace(name, std::move(search));
-                continue;
-            }
-            auto &p = *search.provider;
-            log_.message("Module " + name + ": " + p.where);
-            if (p.origin == ProviderOrigin::Prebuilt) {
+            // A prebuilt interface this compiler cannot read is rejected
+            // and the search goes on below it.
+            ProviderSearch search;
+            bool accepted_prebuilt = false;
+            for (std::size_t tries = 0;; ++tries) {
+                search = modules_->find(name, dir, rejected);
+                if (tries > rejected.size()) {
+                    throw Error("module " + name +
+                                    ": the provider search "
+                                    "returned a rejected interface again",
+                                70);
+                }
+                for (const auto &a : search.absent) {
+                    receipt_.add_probe(a);
+                }
+                if (!search.provider ||
+                    search.provider->origin != ProviderOrigin::Prebuilt) {
+                    break;
+                }
+                const auto &p = *search.provider;
                 PrebuiltModule m;
                 m.name = name;
                 m.bmi = p.bmi;
@@ -901,9 +959,37 @@ void Invocation::resolve_modules() {
                 record.add_file(p.bmi);
                 m.record = record.files().front();
                 m.bmi_digest = hex(m.record.digest);
-                prebuilt_.push_back(std::move(m));
+                std::string why;
+                if (prebuilt_usable(m, why)) {
+                    log_.message("Module " + name + ": " + p.where);
+                    if (!p.installed) {
+                        receipt_.add_record(m.record); // a project input
+                    }
+                    prebuilt_.push_back(std::move(m));
+                    accepted_prebuilt = true;
+                    break;
+                }
+                log_.message("Module " + name + ": " + p.bmi.string() +
+                             " rejected: " + why);
+                std::error_code ec;
+                auto canonical = fs::weakly_canonical(p.bmi, ec);
+                rejected.insert((ec ? p.bmi : canonical).string());
+                prebuilt_rejections_[name].push_back(p.bmi.string() + ": " +
+                                                     why);
+            }
+            if (accepted_prebuilt) {
                 continue;
             }
+            if (!search.provider) {
+                attempted.insert(name);
+                for (const auto &r : prebuilt_rejections_[name]) {
+                    search.rejected.push_back(r);
+                }
+                missing.emplace(name, std::move(search));
+                continue;
+            }
+            auto &p = *search.provider;
+            log_.message("Module " + name + ": " + p.where);
             // Packages are libraries added by themselves: auto_link = off
             // refuses them unless selected explicitly.
             for (const auto &pkg : p.packages) {
@@ -1144,6 +1230,9 @@ void Invocation::order_module_units() {
     }
 
     DependencyGraph graph;
+    for (const auto &p : prebuilt_) {
+        graph.external.insert(p.name);
+    }
     for (const auto &u : units_) {
         graph.units.push_back(*u.scan);
         graph.toolchains.push_back(compiler_.identity);

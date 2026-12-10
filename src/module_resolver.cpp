@@ -785,7 +785,8 @@ ProviderSearch ModuleResolver::find(const std::string &name,
                                   .string()};
             for (const auto &f : files) {
                 ++counters_.point_lookups;
-                if (path_state(f) != PathState::File) {
+                if (path_state(f) != PathState::File ||
+                    exclude.contains(canonical_string(f))) {
                     continue;
                 }
                 std::string why;
@@ -798,6 +799,7 @@ ProviderSearch ModuleResolver::find(const std::string &name,
                 p.bmi = f;
                 p.directory = entry.directory;
                 p.origin = ProviderOrigin::Prebuilt;
+                p.installed = installed_module_origin(entry.origin);
                 p.where = "prebuilt interface in module path (" + entry.origin +
                           "): " + f;
                 if (!out.provider) {

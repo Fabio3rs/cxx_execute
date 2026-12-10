@@ -239,6 +239,8 @@ std::string_view problem_name(GraphProblemKind kind);
 struct DependencyGraph {
     std::vector<DependencyScanResult> units;
     std::vector<std::string> toolchains; // per unit
+    // Modules provided outside the units (prebuilt interfaces).
+    std::set<std::string> external;
 
     std::vector<GraphProblem> problems() const;
     // Units in an order where every module provider precedes its users;
