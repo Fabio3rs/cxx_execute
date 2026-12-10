@@ -971,4 +971,30 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     return c;
 }
 
+Strings runtime_library_flags(const Compiler &compiler) {
+    const fs::path manifest = compiler.std_module_manifest;
+    if (!manifest.is_absolute() ||
+        manifest.filename() != "libc++.modules.json") {
+        return {};
+    }
+    std::error_code ec;
+    const auto library = manifest.parent_path() / "libc++.so.1";
+    const auto real = fs::canonical(library, ec);
+    if (ec) {
+        return {}; // static only, or not there
+    }
+    // The loader's default directories (ld.so.conf's multiarch ones too).
+    const auto dir = real.parent_path();
+    const auto parent = dir.parent_path().string();
+    const auto name = dir.filename().string();
+    const bool system = dir == "/lib" || dir == "/usr/lib" || dir == "/lib64" ||
+                        dir == "/usr/lib64" || dir == "/usr/local/lib" ||
+                        ((parent == "/lib" || parent == "/usr/lib") &&
+                         name.find("-linux-") != std::string::npos);
+    if (system) {
+        return {};
+    }
+    return {"-Wl,-rpath," + fs::canonical(manifest.parent_path(), ec).string()};
+}
+
 } // namespace cxx

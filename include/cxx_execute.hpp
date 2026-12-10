@@ -22,7 +22,7 @@ using Strings = std::vector<std::string>;
 using Clock = std::chrono::steady_clock;
 
 // Version 2: typed binary file metadata and raw digests in manifests.
-inline constexpr std::string_view format_version = "cxx_execute-cache-2";
+inline constexpr std::string_view format_version = "cxx_execute-cache-3";
 
 struct Error : std::runtime_error {
     int code;
@@ -637,6 +637,11 @@ Compiler discover(const Options &options, Cache &cache, Log &log,
 std::string environment_identity();
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
+// Link flags that make the program load the C++ standard library it was
+// linked with: a toolchain's own libc++ (beside its module manifest)
+// outside the loader's default directories gets an rpath; a system one
+// nothing. Otherwise the loader finds an older system libc++ first.
+Strings runtime_library_flags(const Compiler &compiler);
 // Discovers the files a compilation and a link read. This implementation
 // costs no extra process: the compiler and the linker write dependency files
 // while they run (-MD, --dependency-file). A scanning step that must run

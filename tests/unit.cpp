@@ -182,6 +182,24 @@ int main() {
                     root / "first/header.hpp",
                 "symlink before dot-dot");
 
+        {
+            // A toolchain's own libc++ is loaded at run time through an
+            // rpath; a system one, or another standard library, needs none.
+            Compiler c;
+            auto lib = root / "toolchain/lib/x86_64-unknown-linux-gnu";
+            fs::create_directories(lib);
+            write_file(lib / "libc++.modules.json", "{}");
+            c.std_module_manifest = (lib / "libc++.modules.json").string();
+            require(runtime_library_flags(c).empty(), "no libc++.so.1");
+            write_file(lib / "libc++.so.1.0", "");
+            fs::create_symlink("libc++.so.1.0", lib / "libc++.so.1");
+            require(runtime_library_flags(c) ==
+                        Strings{"-Wl,-rpath," + fs::canonical(lib).string()},
+                    "toolchain libc++ rpath");
+            c.std_module_manifest = "<NOT PRESENT>";
+            require(runtime_library_flags(c).empty(), "libstdc++ no rpath");
+        }
+
         write_file(root / "first/sub/header.hpp", "same contents");
         require(file_hash(root / "first/sub/header.hpp") ==
                     hash("same contents"),

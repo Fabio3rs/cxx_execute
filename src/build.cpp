@@ -978,6 +978,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         invocation.inputs.push_back(s.object.string());
     }
     append(invocation.link, options_.flags.libs);
+    append(invocation.link, runtime_library_flags(compiler_));
     if (compiler_.link_dependencies()) {
         append(invocation.link, DependencyScanner::link_arguments(linkdeps));
     }

@@ -1510,6 +1510,7 @@ int Invocation::build_single() {
                                                        o.script, script, log));
             }
             append(out.link, o.flags.libs);
+            append(out.link, runtime_library_flags(compiler));
             if (compiler.link_dependencies()) {
                 append(out.link, DependencyScanner::link_arguments(linkdeps));
             }
