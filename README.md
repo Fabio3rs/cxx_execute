@@ -631,7 +631,7 @@ clang-scan-deps):
 |---|---|---|
 | interfaces, partições de interface e internas, unidades de implementação, cadeias de módulos | sim | sim |
 | BMI reduzida | — | `-fmodules-reduced-bmi` quando aceito |
-| `import std` / `std.compat` | não (erro) | com `-stdlib=libc++` (via `-print-library-module-manifest-path`) |
+| `import std` / `std.compat` | não (erro com sugestão) | com a libc++ selecionada (`-stdlib=libc++` ou padrão do Clang), via `-print-library-module-manifest-path` |
 | header units (`import <x>;`) | não (erro) | não (erro) |
 | ciclos e provedores ausentes | erro com o caminho | erro com o caminho |
 
@@ -639,10 +639,35 @@ O manifesto `libc++.modules.json` e os fontes que ele lista (`std.cppm`,
 `std.compat.cppm`) são lidos como arquivos da toolchain: aceitos se pertencem
 ao root ou ao usuário e nem eles nem o diretório são graváveis por outros (o
 caso de uma libc++ instalada pela distribuição). Quando o `import std` não tem
-provedor, o erro diz o motivo: GCC, libstdc++ selecionada, manifesto ausente ou
-não confiável. O caminho do manifesto é perguntado ao Clang uma vez, junto com
-a identificação da toolchain, e o manifesto entra nos arquivos dela: mudá-lo
-muda a toolchain. Ausente, as pastas de biblioteca do Clang são observadas, e
+provedor, o erro diz o motivo: GCC, biblioteca sem manifesto, manifesto
+ausente ou não confiável. O caminho do manifesto é perguntado ao Clang uma vez,
+com as flags de compilação, junto com a identificação da toolchain. Por isso
+vale a biblioteca padrão efetivamente selecionada: `-stdlib=libc++`, ou um
+Clang configurado para libc++ por padrão. O manifesto entra nos arquivos da
+toolchain: mudá-lo muda a toolchain.
+
+O launcher nunca troca a libstdc++ pela libc++ nem escolhe outro compilador
+sozinho, porque isso pode mudar a ABI do programa. Quando falta o `std`, o erro
+traz uma sugestão concreta. Ela vem de sondagens feitas só nesse caminho de
+erro: a libc++ do mesmo Clang, ou um `clang++` (ou `clang++-N`) do `PATH` com
+os módulos da libc++. Por exemplo:
+
+```text
+cxx_execute: import std: no standard library module source: the standard library these flags select has no module manifest (not installed: <NOT PRESENT>)
+  hint: this Clang's libc++ has them: pass --cxxflag=-stdlib=libc++, or add cxxflags = ["-stdlib=libc++"] to ~/.config/cxx_execute/config.conf (libc++ and libstdc++ are not ABI-compatible: C++ libraries the script links must use the same one)
+```
+
+Escolhida a toolchain uma vez, na configuração global:
+
+```toml
+compiler = "/caminho/do/clang++"
+cxxflags = ["-stdlib=libc++"]
+```
+
+o script do início roda sem flags (`chmod +x teste.cpp; ./teste.cpp`): o
+`import std` ativa os módulos (`modules = auto`), o módulo `std` é construído
+uma vez por toolchain e reutilizado por todos os scripts, e as execuções
+seguintes são hits diretos. Ausente, as pastas de biblioteca do Clang são observadas, e
 instalar os módulos da libc++ depois também muda a toolchain.
 
 As BMIs/CMIs ficam no store (global ou do workspace), nunca em `gcm.cache/`.

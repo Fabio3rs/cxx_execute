@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -165,25 +166,20 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
     std::vector<BuildUnit> out;
     why.clear();
     if (compiler.family != "clang") {
-        why = "only Clang with libc++ installs standard library module "
-              "sources here (GCC 14 and libstdc++ have none)";
+        why = "GCC 14 and its libstdc++ install no standard library module "
+              "sources this launcher can use (only Clang's module manifest "
+              "is read)";
         return out;
     }
-    if (std::ranges::find(compiler.compile_flags, "-stdlib=libc++") ==
-        compiler.compile_flags.end()) {
-        why = "the standard library modules need libc++: pass "
-              "--cxxflag=-stdlib=libc++ (libstdc++ installs none)";
-        return out;
-    }
-    // Asked once, with the toolchain's identity.
+    // Asked once, with the toolchain's identity and these flags.
     const auto &manifest = compiler.std_module_manifest;
     if (manifest.empty() || manifest.front() != '/') {
-        why = "the compiler names no libc++.modules.json (" +
-              std::string(manifest.empty()
-                              ? "-print-library-module-manifest-path "
-                                "is not supported"
-                              : "not installed: " + manifest) +
-              "); install libc++'s modules for this Clang";
+        why = manifest.empty()
+                  ? "this Clang does not support "
+                    "-print-library-module-manifest-path (Clang 19+)"
+                  : "the standard library these flags select has no module "
+                    "manifest (not installed: " +
+                        manifest + ")";
         return out;
     }
     if (!trusted_toolchain_file(manifest)) {
@@ -239,6 +235,57 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
         out.push_back(std::move(unit));
     }
     return out;
+}
+
+std::string standard_library_suggestion(const Compiler &compiler) {
+    // A manifest that exists, as a Clang prints it with these arguments.
+    auto manifest_with = [](Strings args) {
+        append(args, {"-stdlib=libc++", "-print-library-module-manifest-path"});
+        auto r = process(ProcessSpec{args, {}, false});
+        auto path = trim(r.output);
+        return r.code == 0 && path.starts_with('/') &&
+               fs::is_regular_file(path) && trusted_toolchain_file(path);
+    };
+    const auto config =
+        (xdg("XDG_CONFIG_HOME", ".config") / "cxx_execute/config.conf")
+            .string();
+    const std::string abi =
+        " (libc++ and libstdc++ are not ABI-compatible: C++ libraries the "
+        "script links must use the same one)";
+    if (compiler.family == "clang" &&
+        std::ranges::find(compiler.compile_flags, "-stdlib=libc++") ==
+            compiler.compile_flags.end()) {
+        Strings args = compiler.command;
+        append(args, compiler.compile_flags);
+        if (manifest_with(args)) {
+            return "this Clang's libc++ has them: pass "
+                   "--cxxflag=-stdlib=libc++, or add cxxflags = "
+                   "[\"-stdlib=libc++\"] to " +
+                   config + abi;
+        }
+    }
+    Strings candidates{"clang++"};
+    for (int version = 30; version >= 19; --version) {
+        candidates.push_back("clang++-" + std::to_string(version));
+    }
+    std::set<std::string> seen{fs::weakly_canonical(compiler.command.front())};
+    for (const auto &name : candidates) {
+        std::string path;
+        try {
+            path = find_executable(name);
+        } catch (const Error &) {
+            continue;
+        }
+        if (!seen.insert(fs::weakly_canonical(path).string()).second) {
+            continue;
+        }
+        if (manifest_with({path})) {
+            return path + " with libc++ has them: run with --compiler " + path +
+                   " --cxxflag=-stdlib=libc++, or add compiler = \"" + path +
+                   "\" and cxxflags = [\"-stdlib=libc++\"] to " + config + abi;
+        }
+    }
+    return {};
 }
 
 fs::path compile_commands_record(const ArtifactStore &store,

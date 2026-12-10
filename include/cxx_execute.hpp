@@ -576,9 +576,10 @@ struct Compiler {
     std::string family, identity;
     Manifest toolchain;
     Strings include_roots, library_roots;
-    // What `-stdlib=libc++ -print-library-module-manifest-path` printed
-    // (Clang 19+: libc++.modules.json, or "<NOT PRESENT>"); empty when the
-    // driver lacks the option.
+    // What `-print-library-module-manifest-path` printed with the compile
+    // flags, so for the standard library they select (Clang 19+: e.g.
+    // libc++.modules.json, or "<NOT PRESENT>"); empty when the driver lacks
+    // the option.
     std::string std_module_manifest;
     CompilerCapabilities capabilities;
     bool cacheable = true;

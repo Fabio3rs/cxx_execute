@@ -61,12 +61,17 @@ struct BuildUnit {
 void run_graph(const std::vector<std::vector<std::size_t>> &after,
                unsigned limit, const std::function<void(std::size_t)> &work);
 
-// The standard library modules a toolchain can build: Clang with libc++
-// (-print-library-module-manifest-path). Empty when unavailable.
-// The standard library's module units the toolchain installs (libc++'s
+// The module units of the standard library the compile flags select
+// (Clang: the manifest -print-library-module-manifest-path names, e.g.
 // libc++.modules.json). Empty when there are none, with the reason in why.
+// Runs no process: the manifest was found with the toolchain.
 std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
                                                 std::string &why);
+// After standard_library_modules() found none: what would provide them,
+// as a configuration to choose (never applied by itself: another standard
+// library or compiler can change the program's ABI). Probes the selected
+// Clang with libc++, then the Clangs on PATH; empty when none would.
+std::string standard_library_suggestion(const Compiler &compiler);
 
 // One entry of compile_commands.json.
 struct CompileCommand {

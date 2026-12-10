@@ -502,10 +502,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         });
     }
 
-    // Where libc++ installed its module sources (import std); read only by
-    // Clang, but the family is not known yet.
-    specs[LibraryModules] =
-        spec({"-stdlib=libc++", "-print-library-module-manifest-path"}, false);
+    // Where the standard library selected by these flags (-stdlib, or the
+    // driver's default) installed its module sources (import std); read
+    // only by Clang, but the family is not known yet.
+    specs[LibraryModules] = spec({"-print-library-module-manifest-path"}, true);
     specs[PchContentValidation] =
         spec({"-fpch-validate-input-files-content", "-fsyntax-only", "-x",
               "c++", "/dev/null"},

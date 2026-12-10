@@ -824,12 +824,18 @@ int main() {
                         "missing module manifest: " + why);
                 compiler.std_module_manifest.clear();
                 require(standard_library_modules(compiler, why).empty() &&
-                            why.find("not supported") != std::string::npos,
+                            why.find("does not support") != std::string::npos,
                         "unsupported option: " + why);
+                // The manifest decides, not the flags: a Clang configured
+                // for libc++ by default needs no -stdlib.
                 compiler.compile_flags = {};
+                compiler.std_module_manifest = installed.string();
+                require(standard_library_modules(compiler, why).size() == 2,
+                        "default libc++ refused: " + why);
+                compiler.family = "gcc";
                 require(standard_library_modules(compiler, why).empty() &&
-                            why.find("-stdlib=libc++") != std::string::npos,
-                        "libstdc++ selected: " + why);
+                            why.find("GCC") != std::string::npos,
+                        "GCC: " + why);
             }
         }
 

@@ -614,3 +614,29 @@ Corrigido no caminho: a primeira versão gravava o estado com `atomic_write`
 vazio. O estado é só uma pista. Perdido ou corrompido num crash, ele fica
 inválido e o próximo build coleta. Por isso agora é gravado com rename e sem
 `fsync`.
+
+# Passo 5: `modules = auto` e `import std` sem flags — 10/12/2026
+
+O teste léxico agora roda em toda execução, inclusive nos hits, para decidir
+o `modules = auto`. Medido contra o passo 4 (grupos `isolated` com GCC e
+`modules`, 6 amostras, mediana / p95 em ms):
+
+| Caso | atual | passo 4 |
+|---|---:|---:|
+| `source` hit | 2.97 / 3.17 | 2.86 / 3.16 |
+| `strict` hit | 5.08 / 5.82 | 5.08 / 5.49 |
+| rastreamento: hit | 3.07 / 3.51 | 3.01 / 4.10 |
+| `source` edição | 348.2 / 366.7 | 353.8 / 361.8 |
+| módulos: hit | 2.98 / 4.72 | 3.12 / 4.41 |
+| módulos: `strict` hit | 6.89 / 7.32 | 6.96 / 7.60 |
+
+As diferenças ficam dentro do ruído. Com um script de 21 KB (400 funções),
+300 hits seguidos levaram 2.45–2.57 ms por execução nos dois launchers.
+
+Com a configuração global `compiler = "<clang++ 23>"` e `cxxflags =
+["-stdlib=libc++"]`, o `teste.cpp` do objetivo roda com `./teste.cpp`. A
+primeira execução constrói o módulo `std` (~2.4 s, uma vez por toolchain); um
+script novo que importa `std` leva ~440 ms; o hit, 3 ms. Um `import std` dentro
+de um header (invisível ao teste léxico) custa uma compilação tradicional que
+falha (os erros não aparecem) e uma varredura antes do build com módulos;
+`modules = true` no `.cxx.conf` do script evita essa primeira tentativa.

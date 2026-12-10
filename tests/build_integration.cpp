@@ -711,6 +711,56 @@ int main(int argc, char **argv) {
                      "plain build diagnostics shown: " + r.err);
          }},
 
+        {"import_std_without_flags",
+         [&](Fixture &f) {
+             // The goal: chmod +x teste.cpp; ./teste.cpp, once a toolchain
+             // with standard library modules is configured. Before that,
+             // the error says which configuration would provide them;
+             // nothing switches the library or the compiler by itself.
+             if (!libcxx_modules) {
+                 throw Skip("Clang with libc++ module sources required");
+             }
+             auto teste = f.file("teste.cpp",
+                                 "#!/usr/bin/env cxx_execute\n\nimport std;\n\n"
+                                 "int main() {\n"
+                                 "    std::println(\"Quem é Python?\");\n"
+                                 "    std::println(\"Conheço apenas Monty "
+                                 "Python\");\n}\n");
+             fs::permissions(teste, fs::perms::owner_exec,
+                             fs::perm_options::add);
+
+             // This Clang, with libstdc++: libc++ suggested, with the ABI
+             // caveat.
+             auto r = f.script(clang_modules, {}, teste, 2);
+             contains(r.err, "import std: no standard library module source");
+             contains(r.err, "hint: this Clang's libc++ has them");
+             contains(r.err, "cxxflags = [\"-stdlib=libc++\"]");
+             contains(r.err, "ABI");
+             // GCC: a Clang on PATH that has them.
+             if (!gcc_modules.empty()) {
+                 auto g = f.script(gcc_modules, {}, teste, 2);
+                 contains(g.err, "hint: ");
+                 contains(g.err, "with libc++ has them: run with --compiler ");
+             }
+
+             // Configured once, globally: then no flag at all.
+             write(f.root / "config/cxx_execute/config.conf",
+                   "compiler = \"" + clang_modules +
+                       "\"\ncxxflags = [\"-stdlib=libc++\"]\n");
+             Env path{{"PATH", fs::path(exe).parent_path().string() + ":" +
+                                   f.env["PATH"]}};
+             auto e = f.env;
+             e["PATH"] = path["PATH"];
+             auto direct = run({teste.string()}, e, f.src);
+             require(direct.code == 0, direct.err);
+             require(direct.out ==
+                         "Quem é Python?\nConheço apenas Monty Python\n",
+                     direct.out);
+             // Again: a direct hit.
+             auto hit = run({teste.string()}, e, f.src);
+             require(hit.code == 0 && hit.out == direct.out, hit.err);
+         }},
+
         {"scanner_identity_kept",
          [](Fixture &f) {
              // clang-scan-deps is identified once per toolchain, and again

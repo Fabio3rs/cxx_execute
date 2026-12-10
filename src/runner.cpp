@@ -703,10 +703,13 @@ void Invocation::order_module_units() {
                 std::ranges::none_of(available, [&](const auto &u) {
                     return u.provides.front() == name;
                 })) {
+                auto suggestion = standard_library_suggestion(compiler_);
                 throw Error(
                     std::string("import ") + name +
                         ": no standard library module source: " +
-                        (why.empty() ? "the manifest does not list it" : why),
+                        (why.empty() ? "the manifest does not list it" : why) +
+                        (suggestion.empty() ? std::string()
+                                            : "\n  hint: " + suggestion),
                     2);
             }
         }
