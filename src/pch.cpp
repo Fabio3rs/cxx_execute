@@ -244,6 +244,10 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         if (!pch.manifest.valid(reason, refreshed)) {
             throw Error("PCH inputs changed during construction: " + reason);
         }
+        if (!window.clock_stable()) {
+            throw Error("wall clock changed or was unavailable during PCH "
+                        "construction");
+        }
     } catch (const std::exception &e) {
         compiler.cacheable = false;
         compiler.bypass_reason = e.what();

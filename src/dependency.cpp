@@ -459,11 +459,35 @@ void Manifest::add_probe(const ProbeRecord &record) {
     }
 }
 
+namespace {
+std::int64_t timestamp_ns(const timespec &time) {
+    return static_cast<std::int64_t>(time.tv_sec) * 1'000'000'000 +
+           time.tv_nsec;
+}
+
+std::optional<std::pair<std::int64_t, std::int64_t>>
+sample_wall_offset(timespec &realtime) {
+    timespec before{}, after{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &before) != 0 ||
+        ::clock_gettime(CLOCK_REALTIME, &realtime) != 0 ||
+        ::clock_gettime(CLOCK_MONOTONIC, &after) != 0) {
+        return std::nullopt;
+    }
+    return std::pair{timestamp_ns(realtime) - timestamp_ns(after),
+                     timestamp_ns(realtime) - timestamp_ns(before)};
+}
+} // namespace
+
 InputWindow InputWindow::open() {
     timespec first{};
-    ::clock_gettime(CLOCK_REALTIME_COARSE, &first);
-    timespec opening = first;
-    ::clock_gettime(CLOCK_REALTIME, &opening);
+    timespec opening{};
+    if (::clock_gettime(CLOCK_REALTIME_COARSE, &first) != 0) {
+        return {0, 0, {}, false};
+    }
+    auto offset = sample_wall_offset(opening);
+    if (!offset) {
+        return {0, 0, {}, false};
+    }
 
     // A multigrain inode timestamp can exceed the current coarse clock,
     // and a delayed tick can advance that clock to a value still before
@@ -475,15 +499,31 @@ InputWindow InputWindow::open() {
         if (now.tv_sec > opening.tv_sec ||
             (now.tv_sec == opening.tv_sec && now.tv_nsec > opening.tv_nsec)) {
             return {static_cast<std::int64_t>(now.tv_sec),
-                    static_cast<std::uint32_t>(now.tv_nsec)};
+                    static_cast<std::uint32_t>(now.tv_nsec), offset};
         }
         timespec pause{0, 100'000};
         ::nanosleep(&pause, nullptr);
-        ::clock_gettime(CLOCK_REALTIME_COARSE, &now);
+        if (::clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0 ||
+            timestamp_ns(now) < timestamp_ns(first)) {
+            return {0, 0, {}, false};
+        }
     }
     // If the coarse clock fails to catch up, keep the conservative bound.
     return {static_cast<std::int64_t>(first.tv_sec),
-            static_cast<std::uint32_t>(first.tv_nsec)};
+            static_cast<std::uint32_t>(first.tv_nsec), offset};
+}
+
+bool InputWindow::clock_stable() const {
+    if (!clock_ok || !wall_offset) {
+        return clock_ok;
+    }
+    timespec now{};
+    auto offset = sample_wall_offset(now);
+    // Allow rounding differences between the two clocks. A larger
+    // nonoverlapping offset indicates a discontinuous wall-clock change.
+    constexpr std::int64_t tolerance_ns = 1'000;
+    return offset && offset->first <= wall_offset->second + tolerance_ns &&
+           wall_offset->first <= offset->second + tolerance_ns;
 }
 
 bool InputWindow::touched(const FileStat &stat) const {
@@ -497,6 +537,9 @@ bool InputWindow::touched(const FileStat &stat) const {
 std::string Manifest::changed_in(const InputWindow &window,
                                  const fs::path &excluded,
                                  bool recorded) const {
+    if (!window.clock_stable()) {
+        return "wall clock changed or was unavailable";
+    }
     for (const auto &f : files_) {
         if (!excluded.empty() && within(f.path, excluded)) {
             continue;

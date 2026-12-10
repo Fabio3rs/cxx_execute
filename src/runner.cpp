@@ -1680,6 +1680,10 @@ int Invocation::build_single() {
 
         begin = Clock::now();
         Strings libraries;
+        if (compiler.cacheable && !window.clock_stable()) {
+            compiler.cacheable = false;
+            compiler.bypass_reason = "wall clock changed or was unavailable";
+        }
         if (compiler.cacheable) {
             try {
                 std::string contents;

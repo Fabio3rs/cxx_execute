@@ -383,8 +383,12 @@ PathState path_state(const std::string &path);
 struct InputWindow {
     std::int64_t sec = 0;
     std::uint32_t nsec = 0;
+    // Bounds on realtime minus monotonic, bracketed by two clock reads.
+    std::optional<std::pair<std::int64_t, std::int64_t>> wall_offset;
+    bool clock_ok = true;
 
     static InputWindow open();
+    bool clock_stable() const;
     bool touched(const FileStat &stat) const;
 };
 

@@ -347,7 +347,7 @@ int main() {
         }
 
         {
-            const InputWindow window{12, 100};
+            const InputWindow window{12, 100, {}};
             FileStat s{};
             s.exists = true;
             s.mtime_sec = s.ctime_sec = 12;
@@ -361,6 +361,11 @@ int main() {
             s.ctime_sec = 13;
             s.ctime_nsec = 0;
             require(window.touched(s), "a stamp in the next second counts");
+            const InputWindow unavailable{0, 0, {}, false};
+            require(
+                Manifest{}.changed_in(unavailable, {}, false) ==
+                    "wall clock changed or was unavailable",
+                "unavailable clock prevents publication even without inputs");
         }
 
         {
@@ -385,8 +390,8 @@ int main() {
                 "const char *s = \"__has_include(UNKNOWN)\";\n"
                 "int big = 1'000'000; // __has_include(UNKNOWN)\n";
             // These lookup cases exercise path discovery and invalidation.
-            const InputWindow stable{std::numeric_limits<std::int64_t>::max(),
-                                     0};
+            const InputWindow stable{
+                std::numeric_limits<std::int64_t>::max(), 0, {}};
             IncludeLookups lookups({a.string(), b.string()}, root / "excluded",
                                    false);
             Manifest m;
@@ -438,7 +443,7 @@ int main() {
                 IncludeLookups during({b.string()}, root / "excluded", false);
                 during.add_source(src / "main.cpp", "#include <lib/x.hpp>\n");
                 Manifest changed;
-                during.record(changed, {sec, nsec});
+                during.record(changed, {sec, nsec, {}});
             } catch (const Error &e) {
                 rejected =
                     std::string_view(e.what()).ends_with(candidate.string());

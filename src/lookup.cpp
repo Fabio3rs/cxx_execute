@@ -593,6 +593,9 @@ void IncludeLookups::record(Manifest &manifest, const InputWindow &window) {
     // A found candidate stamped after the window opened (or reached
     // through a directory or symlink created then) may not be the state
     // the compilation saw.
+    if (!window.clock_stable()) {
+        throw Error("wall clock changed or was unavailable");
+    }
     for (const auto &[candidate, directory] : found) {
         if (window.touched(file_stat(candidate))) {
             throw Error("include candidate changed during compilation: " +
