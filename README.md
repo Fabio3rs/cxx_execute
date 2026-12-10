@@ -483,11 +483,32 @@ toolchains diferentes. Ciclos de include protegidos por guards não são
 problemas.
 
 Resultados completos ficam no store global (`DependencyScan`). A identidade
-cobre o conteúdo do fonte, a toolchain, o backend e a versão do scanner, as
-flags efetivas, a PCH, o cwd, o ambiente relevante e a versão do formato. A
-validade cobre todos os arquivos lidos e os diretórios de busca, inclusive o de
-cada unidade, de modo que um header novo que sombreie outro invalida o
-resultado. Resultados parciais ou inconclusivos nunca são armazenados.
+cobre o fonte, a toolchain, o backend e a versão do scanner, as flags efetivas,
+a PCH, o cwd, o ambiente relevante e a versão do formato. A validade cobre os
+headers lidos e os diretórios de busca, inclusive o de cada unidade, de modo que
+um header novo que sombreie outro invalida o resultado. Resultados parciais ou
+inconclusivos nunca são armazenados.
+
+Do fonte, a identidade guarda a **assinatura de dependências**, não o texto
+inteiro. A assinatura é formada por cada linha de diretiva (`#` ou `%:`, depois
+da junção de linhas) e cada linha de `module`/`import`, na ordem e com o número
+da linha física. É a mesma visão que o `clang-scan-deps` tem ao minimizar um
+fonte às suas diretivas.
+
+O resto do texto não muda o que é incluído ou importado. Assim, editar o corpo
+do programa (`std::println("Texto alterado")`) reaproveita o scan, e só a
+unidade é recompilada. Mudar um include, uma macro, uma condição ou um import,
+ou deslocar uma diretiva para outra linha, refaz o scan.
+
+Não há assinatura, e vale o texto inteiro, quando o resto pode importar ou
+quando a tokenização do launcher pode divergir da do compilador:
+
+- `_Pragma`, `__pragma` ou `__COUNTER__` fora de comentários e literais;
+- comentário de bloco ou raw string sem fechamento;
+- linha de `import`/`module` continuada na linha seguinte.
+
+Depois do scan, o fonte é relido e precisa ter a mesma assinatura; senão o
+resultado não é armazenado.
 
 ### Pacotes
 

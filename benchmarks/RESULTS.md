@@ -674,3 +674,65 @@ compartilhado, mas dependeria dos tipos e formatos usados. Não foi feita.
 
 No mesmo build, o link de dois objetos com a libc++ leva ~50–60 ms, com o `ld`
 padrão. É candidato da Etapa 9.2 (linker).
+
+# Passo 6.2: assinatura de dependências — 10/12/2026
+
+Antes, a chave do scan guardado incluía o hash do texto inteiro do fonte, então
+qualquer edição refazia o scan. Agora a chave usa a assinatura de dependências:
+as linhas de diretiva e de `module`/`import`, cada uma com o número da linha
+física (ver README). O fonte deixa de estar entre os inputs validados do
+resultado. Uma edição do corpo reaproveita o scan; os headers continuam
+validados como antes.
+
+Não há assinatura, e o texto inteiro continua na chave, nestes casos:
+
+- `_Pragma`, `__pragma` ou `__COUNTER__` no texto;
+- comentário de bloco ou raw string sem fechamento;
+- `import`/`module` continuado na linha seguinte.
+
+Em todos eles o resto do texto pode alterar o estado do pré-processador, ou o
+lexer do launcher pode divergir do compilador.
+
+Uma versão anterior procurava `__LINE__` e `#line` no texto do script. Ela foi
+trocada pelos números de linha na assinatura, porque não cobria uma macro de
+header que expande para `__LINE__` e é usada num `#if` do script. O custo da
+troca é que inserir linhas acima de uma diretiva refaz o scan.
+
+`--timings` de uma edição de `import std` (Clang 23, libc++):
+`Dependency scan` foi de 12.0–17.7 ms para 0.7–1.0 ms.
+
+Benchmark contra o passo 5 (15 amostras, ordem alternada, medianas em ms;
+dados em `scripting-results-step6.json`):
+
+| Caso | Passo 5 | Passo 6.2 |
+|---|---:|---:|
+| módulos g++-14, script editado | 138.9 | 124.5 |
+| módulos clang++, script editado | 110.8 | 100.5 |
+| `import std`, edição | 439.8 | 423.2 |
+| hits (módulos, std, repositório) | 2.8–6.7 | 2.9–6.5 |
+| repositório, `--rebuild` com rastreamento | 406.5 | 405.5 |
+
+Os hits e os casos com `--rebuild` não mudam: neles o scan já não rodava ou
+continua rodando por causa do `--rebuild`.
+
+## 6.1, 6.3 e 6.4: avaliados, não implementados
+
+- **Plano persistido (6.1).** Depois da 6.2, as etapas que um plano guardado
+  evitaria custam, numa edição: `Dependency scan` ~1 ms, `Module graph` 0.08 ms
+  e `Build planning` 0.09 ms. Num hit, o binário é encontrado antes de qualquer
+  plano (~3 ms no total). A resolução de pacotes já tem cache próprio. Um
+  formato novo, com versionamento e invalidação, economizaria menos de 1 ms.
+  Não foi feito.
+- **Caches internos do scanner (6.3).** O `clang-scan-deps` não expõe nenhuma
+  forma de persistir entre processos o cache de diretivas ou de filesystem. O
+  roteiro também proíbe serializar estruturas internas do LLVM. Com a 6.2, o
+  scanner só roda quando as diretivas ou os headers mudam; nesse caso, todas as
+  unidades passam por um único processo, numa compilation database. Não foi
+  feito.
+- **Artefatos intermediários (6.4).** Objetos, BMIs (Clang e GCC) e PCH já são
+  reutilizados. No perfil da 6.5, a BMI do `std` carrega em 2.6 ms. O tempo da
+  unidade está na instanciação e na geração de código do próprio script, que
+  nenhum artefato persistível evita sem depender dos tipos usados. A
+  `PrecompiledPreamble` do clangd serve à análise, não à geração de código. O
+  maior custo restante do launcher numa edição é o link (~50–60 ms), tema da
+  Etapa 9. Nenhum artefato novo foi adicionado.

@@ -107,6 +107,18 @@ struct ScanRequest {
 struct ModuleDirectives {
     bool found = false;
     std::vector<std::string> header_units; // "<vector>", "\"x.hpp\""
+    // The text a dependency scan depends on: every directive line (# or %:,
+    // verbatim after line splicing, from the # to the end of the line) and
+    // every module or import line, in order, each with its physical line
+    // number. What the rest says cannot change which files are included or
+    // which modules imported, so two texts with the same signature scan
+    // alike given the same headers (the view clang-scan-deps itself takes
+    // when it minimizes a source to its directives). None when the rest can
+    // matter or this lexing may differ from the compiler's: _Pragma,
+    // __pragma or __COUNTER__ outside comments and literals (preprocessor
+    // state changed where they are used), an unterminated block comment or
+    // raw string, or a module or import line continued on the next line.
+    std::optional<std::string> signature;
 };
 ModuleDirectives module_directives(std::string_view source);
 bool declares_modules(std::string_view source);
@@ -169,6 +181,8 @@ class Scanner {
         std::string text;
         ScanBackend backend = ScanBackend::Legacy;
         std::string identity;
+        // The source's dependency signature, when it keys the scan.
+        std::optional<std::string> signature;
         bool cacheable = false;
         // The search directories' states, taken before the scan.
         Manifest search;
@@ -188,7 +202,8 @@ class Scanner {
                 const std::vector<std::size_t> &units);
 
     Strings flags_for(const ScanRequest &request) const;
-    ScanBackend select(const ScanRequest &request, std::string_view text);
+    ScanBackend select(const ScanRequest &request,
+                       const ModuleDirectives &directives);
     std::string cache_identity(const ScanRequest &request, ScanBackend backend);
     DependencyScanResult run(const ScanRequest &request, ScanBackend backend,
                              const std::string &text,

@@ -226,8 +226,10 @@ DependencyScanResult DependencyScanResult::parse(std::string_view data) {
 }
 
 namespace {
-// Translation phase 2: removes backslash-newline pairs.
-std::string spliced(std::string_view source) {
+// Translation phase 2: removes backslash-newline pairs (their positions in
+// the result, in order, go to splices).
+std::string spliced(std::string_view source,
+                    std::vector<std::size_t> *splices = nullptr) {
     std::string out;
     out.reserve(source.size());
     for (std::size_t i = 0; i < source.size(); ++i) {
@@ -239,11 +241,17 @@ std::string spliced(std::string_view source) {
             }
             if (j < source.size() && source[j] == '\n') {
                 i = j;
+                if (splices != nullptr) {
+                    splices->push_back(out.size());
+                }
                 continue;
             }
             if (j + 1 < source.size() && source[j] == '\r' &&
                 source[j + 1] == '\n') {
                 i = j + 1;
+                if (splices != nullptr) {
+                    splices->push_back(out.size());
+                }
                 continue;
             }
         }
@@ -264,9 +272,37 @@ bool identifier_char(char c) {
 
 ModuleDirectives module_directives(std::string_view source) {
     ModuleDirectives out;
-    const auto text = spliced(source);
+    std::vector<std::size_t> splices;
+    const auto text = spliced(source, &splices);
     const auto n = text.size();
     std::size_t i = 0;
+
+    // The dependency signature (see ModuleDirectives::signature).
+    std::string signature;
+    bool hazard = false;
+    auto offset = [&](std::string_view token) {
+        return static_cast<std::size_t>(token.data() - text.data());
+    };
+    auto line_end = [&](std::size_t from) {
+        auto end = text.find('\n', from);
+        return end == std::string::npos ? n : end;
+    };
+    // Each entry is "<physical line> <text>\n": what depends on line numbers
+    // (__LINE__ in a condition, even through a header's macro) then sees an
+    // entry change. Offsets come in increasing order.
+    std::size_t counted = 0, line = 1, splice = 0;
+    auto entry = [&](std::size_t start, std::size_t end) {
+        for (; counted < start; ++counted) {
+            line += text[counted] == '\n' ? 1 : 0;
+        }
+        for (; splice < splices.size() && splices[splice] <= start; ++splice) {
+            ++line;
+        }
+        signature += std::to_string(line);
+        signature.push_back(' ');
+        signature.append(text, start, end - start);
+        signature.push_back('\n');
+    };
 
     // The kinds of token this needs: identifiers, a few punctuators and
     // header names; literals and comments are skipped whole.
@@ -292,7 +328,11 @@ ModuleDirectives module_directives(std::string_view source) {
         }
         auto close = ")" + text.substr(quote + 1, open - quote - 1) + "\"";
         auto end = text.find(close, open + 1);
-        return end == std::string::npos ? n : end + close.size();
+        if (end == std::string::npos) {
+            hazard = true; // the rest is hidden here, maybe not there
+            return n;
+        }
+        return end + close.size();
     };
     auto next = [&]() -> Token {
         for (;;) {
@@ -312,6 +352,7 @@ ModuleDirectives module_directives(std::string_view source) {
             }
             if (text.compare(i, 2, "/*") == 0) {
                 auto end = text.find("*/", i + 2);
+                hazard = hazard || end == std::string::npos;
                 i = end == std::string::npos ? n : end + 2;
                 continue; // a comment is whitespace, even across lines
             }
@@ -331,19 +372,26 @@ ModuleDirectives module_directives(std::string_view source) {
                     if (word == "R" || word == "u8R" || word == "uR" ||
                         word == "UR" || word == "LR") {
                         i = skip_raw(i);
-                        return {Kind::Other, word};
+                        return {Kind::Other, std::string_view(text).substr(
+                                                 start, i - start)};
                     }
                     if (word == "u8" || word == "u" || word == "U" ||
                         word == "L") {
                         i = skip_literal(i);
-                        return {Kind::Other, word};
+                        return {Kind::Other, std::string_view(text).substr(
+                                                 start, i - start)};
                     }
                 }
                 if (i < n && text[i] == '\'' &&
                     (word == "u8" || word == "u" || word == "U" ||
                      word == "L")) {
                     i = skip_literal(i);
-                    return {Kind::Other, word};
+                    return {Kind::Other,
+                            std::string_view(text).substr(start, i - start)};
+                }
+                if (word == "_Pragma" || word == "__pragma" ||
+                    word == "__COUNTER__") {
+                    hazard = true;
                 }
                 return {Kind::Identifier, word};
             }
@@ -398,21 +446,28 @@ ModuleDirectives module_directives(std::string_view source) {
         if (!first) {
             continue;
         }
-        if (t.text == "#") {
+        const bool digraph = t.text == "%" && i < n && text[i] == ':';
+        if (t.text == "#" || digraph) {
             // A directive: its line is not C++ tokens (#define X import y;).
-            while (i < n && text[i] != '\n') {
+            const auto start = offset(t.text);
+            std::size_t end = n;
+            while (i < n) {
+                const auto before = i;
                 auto u = next();
                 if (u.kind == Kind::Newline || u.kind == Kind::End) {
+                    end = u.kind == Kind::Newline ? i - 1 : before;
                     line_start = true;
                     break;
                 }
             }
+            entry(start, end);
             continue;
         }
         if (t.kind != Kind::Identifier) {
             continue;
         }
         auto keyword = t;
+        const auto line_start_offset = offset(t.text);
         if (keyword.text == "export") {
             keyword = next();
             if (keyword.kind == Kind::Newline) {
@@ -424,6 +479,9 @@ ModuleDirectives module_directives(std::string_view source) {
             (keyword.text != "module" && keyword.text != "import")) {
             continue;
         }
+        // A candidate module or import line, whole (a false candidate only
+        // makes the signature longer).
+        entry(line_start_offset, line_end(line_start_offset));
         // Header names are lexed only here (after import).
         while (i < n && (text[i] == ' ' || text[i] == '\t')) {
             ++i;
@@ -442,11 +500,15 @@ ModuleDirectives module_directives(std::string_view source) {
         auto after = next();
         if (after.kind == Kind::Newline) {
             line_start = true;
+            hazard = true; // continued on the next line
         }
         const bool directive = after.kind == Kind::Identifier ||
                                after.text == ":" ||
                                (keyword.text == "module" && after.text == ";");
         out.found = out.found || directive;
+    }
+    if (!hazard) {
+        out.signature = std::move(signature);
     }
     return out;
 }
@@ -739,11 +801,12 @@ Strings Scanner::flags_for(const ScanRequest &request) const {
     return flags;
 }
 
-ScanBackend Scanner::select(const ScanRequest &request, std::string_view text) {
+ScanBackend Scanner::select(const ScanRequest &request,
+                            const ModuleDirectives &directives) {
     if (request.backend != ScanBackend::Auto) {
         return request.backend;
     }
-    if (!declares_modules(text)) {
+    if (!directives.found) {
         return ScanBackend::Legacy;
     }
     if (compiler_.family == "clang") {
@@ -786,14 +849,20 @@ std::optional<DependencyScanResult> Scanner::lookup(const ScanRequest &request,
                                                     Pending &pending) {
     pending.window = InputWindow::open();
     pending.text = read_file(request.source);
-    pending.backend = select(request, pending.text);
+    const auto directives = module_directives(pending.text);
+    pending.backend = select(request, directives);
     pending.cacheable = request.use_cache && compiler_.cacheable;
     if (!pending.cacheable) {
         return std::nullopt;
     }
+    // Keyed on the dependency signature when there is one: an edit outside
+    // directives and module lines (the program itself) reuses the scan.
+    pending.signature = directives.signature;
     pending.identity = artifact_identity(
         ArtifactKind::DependencyScan, compiler_.identity, {},
-        cache_identity(request, pending.backend), {hash(pending.text)});
+        cache_identity(request, pending.backend),
+        {pending.signature ? "signature:" + hash(*pending.signature)
+                           : "text:" + hash(pending.text)});
     auto store = ArtifactStore::global(cache_);
     if (auto found =
             store.lookup(ArtifactKind::DependencyScan, compiler_.identity,
@@ -857,7 +926,13 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
             artifact.toolchain = compiler_.identity;
             artifact.flags = flags_for(request);
             artifact.validation = ValidationPolicy::External;
-            artifact.inputs.add_file(request.source);
+            // The source is in the identity: its text, or its signature
+            // (then its other contents are free to change, and are not
+            // recorded).
+            const auto source = cxx::absolute(request.source).string();
+            if (!pending.signature) {
+                artifact.inputs.add_file(request.source);
+            }
             // New files in the search path could change what is found:
             // the lookups the scanned files make are observed, with the
             // search directories as they were before the scan.
@@ -873,6 +948,9 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
                 if (f.path.starts_with('<')) {
                     continue; // the built-in prefix, part of the identity
                 }
+                if (pending.signature && f.path == source) {
+                    continue;
+                }
                 artifact.inputs.add_file(f.path, &contents);
                 lookups.add_file(f.path, contents);
             }
@@ -884,6 +962,16 @@ DependencyScanResult Scanner::complete(const ScanRequest &request,
                 result.status = ScanStatus::Inconclusive;
                 result.diagnostics.push_back(
                     "input changed while scanning (not cached): " + changed);
+                return result;
+            }
+            // The source is not among the inputs then: read again, it must
+            // still have the signature the scan was keyed on.
+            if (pending.signature &&
+                module_directives(read_file(request.source)).signature !=
+                    pending.signature) {
+                result.status = ScanStatus::Inconclusive;
+                result.diagnostics.push_back(
+                    "source changed while scanning (not cached)");
                 return result;
             }
             // After: a candidate changed meanwhile only prevents caching.

@@ -171,6 +171,49 @@ void test_declares_modules() {
           "header units");
 }
 
+void test_signature() {
+    auto sig = [](std::string_view text) {
+        return module_directives(text).signature;
+    };
+    const std::string head = "#include <vector>\n#define N 3\nimport std;\n";
+    const auto base = sig(head + "int main(){ std::println(\"a\"); }\n");
+    check(base.has_value(), "signature of a plain script");
+    check(base == sig(head + "int main(){ std::println(\"b {}\", N); }\n"
+                             "// a comment\nint f(){ return 'x'; }\n"),
+          "body edits keep the signature");
+    check(base != sig("#include <map>\n#define N 3\nimport std;\n"
+                      "int main(){}\n"),
+          "include change");
+    check(base != sig("#include <vector>\n#define N 4\nimport std;\n"
+                      "int main(){}\n"),
+          "macro change");
+    check(base != sig("#include <vector>\n#define N 3\nimport std.compat;\n"
+                      "int main(){}\n"),
+          "import change");
+    check(base != sig("\n" + head + "int main(){}\n"),
+          "directives moved to other lines");
+    check(base != sig("#include \\\n<vector>\n#define N 3\nimport std;\n"
+                      "int main(){}\n"),
+          "spliced lines count as physical lines");
+    check(sig("int a;\n%:include <x>\n") != sig("int a;\n%:include <y>\n"),
+          "digraph directives");
+    check(sig("int a;\n#if 0\nint b;\n#endif\n") !=
+              sig("int a;\n#if 1\nint b;\n#endif\n"),
+          "conditions");
+    check(sig("auto s = \"#include <x>\";\n") ==
+              sig("auto s = \"#include <y>\";\n"),
+          "directive spellings in literals are body");
+    check(sig("auto s = R\"(\n#include <x>\n)\";\n") ==
+              sig("auto s = R\"(\n#include <y>\n)\";\n"),
+          "raw strings are body");
+    for (const char *hazard :
+         {"_Pragma(\"push_macro(\\\"N\\\")\")\n", "int x = __COUNTER__;\n",
+          "/* open\n#include <x>\n", "auto s = R\"(\n#include <x>\n",
+          "import\nstd;\n"}) {
+        check(!sig(hazard).has_value(), std::string("no signature: ") + hazard);
+    }
+}
+
 void test_depfile(const fs::path &root) {
     TempDir dir(root);
     const auto d = dir.path;
@@ -339,6 +382,7 @@ int main() {
         test_json();
         test_p1689();
         test_declares_modules();
+        test_signature();
         test_depfile(fs::temp_directory_path());
         test_graph();
         test_records();

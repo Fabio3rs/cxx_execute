@@ -354,6 +354,82 @@ int main(int argc, char **argv) {
              }
          }},
 
+        {"scan_reused_across_body_edits",
+         [](Fixture &f) {
+             // The stored scan is keyed on the dependency signature: an
+             // edit outside directives reuses it; a directive edit, a
+             // header change or a moved directive does not.
+             auto h = f.file("v.hpp", "#define V 6\n");
+             auto p = f.file("b.cpp", "");
+             auto hit = "Scan cache: HIT " + p.string();
+             for (auto &c : compilers) {
+                 auto body = [&](int value) {
+                     write(p, "#include \"v.hpp\"\n"
+                              "int main(){return V + " +
+                                  std::to_string(value) + ";}\n");
+                 };
+                 write(h, "#define V 6\n");
+                 body(0);
+                 // Strict: the default mode trusts a hit without
+                 // revalidating headers.
+                 auto run = [&](int expected) {
+                     return f.script(c,
+                                     {"--dependency-tracking", "--verbose",
+                                      "--cache=strict"},
+                                     p, expected);
+                 };
+                 run(6);
+                 body(1);
+                 auto edited = run(7);
+                 contains(edited.err, hit);
+                 contains(edited.err, "Binary cache: MISS");
+                 write(h, "#define V 8\n");
+                 excludes(run(9).err, hit);
+                 write(p, "#include \"v.hpp\"\n#define W 1\n"
+                          "int main(){return V + W;}\n");
+                 excludes(run(9).err, hit);
+                 write(p, "\n#include \"v.hpp\"\n#define W 1\n"
+                          "int main(){return V + W;}\n");
+                 excludes(run(9).err, hit);
+                 // _Pragma can change macros the directives see: no reuse.
+                 write(p, "#include \"v.hpp\"\n#define W 1\n"
+                          "int main(){return V + W;}\n_Pragma(\"once\")\n");
+                 run(9);
+                 write(p, "#include \"v.hpp\"\n#define W 1\n"
+                          "int main(){return V + W + 0;}\n_Pragma(\"once\")\n");
+                 excludes(run(9).err, hit);
+             }
+         }},
+
+        {"module_scan_reused_across_body_edits",
+         [&](Fixture &f) {
+             // Module units too: the importer's and the interface's scans
+             // survive body edits, a directive edit is scanned again.
+             auto a = f.file("a.cppm", "");
+             auto main = f.file("main.cpp", "");
+             write(main.string() + ".cxx.conf",
+                   "modules = true\nsources = [\"a.cppm\"]\n");
+             for (auto &c : module_compilers()) {
+                 auto set = [&](int x, int y) {
+                     write(a, "export module a;\nexport int a(){return " +
+                                  std::to_string(x) + ";}\n");
+                     write(main, "import a;\nint main(){return a()+" +
+                                     std::to_string(y) + ";}\n");
+                 };
+                 set(1, 0);
+                 f.script(c, {"--verbose"}, main, 1);
+                 set(2, 1);
+                 auto edited = f.script(c, {"--verbose"}, main, 3);
+                 contains(edited.err, "Scan cache: HIT " + main.string());
+                 contains(edited.err, "Scan cache: HIT " + a.string());
+                 contains(edited.err, "Building module " + a.string());
+                 write(main, "import a;\n#define X 1\n"
+                             "int main(){return a()+X;}\n");
+                 excludes(f.script(c, {"--verbose"}, main, 3).err,
+                          "Scan cache: HIT " + main.string());
+             }
+         }},
+
         {"explicit_packages_need_no_scan",
          [](Fixture &f) {
              auto &c = compilers[0];
