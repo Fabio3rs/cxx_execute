@@ -29,6 +29,9 @@ struct Declaration {
     std::string type;      // type.qualType
     std::string target;    // UsingShadowDecl: id of the declaration named
     std::string nominated; // UsingDirectiveDecl: id of the namespace
+    // Their unqualified names (what is left when the declaration itself is
+    // not in the dump, e.g. it comes from a precompiled header).
+    std::string target_name, nominated_name;
     Strings enumerators;   // EnumDecl
     bool implicit = false;
     bool complete_definition = false; // records and enums with a body

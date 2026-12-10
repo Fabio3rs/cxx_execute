@@ -416,9 +416,9 @@ class Collector {
             } else if (key == "type") {
                 d.type = member(key, "qualType");
             } else if (key == "target") {
-                d.target = member(key, "id");
+                reference(key, d.target, d.target_name);
             } else if (key == "nominatedNamespace") {
-                d.nominated = member(key, "id");
+                reference(key, d.nominated, d.nominated_name);
             } else if (key == "inner" && has_kind && container_kind(d.kind)) {
                 members(d);
             } else if (key == "inner" && d.kind == "EnumDecl") {
@@ -443,6 +443,27 @@ class Collector {
     std::vector<bool> inline_scope_;
     std::string language_;
     bool exported_ = false;
+
+    // {"id": ..., "kind": ..., "name": ...}: the id is required.
+    void reference(std::string_view owner, std::string &id, std::string &name) {
+        if (reader_.open('{', '}')) {
+            reader_.fail("empty \"" + std::string(owner) + "\"");
+        }
+        do {
+            auto key = reader_.string();
+            reader_.expect(':');
+            if (key == "id") {
+                id = reader_.string();
+            } else if (key == "name") {
+                name = reader_.string();
+            } else {
+                reader_.skip();
+            }
+        } while (!reader_.next_member('}'));
+        if (id.empty()) {
+            reader_.fail("\"" + std::string(owner) + "\" without \"id\"");
+        }
+    }
 
     // One string member of an object value; the others are skipped.
     std::string member(std::string_view owner, std::string_view wanted) {
@@ -588,8 +609,11 @@ Dump read_dump(const ByteSource &source) {
     if (reader.at_end()) {
         reader.fail("empty AST dump");
     }
+    // A whole unit is one TranslationUnitDecl; -ast-dump-filter writes the
+    // declarations it matched, each at the top (without their enclosing
+    // namespaces: their scope is unknown).
     while (!reader.at_end()) {
-        collector.declaration(false);
+        collector.declaration(true);
     }
     dump.bytes = reader.bytes();
     dump.max_depth = reader.max_depth();

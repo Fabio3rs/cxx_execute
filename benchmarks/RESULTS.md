@@ -915,3 +915,111 @@ Decisões medidas:
 - **Cold no benchmark.** Um caso frio remove o cache inteiro a cada amostra.
   Por isso fica num grupo próprio: na primeira medição, ele deixava frios os
   casos seguintes do mesmo grupo.
+
+# cxx_make_module: AST com prefixo pré-compilado — 10/12/2026
+
+A mesma máquina, com Clang 23.1.2 para o AST. `benchmarks/ast_pch_benchmark.py`
+roda 5 amostras e 1 aquecimento por variante; os resultados completos estão em
+`ast-pch-results.json`. As bibliotecas são as dos testes reais:
+
+- xlnt 1.7.0 (`5e903160`), instalado por `cxx_make_module --build-install` a
+  partir do checkout local, sem modificá-lo;
+- CppRequests `5786127` (com POCO e nlohmann/json), nas duas configurações do
+  teste real: os 7 headers com o prelude, e os mesmos com os 6
+  `--export-dependency` do módulo manual.
+
+```sh
+g++-14 -O2 -std=c++23 -Iinclude -Isrc benchmarks/ast_dump_reader.cpp \
+  build/libcxx_execute_lib.a -o build/ast_dump_reader
+python3 benchmarks/ast_pch_benchmark.py --tool build/cxx_make_module \
+  --reader build/ast_dump_reader --clang <clang 23> \
+  --xlnt <prefixo do xlnt> --cpprequests <prefixo do CppRequests>
+```
+
+O mesmo Clang roda as variantes 1 a 4, e a saída vai por pipe para
+`ast_dump_reader`, que lê o dump com o leitor em streaming do gerador. O tempo
+do leitor é a CPU da sua thread, sem a espera pelo Clang. A PCH das variantes
+3 e 4 é construída a partir do prefixo que o `cxx_make_module` escolheu.
+
+**Equivalência.** O inventário é o conjunto de declarações do pacote em escopo
+de namespace, com todos os campos que a fachada lê exceto os ids (que são
+endereços). Em cada biblioteca, as variantes 1 a 4 dão o mesmo inventário, com
+o mesmo digest. A interface gerada é idêntica com e sem o prefixo, e
+`--ast-pch=verify` passa. No CppRequests com dependências, a comparação com o
+módulo manual continua com 168 nomes em comum e nenhuma diferença.
+
+## xlnt (14 de 14 headers externos pré-compilados)
+
+| Variante | JSON | Clang (mediana / p95) | Leitor (CPU) | RSS do Clang | Declarações do pacote |
+|---|---:|---:|---:|---:|---|
+| 1. AST completo | 824 MB | 2,41 / 2,42 s | 1,42 s | 178 MB | 417 (`e16bbcd9`) |
+| 2. `-skip-function-bodies` (antes) | 471 MB | 1,54 / 1,57 s | 0,90 s | 133 MB | 417 (`e16bbcd9`) |
+| 3. PCH | 36,9 MB | 0,51 / 0,52 s | 0,07 s | 138 MB | 417 (`e16bbcd9`) |
+| 4. PCH + skip | 30,7 MB | 0,49 / 0,49 s | 0,07 s | 135 MB | 417 (`e16bbcd9`) |
+
+Construir a PCH custa 0,64 s, gera 14 MB e usa 155 MB de RSS.
+
+## CppRequests (18 de 18 headers externos pré-compilados)
+
+| Variante | JSON | Clang (mediana / p95) | Leitor (CPU) | RSS do Clang | Declarações do pacote |
+|---|---:|---:|---:|---:|---|
+| 1. AST completo | 1848 MB | 4,92 / 5,03 s | 3,05 s | 256 MB | 201 (`d21ee775`) |
+| 2. `-skip-function-bodies` (antes) | 898 MB | 2,35 / 2,46 s | 1,50 s | 165 MB | 201 (`d21ee775`) |
+| 3. PCH | 23,6 MB | 0,79 / 0,81 s | 0,04 s | 191 MB | 201 (`d21ee775`) |
+| 4. PCH + skip | 4,5 MB | 0,62 / 0,63 s | 0,01 s | 175 MB | 201 (`d21ee775`) |
+
+Construir a PCH custa 1,19 s, gera 25 MB e usa 229 MB de RSS.
+
+Com os 6 `--export-dependency`, `nlohmann/json.hpp` e `curl.h` ficam no dump,
+e 16 de 18 headers vão para a PCH. A variante 4 cai para 370 MB e 1,06 s; a
+variante 2 continua em 898 MB e 2,31 s.
+
+## Ponta a ponta (`cxx_make_module --no-validate`, mediana / p95)
+
+| Biblioteca | `--ast-pch=off` (antes) | PCH construída (1ª vez) | PCH reutilizada | Empate |
+|---|---:|---:|---:|---:|
+| xlnt | 1,60 / 1,60 s | 1,38 / 1,42 s | 0,60 / 0,61 s | 1ª execução |
+| CppRequests | 2,39 / 2,47 s | 2,07 / 2,12 s | 0,77 / 0,79 s | 1ª execução |
+| CppRequests com dependências e `--compare` | 4,69 / 4,73 s | 4,54 / 4,59 s | 3,58 / 3,68 s | 1ª execução |
+
+Custo amortizado por execução, com a PCH construída uma vez:
+
+| Execuções | 1 | 2 | 5 | 10 |
+|---|---:|---:|---:|---:|
+| xlnt | 1,38 s | 0,99 s | 0,75 s | 0,68 s |
+| CppRequests | 2,07 s | 1,42 s | 1,03 s | 0,90 s |
+
+Com a PCH reutilizada, o tempo se divide assim. No xlnt: pré-processamento
+para a análise, 90 ms; segunda passagem da prova, 86 ms (em paralelo com o
+dump); validação da PCH pelo manifesto, 1 ms; dump, 450 ms. No CppRequests:
+115, 115, 1 e 591 ms. O RSS máximo fica igual ao de antes (135 e 175 MB),
+mais o da construção da PCH quando ela acontece (155 e 229 MB).
+
+## Decisões medidas
+
+- **Ganho na primeira execução.** Mesmo pagando a construção da PCH, a
+  primeira execução já é mais rápida, porque o dump completo custa mais que
+  construir a PCH e fazer o dump reduzido. Por isso `auto` é o padrão: há
+  evidência de preservação semântica (inventário, interface, `verify`,
+  comparação com o módulo manual, testes de regressão) e ganho em todos os
+  casos.
+- **Prova por tokens, não por heurística.** A primeira versão rejeitava todo
+  header externo que lesse uma macro definida antes pelo contexto do pacote.
+  No xlnt, ela parou em 6 de 14: o `<cstring>` do GCC 14 relê o
+  `<bits/version.h>` fora do include guard e redefine as macros
+  `__glibcxx_want_*`, sem efeito líquido. Comparar os tokens pré-processados
+  da unidade reordenada com os da original é exato e custa uma passagem do
+  pré-processador (86 a 115 ms). Com isso, 14 de 14 headers vão para a PCH.
+- **Prefixo não contíguo.** Um header que não pode mudar de lugar (uma
+  dependência reexportada, uma configuração por macro) fica onde está, e os
+  seguintes ainda podem ir para a PCH. A prova cobre a ordem resultante. No
+  CppRequests com dependências, isso dá 16 de 18 em vez de 14.
+- **Localização de dependências.** Achar os headers pelo texto evita uma
+  segunda PCH na primeira execução: o caso com dependências caiu de 7,37 s
+  para 4,54 s. O dump filtrado através da PCH continua como recurso para
+  nomes formados por macro.
+- **O que a prova não cobre.** Com a PCH, o código do pacote que vem antes de
+  um include externo passa a ver as declarações desse header. Isso afeta
+  apenas uma chamada não dependente, no tipo de uma declaração, cujo conjunto
+  de overloads o header estende. `--ast-pch=verify` compara os resultados, e
+  os casos medidos não mostram diferença.

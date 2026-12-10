@@ -119,6 +119,7 @@ class Builder {
         using_declarations();
         using_directives();
         dependencies();
+        uncertain();
         finish();
         return std::move(facade_);
     }
@@ -140,6 +141,8 @@ class Builder {
     std::map<Strings, Slot> exports_;
     std::set<std::string> exported_targets_;
     std::vector<const ast::Declaration *> usings_, directives_;
+    std::vector<const ast::Declaration *> unresolved_usings_,
+        unresolved_directives_;
 
     bool owned(const std::string &file) {
         if (file.empty()) {
@@ -315,6 +318,17 @@ class Builder {
             const auto *target = it == by_id_.end() ? nullptr : it->second;
             std::string name = target != nullptr ? target->name : u->name;
             auto shown = join_path(u->scope) + "::" + name;
+            if (target == nullptr && spec_.precompiled_prefix) {
+                if (!u->target_name.empty()) {
+                    shown = join_path(u->scope) + "::" + u->target_name;
+                }
+                unresolved_usings_.push_back(u);
+                exclude(*u,
+                        "names a declaration outside the package's headers, "
+                        "which is not exported",
+                        shown);
+                continue;
+            }
             if (target == nullptr) {
                 exclude(*u, "using-declaration of a name that is not at namespace scope", shown);
                 continue;
@@ -349,6 +363,17 @@ class Builder {
             bool changed = false;
             for (const auto *u : directives_) {
                 auto it = namespace_by_id_.find(u->nominated);
+                if (it == namespace_by_id_.end() && spec_.precompiled_prefix) {
+                    if (reported.insert(u).second) {
+                        unresolved_directives_.push_back(u);
+                        exclude(*u,
+                                "using-directive naming a namespace outside "
+                                "the package's headers, which exports nothing",
+                                "using namespace " + u->nominated_name +
+                                    " in " + join_path(u->scope));
+                    }
+                    continue;
+                }
                 if (it == namespace_by_id_.end()) {
                     if (reported.insert(u).second) {
                         exclude(*u, "using-directive naming an unknown namespace",
@@ -444,6 +469,35 @@ class Builder {
                  found->file, found->line});
             facade_.notes.push_back("re-exported dependency name " +
                                     qualified(*found) + " (requested)");
+        }
+    }
+
+    // The complete dump resolves these references; they could only matter
+    // if they named something exported.
+    void uncertain() {
+        for (const auto *u : unresolved_usings_) {
+            const auto &name =
+                u->target_name.empty() ? u->name : u->target_name;
+            for (const auto &[path, slot] : exports_) {
+                if (slot.entries.contains(name)) {
+                    facade_.uncertain.push_back(
+                        "using-declaration of " + name + " (" + u->file + ":" +
+                        std::to_string(u->line) + "): " + join_path(path) +
+                        "::" + name + " is exported");
+                    break;
+                }
+            }
+        }
+        for (const auto *u : unresolved_directives_) {
+            for (const auto &[path, slot] : exports_) {
+                if (std::ranges::find(path, u->nominated_name) != path.end()) {
+                    facade_.uncertain.push_back(
+                        "using-directive of " + u->nominated_name + " (" +
+                        u->file + ":" + std::to_string(u->line) +
+                        "): names are exported in " + join_path(path));
+                    break;
+                }
+            }
         }
     }
 

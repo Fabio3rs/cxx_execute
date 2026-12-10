@@ -20,7 +20,7 @@ add_library(cxx_execute_lib STATIC
   src/config.cpp src/dependency.cpp src/lookup.cpp
   src/metrics.cpp src/cache.cpp src/artifact_store.cpp src/flags.cpp src/toolchain.cpp src/pch.cpp
   src/runner.cpp src/build.cpp src/json.cpp src/scan.cpp src/graph.cpp src/scan_cli.cpp src/packages.cpp src/dpkg_index.cpp
-  src/clang_ast.cpp src/module_facade.cpp src/project_inspect.cpp src/make_module.cpp
+  src/ast_prefix.cpp src/clang_ast.cpp src/module_facade.cpp src/project_inspect.cpp src/make_module.cpp
   src/module_manifest.cpp src/module_resolver.cpp src/modules_cli.cpp)
 target_include_directories(cxx_execute_lib PUBLIC include PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/generated")

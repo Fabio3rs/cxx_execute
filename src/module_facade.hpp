@@ -41,6 +41,9 @@ struct Spec {
     // Directories holding the package's headers (absolute).
     Strings roots;
     Filters filters;
+    // The dump omits the declarations of a precompiled prefix of external
+    // headers (see ast_prefix.hpp): references to them do not resolve.
+    bool precompiled_prefix = false;
 };
 
 struct Entry {
@@ -74,6 +77,10 @@ struct Facade {
     // category (specializations, deduction guides, out-of-line members...).
     std::map<std::string, std::size_t> covered;
     Strings notes;
+    // With precompiled_prefix: references the dump could not resolve that
+    // might have changed the result (an exported name or namespace has
+    // their name). Empty: the result is the one of the complete dump.
+    Strings uncertain;
 
     std::size_t exported() const;
     // The interface unit (.cppm). `header` is a comment placed first.

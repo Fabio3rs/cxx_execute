@@ -776,13 +776,63 @@ cxx_make_module --inspect /opt/xlnt            # só a descoberta, em JSON
   inicializador do módulo. Templates, CTAD, ADL e friends ocultos funcionam
   como com `#include`.
 - Os nomes vêm do AST do Clang (`-ast-dump=json`, sem corpos de função), lido
-  em streaming enquanto o compilador escreve. Esse dump tem centenas de MB e
-  passa de 100 níveis de profundidade. Não há parser C++ baseado em regex,
-  nem LLM, nem libclang. O Clang instalado é chamado como subprocesso.
+  em streaming enquanto o compilador escreve. Esse dump passa de 100 níveis de
+  profundidade. Quase todo o seu volume é do `std` e das dependências, que por
+  padrão vêm de uma PCH e ficam fora dele (abaixo). Não há parser C++ baseado
+  em regex, nem LLM, nem libclang. O Clang instalado é chamado como
+  subprocesso.
 - Pertence ao pacote o que está nos seus diretórios de include. Os flags são
   os de consumidor declarados nos metadados (`pkg-config --cflags/--libs`),
   nunca os flags privados de build da biblioteca. Nada é configurado ou
   compilado durante a descoberta.
+
+**AST com prefixo pré-compilado (`--ast-pch`)**
+
+O `-ast-dump` não escreve as declarações que vêm de uma PCH. Com
+`--ast-pch=auto` (o padrão), os headers externos que o pacote inclui vão para
+uma PCH, e o dump fica com pouco mais que o pacote. No CppRequests, ele cai de
+898 MB para 4,5 MB, e a geração inteira de 2,4 s para 0,8 s (resultados em
+`benchmarks/RESULTS.md`).
+
+- **O que vai para a PCH.** Os headers externos que o pacote (ou a unidade)
+  inclui diretamente, na ordem e com a grafia originais. Uma passagem do
+  pré-processador (`clang -E`) dá essa lista.
+- **O que fica no lugar:**
+  - um include dentro de chaves (namespace, `extern "C"`, classe);
+  - um include depois de um `#pragma` do pacote como `pack` ou `visibility`;
+  - um header externo que inclui um header do pacote;
+  - os headers que declaram os nomes de `--export-dependency`. Eles são
+    achados pelo texto e, para nomes formados por macro, por um dump
+    filtrado através da PCH. O resultado fica guardado como dica.
+- **A prova.** A unidade é pré-processada de novo com esses headers primeiro.
+  Arquivo por arquivo, os tokens têm de ser os da unidade original, só com as
+  linhas desses headers movidas. É o que o parser lê. Isso cobre:
+  - macros nos dois sentidos: o pacote configura a dependência antes de
+    incluí-la, ou testa uma macro que a dependência só define depois;
+  - `__COUNTER__` e `__has_include`.
+
+  Um header cujo efeito mudaria fica no lugar e a comparação se repete. O
+  suspeito é o header movido que define uma macro citada no arquivo onde a
+  diferença aparece. Headers relidos sem include guard, como o
+  `<bits/version.h>` da libstdc++, não impedem nada.
+- **A PCH é a do `cxx_execute`.** Ela é construída com os mesmos flags,
+  validada pelo conteúdo de cada header lido e reusada enquanto nada muda. O
+  manifesto também confere que ela leu exatamente os headers esperados. Uma
+  dependência alterada reconstrói a PCH.
+- **Fallback.** Às vezes a prova falha ou algo não pode ser verificado, por
+  exemplo uma using-declaration de um nome pré-compilado que o pacote também
+  exporta. Nesse caso o dump é o da unidade inteira, e o motivo aparece no
+  resumo e em `generation.json` (`ast.fallback`).
+- **Modos:** `on` falha em vez de usar o fallback, `off` desliga a PCH, e
+  `verify` gera dos dois jeitos e falha se os resultados (interface,
+  exclusões, notas) diferirem. `generation.json` registra os headers
+  pré-compilados, os que ficaram e por quê, e o tempo de cada etapa.
+- **Só para ler o AST.** A interface gerada e a validação não usam a PCH.
+- **O que a prova não cobre.** A ordem das declarações muda: o código do
+  pacote que vem antes de um include externo passa a ver as declarações
+  desse header. Isso só pesa numa chamada não dependente cujo conjunto de
+  overloads o header estende, no tipo de uma declaração (os corpos são
+  pulados). `--ast-pch=verify` compara os dois resultados.
 
 **O que é exportado**
 

@@ -1,0 +1,323 @@
+[
+ {
+  "case": "xlnt",
+  "samples": 5,
+  "precompiled": 14,
+  "candidates": 14,
+  "skipped": [],
+  "kept_out": 0,
+  "pch_build": {
+   "median_s": 0.6410916229979193,
+   "p95_s": 0.6622899100002542,
+   "rss_mb": 155.10546875,
+   "size_mb": 13.966728
+  },
+  "variants": {
+   "1 full": {
+    "mb": 824.224615,
+    "clang_median_s": 2.405644326998299,
+    "clang_p95_s": 2.417477331000555,
+    "parse_cpu_median_s": 1.42125,
+    "wall_median_s": 2.425156811001216,
+    "clang_rss_mb": 177.80078125,
+    "declarations": 11470,
+    "owned": 417,
+    "digest": "e16bbcd9ce8d28ff"
+   },
+   "2 skip": {
+    "mb": 471.023001,
+    "clang_median_s": 1.5361991440004203,
+    "clang_p95_s": 1.5712804089998826,
+    "parse_cpu_median_s": 0.899568,
+    "wall_median_s": 1.5575124509996385,
+    "clang_rss_mb": 133.453125,
+    "declarations": 10659,
+    "owned": 417,
+    "digest": "e16bbcd9ce8d28ff"
+   },
+   "3 pch": {
+    "mb": 36.907838,
+    "clang_median_s": 0.5113348190025135,
+    "clang_p95_s": 0.520298723000451,
+    "parse_cpu_median_s": 0.0684491,
+    "wall_median_s": 0.5251905069999339,
+    "clang_rss_mb": 138.08203125,
+    "declarations": 418,
+    "owned": 417,
+    "digest": "e16bbcd9ce8d28ff"
+   },
+   "4 pch+skip": {
+    "mb": 30.729445,
+    "clang_median_s": 0.48600233000252047,
+    "clang_p95_s": 0.4942758020006295,
+    "parse_cpu_median_s": 0.0663942,
+    "wall_median_s": 0.49847698400117224,
+    "clang_rss_mb": 134.62890625,
+    "declarations": 418,
+    "owned": 417,
+    "digest": "e16bbcd9ce8d28ff"
+   }
+  },
+  "inventory_identical": true,
+  "tool": {
+   "off": {
+    "median_s": 1.5971771380027349,
+    "p95_s": 1.6023646619978535,
+    "rss_mb": 133.82421875,
+    "dump_ms": 1539,
+    "analysis_ms": 0,
+    "check_ms": 0,
+    "pch_ms": 0,
+    "method": "conventional",
+    "pch": null
+   },
+   "cold": {
+    "median_s": 1.3818122129996482,
+    "p95_s": 1.421737270997255,
+    "rss_mb": 155.27734375,
+    "dump_ms": 473,
+    "analysis_ms": 91,
+    "check_ms": 89,
+    "pch_ms": 760,
+    "method": "precompiled-prefix",
+    "pch": "built"
+   },
+   "warm": {
+    "median_s": 0.5967984900016745,
+    "p95_s": 0.6103975570003968,
+    "rss_mb": 134.99609375,
+    "dump_ms": 450,
+    "analysis_ms": 90,
+    "check_ms": 86,
+    "pch_ms": 1,
+    "method": "precompiled-prefix",
+    "pch": "hit"
+   }
+  },
+  "interface_identical": true,
+  "amortized_s": {
+   "1": 1.3818122129996482,
+   "2": 0.9893053515006613,
+   "5": 0.7538012346012692,
+   "10": 0.6752998623014719
+  },
+  "break_even_runs": 1,
+  "verify": true
+ },
+ {
+  "case": "cpprequests",
+  "samples": 5,
+  "precompiled": 18,
+  "candidates": 18,
+  "skipped": [],
+  "kept_out": 0,
+  "pch_build": {
+   "median_s": 1.1882771359996696,
+   "p95_s": 1.2123713709988806,
+   "rss_mb": 229.41796875,
+   "size_mb": 25.233928
+  },
+  "variants": {
+   "1 full": {
+    "mb": 1848.376576,
+    "clang_median_s": 4.9212210469995625,
+    "clang_p95_s": 5.033450871000241,
+    "parse_cpu_median_s": 3.0509899999999996,
+    "wall_median_s": 4.936930579999171,
+    "clang_rss_mb": 255.76171875,
+    "declarations": 15586,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "2 skip": {
+    "mb": 897.595424,
+    "clang_median_s": 2.347778528001072,
+    "clang_p95_s": 2.4610933770018164,
+    "parse_cpu_median_s": 1.49638,
+    "wall_median_s": 2.3639769720030017,
+    "clang_rss_mb": 165.07421875,
+    "declarations": 14392,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "3 pch": {
+    "mb": 23.559032,
+    "clang_median_s": 0.7879988970016711,
+    "clang_p95_s": 0.811097179997887,
+    "parse_cpu_median_s": 0.041593000000000005,
+    "wall_median_s": 0.7964557800005423,
+    "clang_rss_mb": 190.84765625,
+    "declarations": 203,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "4 pch+skip": {
+    "mb": 4.499825,
+    "clang_median_s": 0.6224132979987189,
+    "clang_p95_s": 0.6312745020004513,
+    "parse_cpu_median_s": 0.00971861,
+    "wall_median_s": 0.6300539679978101,
+    "clang_rss_mb": 174.97265625,
+    "declarations": 203,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   }
+  },
+  "inventory_identical": true,
+  "tool": {
+   "off": {
+    "median_s": 2.388718948001042,
+    "p95_s": 2.4706109300022945,
+    "rss_mb": 164.859375,
+    "dump_ms": 2327,
+    "analysis_ms": 0,
+    "check_ms": 0,
+    "pch_ms": 0,
+    "method": "conventional",
+    "pch": null
+   },
+   "cold": {
+    "median_s": 2.0666730019984243,
+    "p95_s": 2.122409343999607,
+    "rss_mb": 229.35546875,
+    "dump_ms": 604,
+    "analysis_ms": 115,
+    "check_ms": 123,
+    "pch_ms": 1260,
+    "method": "precompiled-prefix",
+    "pch": "built"
+   },
+   "warm": {
+    "median_s": 0.7725599740006146,
+    "p95_s": 0.7919571360034752,
+    "rss_mb": 174.9765625,
+    "dump_ms": 591,
+    "analysis_ms": 114,
+    "check_ms": 115,
+    "pch_ms": 1,
+    "method": "precompiled-prefix",
+    "pch": "hit"
+   }
+  },
+  "interface_identical": true,
+  "amortized_s": {
+   "1": 2.0666730019984243,
+   "2": 1.4196164879995194,
+   "5": 1.0313825796001765,
+   "10": 0.9019712768003956
+  },
+  "break_even_runs": 1,
+  "verify": true
+ },
+ {
+  "case": "cpprequests (re-exported dependencies)",
+  "samples": 5,
+  "precompiled": 16,
+  "candidates": 18,
+  "skipped": [
+   "/usr/include/nlohmann/json.hpp: it reads /usr/include/nlohmann/json.hpp, which declares a re-exported dependency name",
+   "/usr/include/x86_64-linux-gnu/curl/curl.h: it reads /usr/include/x86_64-linux-gnu/curl/curl.h, which declares a re-exported dependency name"
+  ],
+  "kept_out": 52,
+  "pch_build": {
+   "median_s": 0.8399897960007365,
+   "p95_s": 0.8620728260029864,
+   "rss_mb": 186.5078125,
+   "size_mb": 17.627072
+  },
+  "variants": {
+   "1 full": {
+    "mb": 1848.376576,
+    "clang_median_s": 4.700026485003036,
+    "clang_p95_s": 4.754877799998212,
+    "parse_cpu_median_s": 2.94179,
+    "wall_median_s": 4.716923151001538,
+    "clang_rss_mb": 256.3203125,
+    "declarations": 15586,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "2 skip": {
+    "mb": 897.595424,
+    "clang_median_s": 2.313589976001822,
+    "clang_p95_s": 2.335167454999464,
+    "parse_cpu_median_s": 1.47736,
+    "wall_median_s": 2.329315259001305,
+    "clang_rss_mb": 165.07421875,
+    "declarations": 14392,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "3 pch": {
+    "mb": 735.518955,
+    "clang_median_s": 2.0053770010017615,
+    "clang_p95_s": 2.04181619800147,
+    "parse_cpu_median_s": 1.05213,
+    "wall_median_s": 2.0150252070015995,
+    "clang_rss_mb": 211.5703125,
+    "declarations": 4802,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   },
+   "4 pch+skip": {
+    "mb": 369.873109,
+    "clang_median_s": 1.0609044230004656,
+    "clang_p95_s": 1.0704994589978014,
+    "parse_cpu_median_s": 0.534873,
+    "wall_median_s": 1.0704058480005187,
+    "clang_rss_mb": 163.7109375,
+    "declarations": 4797,
+    "owned": 201,
+    "digest": "d21ee7750a337583"
+   }
+  },
+  "inventory_identical": true,
+  "tool": {
+   "off": {
+    "median_s": 4.689575954002066,
+    "p95_s": 4.725936843999079,
+    "rss_mb": 165.13671875,
+    "dump_ms": 2286,
+    "analysis_ms": 0,
+    "check_ms": 0,
+    "pch_ms": 0,
+    "method": "conventional",
+    "pch": null
+   },
+   "cold": {
+    "median_s": 4.544899347001774,
+    "p95_s": 4.590765992001252,
+    "rss_mb": 186.51171875,
+    "dump_ms": 1026,
+    "analysis_ms": 116,
+    "check_ms": 123,
+    "pch_ms": 940,
+    "method": "precompiled-prefix",
+    "pch": "built"
+   },
+   "warm": {
+    "median_s": 3.57853053999861,
+    "p95_s": 3.6845611259996076,
+    "rss_mb": 165.6328125,
+    "dump_ms": 1039,
+    "analysis_ms": 114,
+    "check_ms": 117,
+    "pch_ms": 1,
+    "method": "precompiled-prefix",
+    "pch": "hit"
+   }
+  },
+  "interface_identical": true,
+  "amortized_s": {
+   "1": 4.544899347001774,
+   "2": 4.061714943500192,
+   "5": 3.771804301399243,
+   "10": 3.6751674206989264
+  },
+  "break_even_runs": 1,
+  "comparison": [
+   "cxx_make_module: compared with /tmp/claude-1000/s/219698955980/scratchpad/libs/prefix-std/share/cpprequests/modules/cpprequests.cppm: 168 names in both, 0 only generated, 0 only in the reference"
+  ],
+  "verify": true
+ }
+]

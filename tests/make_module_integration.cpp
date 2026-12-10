@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <fstream>
 #include <future>
+#include <map>
 
 #include "../tools/script_support.hpp"
 
@@ -141,6 +142,40 @@ std::string tree_digest(const fs::path &dir) {
         out += fs::relative(p, dir).string() + " " + sha256(p) + "\n";
     }
     return out;
+}
+
+// A header-only package "px" (root/px) whose headers include a dependency
+// outside it (root/dep, on the package's include path) and the standard
+// library: what --ast-pch precompiles, or leaves in place.
+fs::path install_px(Fixture &f, const std::map<std::string, std::string> &headers,
+                    const std::map<std::string, std::string> &dependency) {
+    auto prefix = f.root / "px";
+    for (const auto &[name, text] : headers) {
+        write(prefix / "include/px" / name, text);
+    }
+    for (const auto &[name, text] : dependency) {
+        write(f.root / "dep/include/dep" / name, text);
+    }
+    // Separate packages, as installed: px requires dep.
+    write(f.root / "dep/lib/pkgconfig/dep.pc",
+          "prefix=" + (f.root / "dep").string() +
+              "\n\nName: dep\nDescription: dependency of the fixture\n"
+              "Version: 2.0\nCflags: -I${prefix}/include\nLibs:\n");
+    write(prefix / "lib/pkgconfig/px.pc",
+          "prefix=" + prefix.string() +
+              "\n\nName: px\nDescription: precompiled prefix fixture\n"
+              "Version: 1.0\nRequires: dep\nCflags: -I${prefix}/include\nLibs:\n");
+    f.env["PKG_CONFIG_PATH"] = (prefix / "lib/pkgconfig").string() + ":" +
+                               (f.root / "dep/lib/pkgconfig").string();
+    return prefix;
+}
+
+// The "ast" object of generation.json, as text.
+std::string ast_record(const fs::path &out) {
+    auto gen = read(out / "generation.json");
+    auto at = gen.find("\"ast\": {");
+    require(at != std::string::npos, "no ast record in generation.json");
+    return gen.substr(at, gen.find("\"report\"", at) - at);
 }
 
 int main(int argc, char **argv) {
@@ -528,6 +563,162 @@ int main(int argc, char **argv) {
              auto r = f.tool(args, 0);
              contains(r.err, " 0 only generated, 0 only in the reference");
              contains(r.err, "valid with " + clang);
+         }},
+
+        // --ast-pch: the dump leaves out what a precompiled prefix holds,
+        // and the result is the whole unit's (verify compares both).
+        {"ast_pch_equivalence", [&](Fixture &f) {
+             need_clang();
+             auto prefix = install_px(
+                 f,
+                 {{"px.hpp", "#pragma once\n#include <px/early.hpp>\n#include <px/core.hpp>\n"},
+                  // Reads a macro the dependency defines later: moving
+                  // feature.hpp first would declare early_feature.
+                  {"early.hpp", "#pragma once\n#include <vector>\n#ifdef DEP_FEATURE\n"
+                                "namespace px { struct early_feature {}; }\n#endif\n"
+                                "namespace px { inline std::vector<int> numbers() "
+                                "{ return {1, 2}; } }\n"},
+                  {"core.hpp",
+                   "#pragma once\n#include <string>\n"
+                   // Configures a dependency header: it cannot move.
+                   "#define PX_ENABLE_EXTRA 1\n#include <dep/config.hpp>\n"
+                   "#include <dep/widget.hpp>\n#include <dep/feature.hpp>\n"
+                   // Conditional inclusions.
+                   "#if __has_include(<dep/optional.hpp>)\n#include <dep/optional.hpp>\n"
+                   "#define PX_HAS_OPTIONAL 1\n#endif\n"
+                   "#if __has_include(<dep/missing.hpp>)\n#include <dep/missing.hpp>\n#endif\n"
+                   "#ifdef PX_NOT_DEFINED\n#include <dep/never.hpp>\n#endif\n"
+                   // Inside braces: it stays where it is.
+                   "namespace px {\n#include <dep/inner.hpp>\n"
+                   "struct record { std::string name; dep::Extra extra; dep::Widget w; };\n"
+                   "inline int twice(int x) { return dep::helper(x) * 2; }\n"
+                   "using std::to_string;\n"
+                   "#ifdef PX_HAS_OPTIONAL\nstruct with_optional { dep::Optional o; };\n#endif\n"
+                   "}\nextern \"C\" {\n#include <dep/cfun.h>\n}\n"
+                   "namespace px { inline int call(int x) { return dep_cfun(x); } }\n"}},
+                 {{"widget.hpp", "#pragma once\n#include <string>\nnamespace dep {\n"
+                                 "struct Widget { std::string name; };\n"
+                                 "inline int helper(int x) { return x; }\n}\n"},
+                  {"config.hpp", "#pragma once\nnamespace dep {\nstruct Base {};\n"
+                                 "#ifdef PX_ENABLE_EXTRA\nstruct Extra {};\n#endif\n}\n"},
+                  {"feature.hpp", "#pragma once\n#define DEP_FEATURE 1\n"
+                                  "namespace dep { struct Feature {}; }\n"},
+                  {"optional.hpp", "#pragma once\nnamespace dep { struct Optional {}; }\n"},
+                  {"inner.hpp", "struct In { int v; };\n"},
+                  {"cfun.h", "#pragma once\nint dep_cfun(int);\n"}});
+             (void)prefix;
+             auto out = f.root / "out";
+             // dep::Widget is re-exported: its header stays in the dump.
+             auto r = f.tool({"--package=px", "--header=<px/px.hpp>",
+                              "--export-dependency=dep::Widget", "--ast-pch=verify",
+                              "--no-validate", "--output", out.string()},
+                             0);
+             contains(r.err, "verified against the whole unit");
+             auto ast = ast_record(out);
+             for (auto *part : {"\"method\": \"precompiled-prefix\"",
+                                "\"verified\": true", "dep/widget.hpp",
+                                "which declares a re-exported dependency name",
+                                "feature.hpp: preprocessing differs when it moves",
+                                "config.hpp: preprocessing differs when it moves",
+                                "included inside braces"}) {
+                 contains(ast, part);
+             }
+             // The cause is found (the macro early.hpp names), not guessed.
+             excludes(ast, "optional.hpp: preprocessing differs");
+             auto text = read(out / "modules/px.cppm");
+             for (auto *part : {"using ::px::record;", "using ::px::with_optional;",
+                                "using ::dep::Widget;", "using ::px::numbers;"}) {
+                 contains(text, part);
+             }
+             excludes(text, "early_feature");
+             // Declared in the dependency's file (included in px): not the
+             // package's, with or without the prefix.
+             excludes(text, "In;");
+             // The default (auto) gives the same interface, which compiles.
+             auto again = f.root / "again";
+             r = f.tool({"--package=px", "--header=<px/px.hpp>",
+                         "--export-dependency=dep::Widget", "--validate", clang,
+                         "--output", again.string()},
+                        0);
+             contains(r.err, "valid with " + clang);
+             contains(r.err, "PCH hit");
+             require(read(again / "modules/px.cppm") == text,
+                     "auto and verify generated different interfaces");
+         }},
+
+        // The PCH is the launcher's: reused while every header it read is
+        // unchanged, rebuilt when one changes (a macro here, same size).
+        {"ast_pch_invalidation", [&](Fixture &f) {
+             need_clang();
+             install_px(f,
+                        {{"px.hpp", "#pragma once\n#include <string>\n"
+                                    "#include <dep/version.hpp>\nnamespace px {\n"
+                                    "struct base { std::string s; };\n"
+                                    "#if DEP_VERSION >= 2\nstruct v2_api {};\n#endif\n}\n"}},
+                        {{"version.hpp", "#pragma once\n#define DEP_VERSION 1\n"
+                                         "namespace dep { struct Versioned {}; }\n"}});
+             Args args{"--package=px", "--header=<px/px.hpp>", "--ast-pch=on",
+                       "--no-validate", "--print"};
+             auto r = f.tool(args, 0);
+             contains(r.err, "2 of 2 external headers precompiled, PCH built");
+             excludes(r.out, "v2_api");
+             r = f.tool(args, 0);
+             contains(r.err, "PCH hit");
+             write(f.root / "dep/include/dep/version.hpp",
+                   "#pragma once\n#define DEP_VERSION 2\n"
+                   "namespace dep { struct Versioned {}; }\n");
+             r = f.tool(args, 0);
+             contains(r.err, "PCH built");
+             contains(r.out, "using ::px::v2_api;");
+             args[2] = "--ast-pch=verify";
+             contains(f.tool(args, 0).err, "verified against the whole unit");
+         }},
+
+        // When the prefix cannot be proven equivalent, auto reads the whole
+        // unit and says why; on fails instead.
+        {"ast_pch_fallbacks", [&](Fixture &f) {
+             need_clang();
+             auto widget = std::string("#pragma once\n#include <string>\nnamespace dep {\n"
+                                       "struct Widget { std::string name; };\n"
+                                       "inline int helper(int x) { return x; }\n}\n");
+             Args base{"--package=px", "--header=<px/px.hpp>", "--no-validate", "--print"};
+             auto with = [&](Args extra) {
+                 auto a = base;
+                 a.insert(a.end(), extra.begin(), extra.end());
+                 return a;
+             };
+             // A #pragma pack would apply to the headers after it.
+             install_px(f,
+                        {{"px.hpp", "#pragma once\n#pragma pack(push, 1)\n"
+                                    "#include <dep/widget.hpp>\n#pragma pack(pop)\n"
+                                    "namespace px { struct p { dep::Widget w; }; }\n"}},
+                        {{"widget.hpp", widget}});
+             auto r = f.tool(base, 0);
+             contains(r.err, "whole unit: no external header can be precompiled");
+             contains(r.err, "#pragma pack");
+             contains(r.out, "using ::px::p;");
+             contains(f.tool(with({"--ast-pch=on"}), 1).err, "--ast-pch=on: ");
+             // The prelude would precompile the package's own header.
+             install_px(f,
+                        {{"px.hpp", "#pragma once\n#include <dep/widget.hpp>\n"
+                                    "namespace px { struct p { dep::Widget w; }; }\n"}},
+                        {});
+             contains(f.tool(with({"--prelude=#include <px/px.hpp>"}), 0).err,
+                      "the prelude includes the package's header");
+             // A using-declaration of a precompiled name, which the package
+             // also exports under that name: only the whole unit can tell.
+             install_px(f,
+                        {{"px.hpp", "#pragma once\n#include <dep/widget.hpp>\n"
+                                    "namespace px { int helper(int); }\n"
+                                    "namespace pxu { using dep::helper; struct u {}; }\n"}},
+                        {});
+             r = f.tool(base, 0);
+             contains(r.err, "a reference into the precompiled headers could change "
+                             "the result");
+             contains(r.out, "using ::px::helper;");
+             // off: the whole unit, no prefix.
+             r = f.tool(with({"--ast-pch=off"}), 0);
+             excludes(r.err, "precompiled");
          }},
 
         {"gcc_validation", [&](Fixture &f) {

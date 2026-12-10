@@ -1,4 +1,5 @@
 #include "make_module.hpp"
+#include "ast_prefix.hpp"
 #include "clang_ast.hpp"
 #include "internal.hpp"
 #include "json.hpp"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -35,6 +37,12 @@ struct Settings {
     // Explicit CMake operations.
     std::string cmake_package, cmake_target, build_compiler;
     fs::path compare; // an existing interface to compare the names with
+    // How the AST is read (--ast-pch): off (the whole unit is dumped), auto
+    // (the external headers a precompiled prefix can hold are left out of
+    // the dump when that is provably the same unit; otherwise the whole
+    // unit), on (as auto, but an error instead of the fallback) or verify
+    // (both, compared; the whole unit's result is used).
+    std::string ast_pch = "auto";
     Strings cmake_args;
     bool build_install = false, keep_build = false;
     fs::path output;
@@ -103,6 +111,12 @@ Settings parse(const Strings &args) {
             }
         } else if (is("--compare")) {
             s.compare = value("--compare");
+        } else if (is("--ast-pch")) {
+            s.ast_pch = value("--ast-pch");
+            if (s.ast_pch != "auto" && s.ast_pch != "on" &&
+                s.ast_pch != "off" && s.ast_pch != "verify") {
+                bad("--ast-pch is auto, on, off or verify");
+            }
         } else if (is("--cmake-package")) {
             s.cmake_package = value("--cmake-package");
         } else if (is("--cmake-target")) {
@@ -244,8 +258,26 @@ Step run_step(std::string name, const Strings &args, const fs::path &scratch) {
     return step;
 }
 
+// How the declarations were read, for generation.json and the summary.
+struct AstMethod {
+    std::string method = "conventional"; // or "precompiled-prefix"
+    std::string fallback;                // why the whole unit was dumped (auto)
+    std::size_t candidates = 0, precompiled = 0, files = 0, dumps = 0;
+    std::string prefix_header; // the precompiled prefix's source
+    std::string pch;           // "hit" or "built"
+    double analysis_ms = 0, pch_ms = 0, locate_ms = 0, dump_ms = 0,
+           check_ms = 0;
+    std::size_t shortened = 0;      // prefixes the token comparison refused
+    std::string difference;         // the last difference it found
+    std::uint64_t prefix_bytes = 0; // the dump with the prefix (verify)
+    Strings kept_out;               // dependency headers left in the dump
+    Strings skipped;                // external headers left in place, and why
+    bool verified = false;
+};
+
 struct Context {
     Settings settings;
+    AstMethod ast;
     inspect::Project project;
     facade::Spec spec;
     facade::Facade facade;
@@ -309,6 +341,464 @@ std::string header_unit(const Context &c) {
         out << "#include " << h << '\n';
     }
     return out.str();
+}
+
+// The unit's AST, whole: every declaration of every header.
+void conventional_dump(Context &c, const fs::path &scratch, std::ostream &err) {
+    auto unit = scratch / "facade-ast.cpp";
+    write_file(unit, header_unit(c));
+    ast::DumpRequest request;
+    request.command = {c.ast_compiler.path, "-std=" + c.settings.standard};
+    append(request.command, c.compile_flags);
+    request.source = unit;
+    request.scratch = scratch;
+    c.dump = ast::dump_translation_unit(request);
+    c.ast.dump_ms += c.dump.milliseconds;
+    ++c.ast.dumps;
+    if (c.dump.process.code != 0) {
+        err << excerpt(c.dump.process.stderr_output, 40);
+        throw Error("the headers do not compile with " + c.ast_compiler.path +
+                        " and the package's flags",
+                    1);
+    }
+    c.facade = facade::build(c.dump.dump, c.spec);
+}
+
+std::size_t line_count(const Strings &lines) {
+    std::size_t n = 0;
+    for (const auto &l : lines) {
+        n += 1 + static_cast<std::size_t>(std::ranges::count(l, '\n'));
+    }
+    return n;
+}
+
+// Files declaring names like these, found through the precompiled prefix
+// (-ast-dump-filter deserializes what it matches). The unqualified name is
+// the filter, so more files may be found than declare the name: they only
+// keep more headers in the dump.
+std::set<std::string> declaring_files(const Strings &names,
+                                      const Strings &command,
+                                      const fs::path &source,
+                                      const fs::path &scratch) {
+    std::vector<std::future<ast::DumpResult>> runs;
+    for (const auto &n : names) {
+        auto colon = n.rfind("::");
+        ast::DumpRequest request;
+        request.command = command;
+        request.source = source;
+        request.scratch = scratch;
+        request.filter = colon == std::string::npos ? n : n.substr(colon + 2);
+        runs.push_back(std::async(std::launch::async, [request] {
+            return ast::dump_translation_unit(request);
+        }));
+    }
+    std::set<std::string> files;
+    for (auto &r : runs) {
+        auto result = r.get();
+        if (result.process.code != 0) {
+            throw Error("cannot locate the re-exported dependency names");
+        }
+        for (const auto &d : result.dump.declarations) {
+            if (!d.file.empty()) {
+                files.insert(ast::canonical_path(d.file));
+            }
+        }
+    }
+    return files;
+}
+
+std::string first_difference(const std::set<std::string> &a,
+                             const std::set<std::string> &b) {
+    for (const auto &x : a) {
+        if (!b.contains(x)) {
+            return x;
+        }
+    }
+    for (const auto &x : b) {
+        if (!a.contains(x)) {
+            return x;
+        }
+    }
+    return {};
+}
+
+// The AST without the declarations of a precompiled prefix of the unit's
+// external headers (ast_prefix.hpp). Throws Error with the reason when the
+// prefix cannot be used without changing the result.
+void precompiled_dump(Context &c, const fs::path &scratch) {
+    auto &a = c.ast;
+    const auto dir = scratch / "ast-prefix";
+    fs::create_directories(dir);
+    const auto unit = dir / "unit.cpp";
+    const auto unit_text = header_unit(c);
+    write_file(unit, unit_text);
+    Strings command{c.ast_compiler.path, "-std=" + c.settings.standard};
+    append(command, c.compile_flags);
+
+    ast::PrefixRequest request{command, unit, line_count(c.spec.prelude),
+                               c.spec.roots, scratch};
+    const auto analysis = ast::analyze_prefix(request);
+    a.analysis_ms = analysis.milliseconds;
+    for (const auto &cand : analysis.candidates) {
+        a.candidates += cand.blocker != "prelude" ? 1 : 0;
+    }
+    if (!analysis.unsafe.empty()) {
+        throw Error(analysis.unsafe);
+    }
+
+    Cache cache;
+    Log log;
+    // Dependency headers that must stay in the dump, learned by an earlier
+    // generation of the same unit (only a hint: missing names are looked
+    // for again, and an outdated entry only precompiles less).
+    const auto hint =
+        cache.root / "ast-prefix" /
+        ("keep-" + hash(pack({pack(command), unit_text,
+                              pack(c.spec.filters.export_dependencies)})));
+    std::set<std::string> keep_out;
+    if (safe_file(hint)) {
+        std::istringstream in(read_file(hint));
+        for (std::string l; std::getline(in, l);) {
+            if (!l.empty()) {
+                keep_out.insert(l);
+            }
+        }
+    }
+    const auto hinted = keep_out;
+    // Without a hint, the headers naming a requested dependency stay in the
+    // dump from the start (no PCH is built that would leave them out).
+    // Names a macro forms are found below, through the PCH.
+    if (!safe_file(hint) && !c.spec.filters.export_dependencies.empty()) {
+        std::set<std::string> names;
+        for (const auto &d : c.spec.filters.export_dependencies) {
+            auto colon = d.rfind("::");
+            names.insert(colon == std::string::npos ? d : d.substr(colon + 2));
+        }
+        keep_out = ast::files_naming(analysis, names);
+    }
+
+    // The unit without its prelude: the prelude is the prefix's first lines.
+    std::string headers_text;
+    for (const auto &h : c.spec.headers) {
+        headers_text += "#include " + h + "\n";
+    }
+    const auto headers = dir / "headers.cpp";
+    write_file(headers, headers_text);
+
+    // Not the scratch directory: the script's directory is part of the
+    // flags (-iquote), and so of the PCH's identity. Empty, like the
+    // unit's own directory as far as lookups go.
+    const auto stable_unit = cache.root / "ast-prefix" / "unit" / "unit.cpp";
+    fs::create_directories(stable_unit.parent_path());
+    std::set<std::size_t> pinned;
+    std::map<std::size_t, std::size_t> failures_at; // token line -> failures
+    // Pins what a failed comparison blames. Returns false when nothing is
+    // left to pin (the comparison cannot be satisfied).
+    auto pin = [&](const ast::ReorderCheck &check) {
+        ++a.shortened;
+        a.difference = check.difference;
+        if (check.candidate) {
+            return pinned.insert(*check.candidate).second;
+        }
+        if (check.after.empty()) {
+            return false;
+        }
+        bool added = false;
+        if (failures_at[check.line] == 0 && !check.suspects.empty()) {
+            ++failures_at[check.line];
+            for (auto i : check.suspects) {
+                added = pinned.insert(i).second || added;
+            }
+            if (added) {
+                return true;
+            }
+        }
+        // The headers moved from just after the difference, twice as many
+        // each time the same place fails again (the nearest first).
+        const auto n = std::min<std::size_t>(
+            check.after.size(), std::size_t{1} << std::min<std::size_t>(
+                                    failures_at[check.line]++, 20));
+        for (std::size_t i = 0; i < n; ++i) {
+            added = pinned.insert(check.after[i]).second || added;
+        }
+        return added;
+    };
+    bool proven = false; // the current plan passed the comparison
+    for (;;) {
+        const auto plan = ast::plan_prefix(analysis, keep_out, pinned);
+        a.precompiled = plan.used;
+        a.files = plan.files.size();
+        a.skipped = plan.skipped;
+        if (plan.used == 0) {
+            throw Error("no external header can be precompiled" +
+                        (plan.skipped.empty() ? std::string()
+                                              : ": " + plan.skipped.front()));
+        }
+        // The proof that moving the prefix first changes nothing the parser
+        // reads. After a failure, plans are compared alone (it costs one
+        // preprocessing) until one passes; the first one is compared while
+        // its PCH is prepared and used.
+        std::future<ast::ReorderCheck> reorder;
+        if (a.shortened > 0 && !proven) {
+            const auto check = ast::check_reorder(request, analysis, plan);
+            a.check_ms += check.milliseconds;
+            if (!check.equivalent) {
+                if (!pin(check)) {
+                    throw Error("the reordered unit differs: " +
+                                check.difference);
+                }
+                continue;
+            }
+            proven = true;
+        } else if (!proven) {
+            reorder =
+                std::async(std::launch::async, [&request, &analysis, &plan] {
+                    return ast::check_reorder(request, analysis, plan);
+                });
+        }
+        // Waits for the comparison if it runs: false when it failed (then
+        // the plan changes).
+        auto passed = [&] {
+            if (!reorder.valid()) {
+                return true;
+            }
+            const auto check = reorder.get();
+            a.check_ms += check.milliseconds;
+            if (check.equivalent) {
+                proven = true;
+                return true;
+            }
+            if (!pin(check)) {
+                throw Error("the reordered unit differs: " + check.difference);
+            }
+            return false;
+        };
+
+        std::string prefix_text;
+        for (const auto &l : c.spec.prelude) {
+            prefix_text += l + "\n";
+        }
+        for (const auto &d : plan.directives) {
+            prefix_text += d + "\n";
+        }
+        // Content-addressed: one PCH per prefix (and per command).
+        const auto pdir =
+            cache.root / "ast-prefix" /
+            hash(pack({pack(command), prefix_text})).substr(0, 32);
+        fs::create_directories(pdir);
+        const auto prefix = pdir / "prefix.hpp";
+        if (!safe_file(prefix) || read_file(prefix) != prefix_text) {
+            atomic_write(prefix, prefix_text);
+        }
+        a.prefix_header = prefix.string();
+
+        // The launcher's PCH: built from the same flags, validated by the
+        // content of every header it read, reused while they are unchanged.
+        Options o;
+        o.compiler = c.ast_compiler.path;
+        o.standard = c.settings.standard;
+        o.standard_explicit = true;
+        o.flags.ordered = c.compile_flags;
+        o.script = stable_unit.string();
+        o.pch = true;
+        o.pch_header = prefix.string();
+        const auto begin = Clock::now();
+        auto compiler = discover(o, cache, log);
+        auto pch = prepare_pch(o, compiler, cache, log, scratch);
+        a.pch_ms +=
+            std::chrono::duration<double, std::milli>(Clock::now() - begin)
+                .count();
+        if (!pch.compiled) {
+            throw Error("the prefix cannot be precompiled" +
+                        (compiler.bypass_reason.empty()
+                             ? std::string()
+                             : ": " + compiler.bypass_reason));
+        }
+        {
+            std::error_code ec;
+            auto built = fs::last_write_time(pch.artifact, ec);
+            a.pch = !ec && built >= fs::file_time_type::clock::now() -
+                                        std::chrono::duration_cast<
+                                            fs::file_time_type::duration>(
+                                            Clock::now() - begin)
+                        ? "built"
+                        : "hit";
+        }
+        // Exactly the headers the unit reads there. Files only probed
+        // (__has_include) are listed too: harmless unless the unit reads
+        // them elsewhere.
+        std::set<std::string> read;
+        const std::set<std::string> own{
+            ast::canonical_path(pch.header.string()),
+            ast::canonical_path(prefix.string()),
+            ast::canonical_path(pch.artifact.string())};
+        for (const auto &f : pch.manifest.files()) {
+            auto p = ast::canonical_path(f.path);
+            if (!own.contains(p)) {
+                read.insert(p);
+            }
+        }
+        std::string unexpected;
+        for (const auto &f : plan.files) {
+            if (!read.contains(f)) {
+                unexpected = "the precompiled prefix does not read " + f +
+                             ", which the unit reads there";
+            }
+        }
+        for (const auto &f : read) {
+            if (!plan.files.contains(f) && analysis.entered.contains(f)) {
+                unexpected = "the precompiled prefix reads " + f +
+                             ", which the unit reads elsewhere";
+            }
+        }
+        if (!unexpected.empty()) {
+            if (!passed()) {
+                continue;
+            }
+            throw Error(unexpected);
+        }
+
+        ast::DumpRequest dump_request;
+        dump_request.command = compiler.command;
+        append(dump_request.command, consuming_flags(compiler, pch));
+        append(dump_request.command, pch.use_flags);
+        dump_request.source = headers;
+        dump_request.scratch = scratch;
+        c.dump = ast::dump_translation_unit(dump_request);
+        a.dump_ms += c.dump.milliseconds;
+        ++a.dumps;
+        if (!passed()) {
+            continue;
+        }
+        if (c.dump.process.code != 0) {
+            throw Error("the headers do not compile after the precompiled "
+                        "prefix: " +
+                        excerpt(c.dump.process.stderr_output, 3));
+        }
+        auto spec = c.spec;
+        spec.precompiled_prefix = true;
+        c.facade = facade::build(c.dump.dump, spec);
+        if (!c.facade.uncertain.empty()) {
+            throw Error("a reference into the precompiled headers could "
+                        "change the result: " +
+                        c.facade.uncertain.front());
+        }
+        // Requested dependency names declared in the prefix: their headers
+        // stay in the dump (and the next plan is compared again).
+        Strings missing;
+        for (const auto &e : c.facade.exclusions) {
+            if (e.reason.starts_with("requested with --export-dependency")) {
+                missing.push_back(e.name);
+            }
+        }
+        bool again = false;
+        if (!missing.empty()) {
+            const auto start = Clock::now();
+            for (const auto &f : declaring_files(missing, dump_request.command,
+                                                 headers, scratch)) {
+                if (plan.files.contains(f) && keep_out.insert(f).second) {
+                    again = true;
+                }
+            }
+            a.locate_ms +=
+                std::chrono::duration<double, std::milli>(Clock::now() - start)
+                    .count();
+        }
+        if (!again) {
+            break;
+        }
+        proven = false;
+    }
+    a.kept_out.assign(keep_out.begin(), keep_out.end());
+    if (keep_out != hinted) {
+        std::string text;
+        for (const auto &f : keep_out) {
+            text += f + "\n";
+        }
+        atomic_write(hint, text);
+    }
+    a.method = "precompiled-prefix";
+}
+
+// Differences between two results for the same unit (empty: the same).
+Strings facade_differences(const Context &c, const facade::Facade &x,
+                           const facade::Facade &y) {
+    Strings out;
+    if (x.interface_unit(c.spec) != y.interface_unit(c.spec)) {
+        std::set<std::string> nx, ny;
+        for (const auto &ns : x.namespaces) {
+            for (const auto &e : ns.entries) {
+                nx.insert(exported_name(ns, e) + " -> " + e.declaration);
+            }
+        }
+        for (const auto &ns : y.namespaces) {
+            for (const auto &e : ns.entries) {
+                ny.insert(exported_name(ns, e) + " -> " + e.declaration);
+            }
+        }
+        auto d = first_difference(nx, ny);
+        out.push_back("interface differs" +
+                      (d.empty() ? std::string(" (order or spelling)")
+                                 : ": " + d +
+                                       (nx.contains(d) ? " only with the prefix"
+                                                       : " only without it")));
+    }
+    auto keys = [](const facade::Facade &f) {
+        std::multiset<std::string> k;
+        for (const auto &e : f.exclusions) {
+            k.insert(e.kind + " " + e.file + ":" + std::to_string(e.line));
+        }
+        return k;
+    };
+    if (keys(x) != keys(y)) {
+        out.push_back("exclusions differ (" +
+                      std::to_string(x.exclusions.size()) +
+                      " with the prefix, " +
+                      std::to_string(y.exclusions.size()) + " without)");
+    }
+    if (x.covered != y.covered) {
+        out.push_back("covered declarations differ");
+    }
+    if (x.notes != y.notes) {
+        out.push_back("notes differ");
+    }
+    return out;
+}
+
+// The AST and the facade built from it, as --ast-pch asks.
+void extract(Context &c, const fs::path &scratch, std::ostream &err) {
+    const auto &mode = c.settings.ast_pch;
+    if (mode == "off") {
+        c.ast.fallback = "--ast-pch=off";
+        conventional_dump(c, scratch, err);
+        return;
+    }
+    try {
+        precompiled_dump(c, scratch);
+    } catch (const Error &e) {
+        if (mode == "on") {
+            throw Error(std::string("--ast-pch=on: ") + e.what(), 1);
+        }
+        c.ast.method = "conventional";
+        c.ast.fallback = e.what();
+        conventional_dump(c, scratch, err);
+        return;
+    }
+    if (mode == "verify") {
+        auto with = std::move(c.facade);
+        c.ast.prefix_bytes = c.dump.dump.bytes;
+        conventional_dump(c, scratch, err);
+        auto differences = facade_differences(c, with, c.facade);
+        if (!differences.empty()) {
+            for (const auto &d : differences) {
+                err << "cxx_make_module: --ast-pch=verify: " << d << "\n";
+            }
+            throw Error(
+                "--ast-pch=verify: the precompiled prefix changed the result",
+                1);
+        }
+        c.ast.verified = true;
+    }
 }
 
 Validation validate(const Context &c, const Toolchain &t, bool required,
@@ -453,7 +943,47 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << ", \"max-depth\": " << c.dump.dump.max_depth
         << ", \"declarations\": " << c.dump.dump.declarations.size()
         << ", \"milliseconds\": " << static_cast<long>(c.dump.milliseconds)
-        << "},\n  \"report\": " << c.facade.report();
+        << ", \"method\": " << json::quote(c.ast.method)
+        << ", \"requested\": " << json::quote(c.settings.ast_pch);
+    if (!c.ast.fallback.empty()) {
+        out << ", \"fallback\": " << json::quote(c.ast.fallback);
+    }
+    if (c.ast.candidates > 0) {
+        out << ", \"prefix\": {\"candidates\": " << c.ast.candidates
+            << ", \"precompiled\": " << c.ast.precompiled
+            << ", \"files\": " << c.ast.files
+            << ", \"pch\": " << json::quote(c.ast.pch)
+            << ", \"analysis-milliseconds\": "
+            << static_cast<long>(c.ast.analysis_ms)
+            << ", \"pch-milliseconds\": " << static_cast<long>(c.ast.pch_ms)
+            << ", \"locate-milliseconds\": "
+            << static_cast<long>(c.ast.locate_ms)
+            << ", \"check-milliseconds\": " << static_cast<long>(c.ast.check_ms)
+            << ", \"shortened\": " << c.ast.shortened
+            << ", \"dumps\": " << c.ast.dumps;
+        if (c.ast.verified) {
+            out << ", \"verified\": true, \"bytes\": " << c.ast.prefix_bytes;
+        }
+        if (!c.ast.prefix_header.empty()) {
+            out << ", \"header\": " << json::quote(c.ast.prefix_header);
+        }
+        if (!c.ast.skipped.empty()) {
+            out << ", \"skipped\": [";
+            for (std::size_t i = 0; i < c.ast.skipped.size(); ++i) {
+                out << (i ? ", " : "") << json::quote(c.ast.skipped[i]);
+            }
+            out << "]";
+        }
+        if (!c.ast.difference.empty()) {
+            out << ", \"difference\": " << json::quote(c.ast.difference);
+        }
+        out << ", \"kept-out\": [";
+        for (std::size_t i = 0; i < c.ast.kept_out.size(); ++i) {
+            out << (i ? ", " : "") << json::quote(c.ast.kept_out[i]);
+        }
+        out << "]}";
+    }
+    out << "},\n  \"report\": " << c.facade.report();
     if (c.comparison) {
         out << ",\n  \"comparison\": {\"reference\": "
             << json::quote(c.comparison->reference.string())
@@ -946,21 +1476,7 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     }
 
     // The AST of a unit including the headers, read while Clang writes it.
-    auto unit = scratch.path / "facade-ast.cpp";
-    write_file(unit, header_unit(c));
-    ast::DumpRequest dump_request;
-    dump_request.command = {c.ast_compiler.path, "-std=" + s.standard};
-    append(dump_request.command, c.compile_flags);
-    dump_request.source = unit;
-    dump_request.scratch = scratch.path;
-    c.dump = ast::dump_translation_unit(dump_request);
-    if (c.dump.process.code != 0) {
-        err << excerpt(c.dump.process.stderr_output, 40);
-        throw Error("the headers do not compile with " + c.ast_compiler.path +
-                        " and the package's flags",
-                    1);
-    }
-    c.facade = facade::build(c.dump.dump, c.spec);
+    extract(c, scratch.path, err);
     std::ostringstream header;
     header << "Generated by cxx_make_module " << kVersion << " (experimental): "
            << "named module facade for " << c.project.name
@@ -1022,7 +1538,18 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
         << c.facade.exported() << " names exported, "
         << c.facade.exclusions.size() << " excluded (AST "
         << c.dump.dump.bytes / (1024 * 1024) << " MB in "
-        << static_cast<long>(c.dump.milliseconds) << " ms)\n";
+        << static_cast<long>(c.dump.milliseconds) << " ms";
+    if (c.ast.method == "precompiled-prefix" || c.ast.verified) {
+        err << ", " << c.ast.precompiled << " of " << c.ast.candidates
+            << " external headers precompiled, PCH " << c.ast.pch;
+        if (c.ast.verified) {
+            err << "; verified against the whole unit ("
+                << c.ast.prefix_bytes / (1024 * 1024) << " MB with the prefix)";
+        }
+    } else if (!c.ast.fallback.empty() && c.settings.ast_pch != "off") {
+        err << "; whole unit: " << c.ast.fallback;
+    }
+    err << ")\n";
     if (s.print) {
         out << c.interface_text;
     }
@@ -1087,6 +1614,11 @@ directory or a header.
   --print                 print the interface
   --inspect               print what was found about the package (JSON)
   --force                 generate even if the package announces modules
+  --ast-pch=MODE          how declarations are read: auto (default) leaves
+                          the external headers out of the AST through a
+                          precompiled prefix when that provably reads the
+                          same unit, else dumps it whole; on (error instead
+                          of the fallback), off, verify (both, compared)
   --compare=FILE.cppm     compare the exported names with an existing
                           interface (e.g. a hand-written module); reported
                           and recorded in generation.json
