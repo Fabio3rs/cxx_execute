@@ -171,6 +171,13 @@ struct Flags {
 };
 
 enum class CacheMode : std::uint8_t { Off, Exists, Source, Strict };
+
+// A feature the launcher may enable by itself: off, on, or auto (enabled
+// when the script's units need it).
+enum class FeaturePolicy : std::uint8_t { Disabled, Automatic, Enabled };
+// true/on, false/off or auto; `name` names the setting in the error.
+FeaturePolicy parse_feature_policy(std::string_view name,
+                                   std::string_view value);
 CacheMode parse_cache_mode(std::string_view value);
 std::string_view cache_mode_name(CacheMode mode);
 
@@ -205,7 +212,11 @@ struct Options {
     //   auto_link            link the packages owning the headers the
     //                        units include (needs tracking)
     //   modules              build named modules declared by the units
-    //                        (needs tracking; not with pch)
+    //                        (needs tracking; not with pch). The default,
+    //                        auto, enables it when a unit declares or
+    //                        imports modules: lexically, or confirmed by
+    //                        the scanner after a failed plain build.
+    //                        `modules` is the setting in effect.
     //   compile_commands     write .cxxexecute/compile_commands.json
     //   artifacts            where objects and module interfaces are kept:
     //                        global (the user cache) or workspace
@@ -213,6 +224,7 @@ struct Options {
     // Internal depfiles and manifests are kept whatever these say.
     bool dependency_tracking = false, auto_link = false, modules = false,
          compile_commands = false, workspace_artifacts = false;
+    FeaturePolicy modules_policy = FeaturePolicy::Automatic;
     // Additional translation units (script config "sources", --source),
     // absolute, in order: module interfaces, implementation files...
     Strings sources;

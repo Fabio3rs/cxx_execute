@@ -117,6 +117,20 @@ CacheMode parse_cache_mode(std::string_view value) {
     throw Error("cache must be off, exists, source or strict");
 }
 
+FeaturePolicy parse_feature_policy(std::string_view name,
+                                   std::string_view value) {
+    if (value == "true" || value == "on") {
+        return FeaturePolicy::Enabled;
+    }
+    if (value == "false" || value == "off") {
+        return FeaturePolicy::Disabled;
+    }
+    if (value == "auto") {
+        return FeaturePolicy::Automatic;
+    }
+    throw Error(std::string(name) + " must be on, off or auto");
+}
+
 std::string_view cache_mode_name(CacheMode mode) {
     switch (mode) {
     case CacheMode::Off:
@@ -187,8 +201,8 @@ bool artifacts_placement(std::string_view value) {
 // Explicit settings, applied after both configuration files and the command
 // line: unset ones keep the defaults.
 struct Policies {
-    std::optional<bool> tracking, auto_link, modules, compile_commands,
-        workspace_artifacts;
+    std::optional<FeaturePolicy> tracking, modules;
+    std::optional<bool> auto_link, compile_commands, workspace_artifacts;
 };
 
 void config(const fs::path &path, Options &out, bool local,
@@ -270,11 +284,11 @@ void config(const fs::path &path, Options &out, bool local,
                         value == "true" ? CacheMode::Strict : CacheMode::Source;
                 }
             } else if (key == "dependency_tracking") {
-                policies.tracking = boolean(key, value);
+                policies.tracking = parse_feature_policy(key, word(value));
             } else if (key == "auto_link") {
                 policies.auto_link = boolean(key, value);
             } else if (key == "modules") {
-                policies.modules = boolean(key, value);
+                policies.modules = parse_feature_policy(key, word(value));
             } else if (key == "compile_commands") {
                 policies.compile_commands = boolean(key, value);
             } else if (key == "artifacts") {
@@ -408,6 +422,13 @@ Options options(int argc, char **argv) {
                 cli_sources.push_back(cxx::absolute(source).string());
             } else if (name == "--artifacts") {
                 cli_policies.workspace_artifacts = artifacts_placement(value());
+            } else if ((name == "--modules" ||
+                        name == "--dependency-tracking") &&
+                       eq != std::string::npos) {
+                // --modules=on|off|auto (without a value: on).
+                (name == "--modules" ? cli_policies.modules
+                                     : cli_policies.tracking) =
+                    parse_feature_policy(name, value());
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -436,11 +457,15 @@ Options options(int argc, char **argv) {
                     cli.static_link = true;
                 } else if (name == "--dependency-tracking" ||
                            name == "--no-dependency-tracking") {
-                    cli_policies.tracking = !name.starts_with("--no-");
+                    cli_policies.tracking = name.starts_with("--no-")
+                                                ? FeaturePolicy::Disabled
+                                                : FeaturePolicy::Enabled;
                 } else if (name == "--auto-link" || name == "--no-auto-link") {
                     cli_policies.auto_link = !name.starts_with("--no-");
                 } else if (name == "--modules" || name == "--no-modules") {
-                    cli_policies.modules = !name.starts_with("--no-");
+                    cli_policies.modules = name.starts_with("--no-")
+                                               ? FeaturePolicy::Disabled
+                                               : FeaturePolicy::Enabled;
                 } else if (name == "--compile-commands" ||
                            name == "--no-compile-commands") {
                     cli_policies.compile_commands = !name.starts_with("--no-");
@@ -531,8 +556,13 @@ Options options(int argc, char **argv) {
     }
     for (auto [setting, cli_setting] :
          {std::pair{&policies.tracking, &cli_policies.tracking},
-          std::pair{&policies.auto_link, &cli_policies.auto_link},
-          std::pair{&policies.modules, &cli_policies.modules},
+          std::pair{&policies.modules, &cli_policies.modules}}) {
+        if (cli_setting->has_value()) {
+            *setting = *cli_setting;
+        }
+    }
+    for (auto [setting, cli_setting] :
+         {std::pair{&policies.auto_link, &cli_policies.auto_link},
           std::pair{&policies.compile_commands, &cli_policies.compile_commands},
           std::pair{&policies.workspace_artifacts,
                     &cli_policies.workspace_artifacts}}) {
@@ -614,7 +644,14 @@ Options options(int argc, char **argv) {
 
     // Policies: independent, except where one needs another's evidence.
     out.auto_link = policies.auto_link.value_or(false);
-    out.modules = policies.modules.value_or(false);
+    const auto tracking = policies.tracking.value_or(FeaturePolicy::Automatic);
+    out.modules_policy = policies.modules.value_or(FeaturePolicy::Automatic);
+    if (out.modules_policy == FeaturePolicy::Automatic &&
+        tracking == FeaturePolicy::Disabled) {
+        // Modules need a scan: refusing it leaves only the plain build.
+        out.modules_policy = FeaturePolicy::Disabled;
+    }
+    out.modules = out.modules_policy == FeaturePolicy::Enabled;
     out.compile_commands = policies.compile_commands.value_or(false);
     out.workspace_artifacts = policies.workspace_artifacts.value_or(false);
     for (auto [enabled, name, reason] :
@@ -623,15 +660,16 @@ Options options(int argc, char **argv) {
           std::tuple{out.auto_link, "auto_link",
                      "libraries are chosen from the headers a scan "
                      "observes"}}) {
-        if (enabled && policies.tracking == false) {
+        if (enabled && tracking == FeaturePolicy::Disabled) {
             throw Error(std::string(name) +
                         " = true requires dependency_tracking (" + reason +
                         "); remove dependency_tracking = false or "
                         "--no-dependency-tracking");
         }
     }
-    out.dependency_tracking =
-        policies.tracking.value_or(out.auto_link || out.modules);
+    out.dependency_tracking = tracking == FeaturePolicy::Enabled ||
+                              (tracking == FeaturePolicy::Automatic &&
+                               (out.auto_link || out.modules));
     if (out.modules && out.pch) {
         throw Error("modules cannot be combined with a PCH: a prefix header "
                     "cannot precede a module declaration (and GCC ignores "
@@ -693,13 +731,19 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
   --verbose             Explain decisions (and the build plan) on stderr
 
 Build policies (config keys dependency_tracking, auto_link, modules,
-compile_commands, artifacts, packages, sources; all off by default):
-  --dependency-tracking Scan the units before building (--no-... to refuse)
+compile_commands, artifacts, packages, sources; off by default, except
+modules and dependency_tracking: auto):
+  --dependency-tracking[=on|off|auto]
+                        Scan the units before building (--no-... to refuse;
+                        auto: when modules or auto_link need it)
   --auto-link           Link the packages owning the headers the units
                         include (implies tracking)
-  --modules             Build the named modules the units declare and
+  --modules[=on|off|auto]
+                        Build the named modules the units declare and
                         import, including std with Clang and libc++
-                        (implies tracking; not with a PCH)
+                        (implies tracking; not with a PCH). auto: when a
+                        unit declares or imports modules (--no-modules:
+                        off)
   --package MODULE      Use a pkg-config module's flags (repeatable)
   --static              Use static-linking package metadata
   --source FILE         Another translation unit (repeatable)

@@ -108,9 +108,14 @@ class Invocation {
     Strings auto_packages_;   // of those, chosen by auto_link
     BuildPlan plan_;
     bool program_build_ = false;
+    // modules = auto: the plain build failed and the scanner found module
+    // directives it could not see lexically; built again with modules.
+    bool modules_confirmed_ = false;
 
     // Stage 1.
     void read_units();
+    void enable_modules(const std::string &reason);
+    bool scanner_finds_modules();
     std::string policy_fields() const;
     void fast_lookup();
     void publish_exists(const fs::path &binary);
@@ -161,12 +166,61 @@ void Invocation::read_units() {
         unit.text = read_file(source);
         units_.push_back(std::move(unit));
     }
+    // modules = auto: lexical evidence is enough to enable them (a unit
+    // without any keeps the plain build; a failure there asks the scanner,
+    // see scanner_finds_modules()).
+    if (o_.modules_policy == FeaturePolicy::Automatic && !o_.modules) {
+        for (const auto &u : units_) {
+            if (declares_modules(u.text)) {
+                enable_modules(u.display + " declares or imports modules");
+                break;
+            }
+        }
+    }
     selection_ =
         o_.pch ? (o_.pch_header.empty() ? std::string(default_pch)
                                         : cxx::absolute(o_.pch_header).string())
                : "no-pch";
     program_ = {o_.script};
     append(program_, o_.program_args);
+}
+
+void Invocation::enable_modules(const std::string &reason) {
+    if (o_.pch) {
+        throw Error(reason +
+                        "; modules = auto cannot enable them with a PCH (a "
+                        "prefix header cannot precede a module declaration): "
+                        "use --no-pch, or --no-modules",
+                    2);
+    }
+    o_.modules = true;
+    o_.dependency_tracking = true;
+    log_.message("Modules: enabled (auto: " + reason + ")");
+}
+
+// After a failed plain build with modules = auto: whether the compiler's
+// own scanner sees module directives in the script (an import in an
+// included header is invisible to the lexical test).
+bool Invocation::scanner_finds_modules() {
+    if (o_.modules_policy != FeaturePolicy::Automatic || o_.modules || o_.pch ||
+        units_.size() != 1) {
+        return false;
+    }
+    try {
+        Scanner scanner(o_, compiler_, cache_, log_, policy_);
+        auto backend =
+            compiler_.family == "clang" ? ScanBackend::Clang : ScanBackend::Gcc;
+        auto results =
+            scanner.scan_all({{script_, backend, {}, o_.scan_cache}});
+        const auto &r = results.front();
+        return r.status != ScanStatus::Unsupported &&
+               r.status != ScanStatus::Invalid &&
+               (!r.provides.empty() || !r.requires_modules.empty());
+    } catch (const Error &e) {
+        log_.message("Modules: no confirmation from the scanner: " +
+                     std::string(e.what()));
+        return false;
+    }
 }
 
 // Options beyond the traditional ones; empty when none is set, so receipts
@@ -597,6 +651,16 @@ void Invocation::scan_dependencies() {
                         2);
         }
         if (!o_.modules && (!u.provides.empty() || !u.imports.empty())) {
+            if (o_.modules_policy == FeaturePolicy::Automatic) {
+                enable_modules("the scanner found module directives in " +
+                               u.display);
+                for (auto &unit : units_) {
+                    unit.provides.clear();
+                    unit.imports.clear();
+                }
+                scan_dependencies(); // again, with the modules backend
+                return;
+            }
             throw Error(u.display +
                             " declares or imports modules: enable modules "
                             "(--modules or modules = true)",
@@ -809,6 +873,17 @@ int Invocation::run() {
     discover_toolchain();
     scan_dependencies();
     plan_build();
+    if (program_build_) {
+        return build_program();
+    }
+    auto code = build_single();
+    if (!modules_confirmed_) {
+        return code;
+    }
+    // The plain build failed for want of modules: again, with them.
+    scan_dependencies();
+    plan_ = {};
+    plan_build();
     return program_build_ ? build_program() : build_single();
 }
 
@@ -973,6 +1048,16 @@ int Invocation::build_single() {
             }
         }
 
+        if (result.code != 0 && scanner_finds_modules()) {
+            // Its diagnostics are those of a build without modules.
+            enable_modules("the scanner found module directives in " +
+                           o.script +
+                           " or the headers it includes (set "
+                           "modules = true in its .cxx.conf to skip the "
+                           "plain attempt)");
+            modules_confirmed_ = true;
+            return result.code;
+        }
         if (!result.output.empty()) {
             std::cerr << result.output;
         }
@@ -980,11 +1065,12 @@ int Invocation::build_single() {
             // The traditional path compiles without module support: a
             // failing script that declares or imports modules gets a hint
             // (only after a failure, so a success costs nothing).
-            if (!o.modules && declares_modules(source)) {
+            if (o.modules_policy == FeaturePolicy::Disabled &&
+                declares_modules(source)) {
                 std::cerr << "cxx_execute: note: " << o.script
-                          << " declares or imports C++ modules; run it with "
-                             "--modules (or modules = true in its "
-                             ".cxx.conf)\n";
+                          << " declares or imports C++ modules, but modules "
+                             "are off; run it with --modules=auto (or "
+                             "modules = \"auto\" in its .cxx.conf)\n";
             }
             return result.code;
         }

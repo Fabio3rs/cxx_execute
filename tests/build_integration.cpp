@@ -632,24 +632,83 @@ int main(int argc, char **argv) {
                                         "import <file> loads a file\n)\") "
                                         "== 28 ? 7 : 1;}\n");
                  f.script(c, {"--modules"}, text, 7);
-                 // Modules in use without modules enabled.
+                 // Modules in use with modules off.
                  contains(f.script(c,
-                                   {"--dependency-tracking", "--source",
-                                    plain_iface.string()},
+                                   {"--dependency-tracking", "--no-modules",
+                                    "--source", plain_iface.string()},
                                    plain, 2)
                               .err,
                           "enable modules");
+                 // modules = auto (the default): a unit declaring a module
+                 // enables them.
+                 contains(
+                     f.script(c, {"--source", plain_iface.string()}, plain, 0)
+                         .err,
+                     "Modules: enabled (auto: ");
              }
-             // The traditional path (no scan) hints at --modules when a
-             // script using modules fails to compile.
-             auto hinted = f.script(compilers[0], {}, cyc, 1);
+             // With modules off, the traditional path (no scan) hints at
+             // them when a script using modules fails to compile.
+             auto hinted = f.script(compilers[0], {"--no-modules"}, cyc, 1);
              contains(hinted.err, "declares or imports C++ modules");
-             contains(hinted.err, "--modules");
+             contains(hinted.err, "--modules=auto");
+             // --modules=off is --no-modules; other values are refused.
+             contains(f.script(compilers[0], {"--modules=off"}, cyc, 1).err,
+                      "modules are off");
+             contains(f.script(compilers[0], {"--modules=maybe"}, cyc, 2).err,
+                      "--modules must be on, off or auto");
              if (!gcc_modules.empty()) {
                  auto s = f.file("s.cpp", "import std;\nint main(){}\n");
                  contains(f.script(gcc_modules, {"--modules"}, s, 2).err,
                           "import std");
              }
+         }},
+
+        {"modules_auto",
+         [&](Fixture &f) {
+             // Without any setting: a script importing a module of its
+             // sources builds with modules; a plain script keeps the plain
+             // build.
+             f.file("m.cppm", "export module m;\nexport int m(){return 4;}\n");
+             auto main = f.file("main.cpp", "import m;\n"
+                                            "int main(){return m();}\n");
+             write(main.string() + ".cxx.conf", "sources = [\"m.cppm\"]\n");
+             auto plain = f.file("plain.cpp", "int main(){return 5;}\n");
+             for (auto &c : module_compilers()) {
+                 auto r = f.script(c, {}, main, 4);
+                 contains(r.err, "Modules: enabled (auto: ");
+                 contains(r.err, "Build plan: Scan -> BuildModule");
+                 auto p = f.script(c, {}, plain, 5);
+                 require(!p.err.contains("Modules: enabled"), p.err);
+                 require(!p.err.contains("Build plan: Scan"), p.err);
+                 // Configuration values: modules = "auto" | true | false.
+                 write(main.string() + ".cxx.conf",
+                       "sources = [\"m.cppm\"]\nmodules = false\n");
+                 f.script(c, {"--rebuild"}, main, 1);
+                 write(main.string() + ".cxx.conf",
+                       "sources = [\"m.cppm\"]\nmodules = \"auto\"\n");
+                 f.script(c, {"--rebuild"}, main, 4);
+                 write(main.string() + ".cxx.conf", "sources = [\"m.cppm\"]\n");
+                 // dependency_tracking = false leaves only the plain build.
+                 f.script(c, {"--rebuild", "--no-dependency-tracking"}, main,
+                          1);
+             }
+
+             // An import the lexical test cannot see (in an included
+             // header): the plain build fails, the scanner confirms, and
+             // the build runs again with modules.
+             if (!libcxx_modules) {
+                 return;
+             }
+             f.file("std.hpp", "import std;\n");
+             auto hidden = f.file("hidden.cpp", "#include \"std.hpp\"\n"
+                                                "int main(){std::println("
+                                                "\"hidden\");return 6;}\n");
+             auto r = f.script(clang_modules, {"--cxxflag=-stdlib=libc++"},
+                               hidden, 6);
+             require(r.out == "hidden\n", r.out);
+             contains(r.err, "the scanner found module directives");
+             require(!r.err.contains("error:"),
+                     "plain build diagnostics shown: " + r.err);
          }},
 
         {"scanner_identity_kept",

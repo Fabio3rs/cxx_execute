@@ -459,9 +459,10 @@ ignora comentários, strings, raw strings, literais de caractere e linhas `#`.
 No início de uma linha, aceita `export` opcional seguido de `module` (com
 identificador, `:` ou `;` depois) ou de `import` (com identificador, `:` sem
 `::`, `<...>` ou `"..."` depois). Código condicional não é avaliado. O mesmo
-teste encontra os header units recusados com `--modules`, e, no caminho
-tradicional (sem varredura), uma compilação que falha num script com módulos
-ganha a dica de usar `--modules`. Se um header incluído importar módulos, a varredura
+teste encontra os header units recusados com `--modules` e decide o
+`modules = auto` (abaixo). Com módulos desligados, uma compilação que falha no
+caminho tradicional (sem varredura) num script com módulos ganha a dica de
+usar `--modules=auto`. Se um header incluído importar módulos, a varredura
 `auto` é refeita com o backend de módulos; com `--backend=legacy` explícito o
 resultado fica `inconclusive`. Com `modules = true`, a execução usa sempre o
 backend de módulos. O backend pedido faz parte da identidade do resultado
@@ -528,14 +529,14 @@ Sem nenhuma opção nova, a execução é a mesma de antes: uma unidade, o
 depfile do compilador como fonte de dependências, nenhum scanner, nenhuma
 thread de trabalho, nenhuma consulta a pacotes e nenhum `.cxxexecute/`. As
 chaves de cache antigas continuam válidas. As políticas são independentes e
-desligadas por padrão; valem na CLI, na configuração global e na do script
-(que a CLI sobrepõe):
+desligadas por padrão, exceto módulos e rastreamento, que são `auto`; valem na
+CLI, na configuração global e na do script (que a CLI sobrepõe):
 
 | Política | CLI | Configuração | Efeito |
 |---|---|---|---|
-| rastreamento | `--[no-]dependency-tracking` | `dependency_tracking = true` | varre as unidades antes do build (scan com cache) |
+| rastreamento | `--[no-]dependency-tracking`, `--dependency-tracking=on\|off\|auto` | `dependency_tracking = true\|false\|"auto"` | varre as unidades antes do build (scan com cache); `auto` (padrão): quando módulos ou auto-link precisam |
 | auto-link | `--[no-]auto-link` | `auto_link = true` | liga os pacotes dos headers incluídos (implica rastreamento) |
-| módulos | `--[no-]modules` | `modules = true` | constrói os módulos nomeados declarados e importados (implica rastreamento) |
+| módulos | `--[no-]modules`, `--modules=on\|off\|auto` | `modules = true\|false\|"auto"` | constrói os módulos nomeados declarados e importados (implica rastreamento); `auto` (padrão): quando uma unidade os declara ou importa |
 | pacotes | `--package=MOD` | `packages = ["MOD"]` | flags do pkg-config, sem varredura |
 | estático | `--static` | — | metadados `Requires.private`/`Libs.private` |
 | unidades | `--source=ARQ` | `sources = ["a.cpp"]` (só no script, relativo a ele) | mais unidades de tradução |
@@ -604,6 +605,24 @@ link é deduzida do nome do header.
 ```
 
 ### Módulos
+
+Com `modules = auto` (o padrão), o launcher ativa os módulos sozinho:
+
+- Se o teste léxico encontra `module` ou `import` no script ou nas suas
+  unidades (`sources`), o build usa o caminho de módulos, como com
+  `--modules`. `--verbose` mostra `Modules: enabled (auto: ...)`.
+- Sem evidência léxica, o build tradicional roda como antes, sem varredura e
+  com as mesmas chaves de cache. O teste léxico não é tomado como prova de
+  ausência: se esse build falha, o scanner do compilador (P1689 no GCC,
+  `clang-scan-deps` no Clang) examina o script com os headers que ele inclui.
+  Encontrando diretivas de módulo (um `import std;` dentro de um header, por
+  exemplo), o build é refeito com módulos, sem mostrar os erros da primeira
+  tentativa. Se não encontra, os erros aparecem como sempre. Com `modules =
+  true` no `.cxx.conf`, o script pula essa primeira tentativa.
+- `--no-modules` (ou `--modules=off`, `modules = false`) desliga tudo isso, e
+  `dependency_tracking = false` também, porque módulos precisam da varredura.
+  Uma PCH ativa com módulos detectados é erro de uso, com a sugestão de
+  `--no-pch`.
 
 Suporte medido (testes de integração em GCC 14 e Clang 23 com
 clang-scan-deps):
