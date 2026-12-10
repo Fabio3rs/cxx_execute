@@ -237,6 +237,25 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
     return out;
 }
 
+Strings time_trace_arguments(const Compiler &compiler, const Cache &cache,
+                             const fs::path &script, const fs::path &source,
+                             Log &log) {
+    if (compiler.family != "clang") {
+        return {"-ftime-report"};
+    }
+    const auto profiles = cache.root / "profiles";
+    const auto directory =
+        profiles / hash(cxx::absolute(script).string()).substr(0, 16);
+    private_dir(profiles);
+    private_dir(directory);
+    const auto file =
+        directory /
+        (source.filename().string() + "-" +
+         hash(cxx::absolute(source).string()).substr(0, 8) + ".json");
+    log.message("Compiler profile: " + file.string());
+    return {"-ftime-trace=" + file.string(), "-ftime-trace-granularity=500"};
+}
+
 std::string standard_library_suggestion(const Compiler &compiler) {
     // A manifest that exists, as a Clang prints it with these arguments.
     auto manifest_with = [](Strings args) {
@@ -735,6 +754,11 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             {},
             object_out};
         append(invocation.flags, module_arguments);
+        if (options_.time_trace) {
+            append(invocation.flags,
+                   time_trace_arguments(compiler_, cache_, options_.script,
+                                        unit.source, log_));
+        }
         invocation.flags.push_back("-c");
         if (interface && clang) {
             invocation.flags.push_back("-fmodule-output=" + bmi_out.string());

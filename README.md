@@ -733,6 +733,14 @@ cache inspecionadas pela limpeza, manifests validados e serializados, parse de
 P1689 e de depfiles, e artefatos reutilizados e publicados. Desligadas, as
 métricas não medem nada: cada ponto custa uma leitura atômica.
 
+`--time-trace` pede ao compilador o perfil de cada unidade que a execução
+compila (com `--rebuild`, de todas). No Clang é um `-ftime-trace` (trace do
+Chrome, aberto em `chrome://tracing` ou no Perfetto) guardado em
+`~/.cache/cxx_execute/profiles/<script>/`; `--verbose` mostra o caminho, o
+próximo perfil da mesma unidade o substitui e `cache clean` os remove. No GCC
+é o `-ftime-report`, no stderr. A opção não entra em nenhuma chave de cache:
+perfilar não muda o que é compilado.
+
 ```bash
 cxx_execute benchmarks/benchmark.cpp build/cxx_execute --profiles base
 cxx_execute benchmarks/benchmark.cpp build/cxx_execute \

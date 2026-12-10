@@ -640,3 +640,37 @@ script novo que importa `std` leva ~440 ms; o hit, 3 ms. Um `import std` dentro
 de um header (invisível ao teste léxico) custa uma compilação tradicional que
 falha (os erros não aparecem) e uma varredura antes do build com módulos;
 `modules = true` no `.cxx.conf` do script evita essa primeira tentativa.
+
+# Passo 6.5: perfil do compilador (`--time-trace`) — 10/12/2026
+
+Investigação dos ~300–400 ms de compilação de um script que importa `std` já
+construído (Clang 23.1.2, libc++, `-O0`):
+
+```cpp
+import std;
+int main(){std::println("x {}", 1);}
+```
+
+A compilação isolada (o mesmo comando do launcher, 3 execuções) leva 0.37–0.40
+s e 147 MB de RSS. Com `-ftime-trace` (totais por categoria, que se sobrepõem):
+
+| Etapa | ms |
+|---|---:|
+| `ExecuteCompiler` (total) | 435 |
+| Frontend | 353 |
+| instanciação de funções (`PerformPendingInstantiations`) | 268–273 |
+| satisfação de constraints | 158 |
+| instanciação de classes | 32 |
+| parsing do próprio script | 18 |
+| carga da BMI do `std` (`Module Load` / `ReadAST`) | 2.6 |
+| Backend (geração de código e otimização `-O0`) | 79 |
+
+A BMI do `std` (37 MB) carrega em 2.6 ms. O custo está em instanciar
+`std::format`/`std::println` para os tipos do script, o que nenhuma BMI
+guarda, e em gerar o código dessas instanciações. É trabalho do próprio
+script: o launcher só o evita não recompilando (o hit custa 3 ms). Uma
+alternativa seria pré-instanciar trechos comuns do `<format>` num artefato
+compartilhado, mas dependeria dos tipos e formatos usados. Não foi feita.
+
+No mesmo build, o link de dois objetos com a libc++ leva ~50–60 ms, com o `ld`
+padrão. É candidato da Etapa 9.2 (linker).

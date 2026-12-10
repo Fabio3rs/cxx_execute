@@ -1020,6 +1020,10 @@ int Invocation::build_single() {
                                    o.flags.ld,
                                    output};
             append(out.flags, pch.use_flags);
+            if (o.time_trace) {
+                append(out.flags, time_trace_arguments(compiler, cache,
+                                                       o.script, script, log));
+            }
             append(out.link, o.flags.libs);
             if (compiler.link_dependencies()) {
                 append(out.link, DependencyScanner::link_arguments(linkdeps));

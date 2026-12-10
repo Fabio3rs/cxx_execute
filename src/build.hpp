@@ -73,6 +73,15 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
 // Clang with libc++, then the Clangs on PATH; empty when none would.
 std::string standard_library_suggestion(const Compiler &compiler);
 
+// --time-trace: the compiler's own profile of compiling one unit. Clang:
+// -ftime-trace, a Chrome trace kept in <cache>/profiles/<script>/ (replaced
+// by the next profile of that unit, removed by cache clean); GCC:
+// -ftime-report, on stderr. Not part of any artifact's identity: profiling
+// does not change what is compiled.
+Strings time_trace_arguments(const Compiler &compiler, const Cache &cache,
+                             const fs::path &script, const fs::path &source,
+                             Log &log);
+
 // One entry of compile_commands.json.
 struct CompileCommand {
     std::string directory, file;

@@ -188,6 +188,9 @@ struct Options {
     Flags flags;
     bool pch = false, rebuild = false, rebuild_pch = false, verbose = false,
          timings = false, metrics = false;
+    // --time-trace: the compiler profiles each unit this run compiles
+    // (with --rebuild, every one); see time_trace_arguments().
+    bool time_trace = false;
     bool standard_explicit = false;
     // How a cached binary is reused (--cache, config "cache"):
     //   off     never reused or stored: every run compiles

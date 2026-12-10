@@ -443,6 +443,8 @@ Options options(int argc, char **argv) {
                     pch = true;
                     default_pch = true;
                     cli.pch_header.clear();
+                } else if (name == "--time-trace") {
+                    cli.time_trace = true;
                 } else if (name == "--rebuild") {
                     cli.rebuild = true;
                 } else if (name == "--rebuild-pch") {
@@ -625,6 +627,7 @@ Options options(int argc, char **argv) {
     out.verbose = cli.verbose;
     out.timings = cli.timings;
     out.metrics = cli.metrics;
+    out.time_trace = cli.time_trace;
     out.rebuild = cli.rebuild;
     out.rebuild_pch = cli.rebuild_pch;
     out.inputs = cli.inputs;
@@ -729,6 +732,9 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
                         (default: the script's directory; .cxxexecute/ is
                         created there only when an artifact needs it)
   --verbose             Explain decisions (and the build plan) on stderr
+  --time-trace          Profile the units this run compiles (Clang:
+                        -ftime-trace, kept in the cache's profiles/; GCC:
+                        -ftime-report on stderr); --rebuild for all
 
 Build policies (config keys dependency_tracking, auto_link, modules,
 compile_commands, artifacts, packages, sources; off by default, except

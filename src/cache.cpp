@@ -41,8 +41,8 @@ fs::path Cache::lock_path(std::string_view key) const {
 
 void Cache::stats() const {
     std::uint64_t total = 0;
-    for (const auto *name :
-         {"pch", "binaries", "metadata", "temporary", "locks", "artifacts"}) {
+    for (const auto *name : {"pch", "binaries", "metadata", "temporary",
+                             "locks", "artifacts", "profiles"}) {
         if (!fs::is_directory(root / name)) {
             continue;
         }
@@ -223,10 +223,11 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     }
     ArtifactStore::global(*this).collect_temporaries();
     if (all) {
-        // Everything goes, the collection state too.
+        // Everything goes, the collection state and profiles too.
         Lock state(lock_path("collection"));
         std::error_code ec;
         fs::remove(root / "metadata" / "collection", ec);
+        fs::remove_all(root / "profiles", ec);
     }
 } catch (const fs::filesystem_error &error) {
     if (error.code() != std::errc::no_such_file_or_directory &&

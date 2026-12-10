@@ -1289,6 +1289,31 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              require(!hit.err.contains("Cache collection"), hit.err);
          }},
 
+        {"time_trace_profiles",
+         [](Fixture &f) {
+             // --time-trace profiles what this run compiles, in the cache
+             // (Clang) or on stderr (GCC), without changing any key: the
+             // next run without it is a hit.
+             auto p = f.source("int main(){return 3;}\n");
+             auto profiles = f.root / "cache/cxx_execute/profiles";
+             for (auto &c : compilers) {
+                 auto r = f.invoke(
+                     c, p, 3,
+                     {"--no-pch", "--verbose", "--rebuild", "--time-trace"});
+                 if (c.find("clang") != std::string::npos) {
+                     contains(r.err, "Compiler profile: " + profiles.string());
+                     auto traces = files(profiles);
+                     require(!traces.empty(), "no profile written");
+                     contains(read(traces.front()), "traceEvents");
+                 } else {
+                     contains(r.err, "Time variable");
+                 }
+                 contains(f.invoke(c, p, 3).err, "Binary cache: HIT");
+             }
+             checked({exe, "cache", "clean"}, f.env);
+             require(!fs::exists(profiles), "profiles kept by cache clean");
+         }},
+
         {"no_artifacts_beside_sources_and_store_excluded",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");
