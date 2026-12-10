@@ -67,6 +67,16 @@ std::unique_ptr<PackageOwnerBackend> dpkg_backend(Cache &cache, Log &log,
 std::unique_ptr<PackageOwnerBackend> rpm_backend();
 std::unique_ptr<PackageOwnerBackend> pacman_backend();
 
+// The pkg-config executable: PKG_CONFIG, else pkg-config, else pkgconf;
+// empty when none is found.
+std::string find_pkg_config();
+// The directories pkg-config searches, in order: PKG_CONFIG_PATH, then
+// PKG_CONFIG_LIBDIR when set (it replaces the default), otherwise
+// default_path (pkg-config's own pc_path, colon separated).
+Strings pkg_config_search_path(std::string_view default_path);
+// PKG_CONFIG_PATH for a query with extra directories first.
+std::string pkg_config_path_with(const Strings &extra);
+
 class PackageResolver {
   public:
     PackageResolver(const Options &options, const Compiler &compiler,
@@ -95,6 +105,10 @@ class PackageResolver {
 
     // Drops cached resolutions and refreshes package indexes.
     std::string refresh();
+    // .pc directories searched before PKG_CONFIG_PATH (a module
+    // directory's pkgconfig/): part of every later query and its key.
+    void add_search_directories(const Strings &directories);
+    const Strings &extra_search_directories() const { return extra_; }
     PackageOwnerBackend *owner_backend();
 
   private:
@@ -105,6 +119,7 @@ class PackageResolver {
     ExecutionPolicy policy_;
     std::unique_ptr<PackageOwnerBackend> owners_;
     std::string pkg_config_;
+    Strings extra_;
 
     Result pkg_config(const Strings &args) const;
     Strings closure(const Strings &modules) const;

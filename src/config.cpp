@@ -201,8 +201,8 @@ bool artifacts_placement(std::string_view value) {
 // Explicit settings, applied after both configuration files and the command
 // line: unset ones keep the defaults.
 struct Policies {
-    std::optional<FeaturePolicy> tracking, modules;
-    std::optional<bool> auto_link, compile_commands, workspace_artifacts;
+    std::optional<FeaturePolicy> tracking, modules, auto_link;
+    std::optional<bool> compile_commands, workspace_artifacts;
 };
 
 void config(const fs::path &path, Options &out, bool local,
@@ -286,7 +286,20 @@ void config(const fs::path &path, Options &out, bool local,
             } else if (key == "dependency_tracking") {
                 policies.tracking = parse_feature_policy(key, word(value));
             } else if (key == "auto_link") {
-                policies.auto_link = boolean(key, value);
+                policies.auto_link = parse_feature_policy(key, word(value));
+            } else if (key == "module_paths") {
+                // Relative to the configuration file's directory.
+                for (const auto &directory : array(value)) {
+                    if (directory.empty()) {
+                        throw Error("empty module path");
+                    }
+                    (local ? out.module_paths_script : out.module_paths_config)
+                        .push_back(cxx::absolute(path.parent_path() / directory)
+                                       .lexically_normal()
+                                       .string());
+                }
+            } else if (key == "default_module_paths") {
+                out.default_module_paths = boolean(key, value);
             } else if (key == "modules") {
                 policies.modules = parse_feature_policy(key, word(value));
             } else if (key == "compile_commands") {
@@ -356,7 +369,9 @@ Options options(int argc, char **argv) {
     std::optional<CacheMode> cli_cache;
     std::string scan_option;
     Policies cli_policies;
-    Strings cli_sources, cli_packages;
+    Strings cli_sources, cli_packages, cli_module_paths;
+    std::string cli_for_script; // modules --script FILE
+    bool no_default_module_paths = false;
     bool default_pch = false;
     bool ended = false;
 
@@ -423,12 +438,24 @@ Options options(int argc, char **argv) {
             } else if (name == "--artifacts") {
                 cli_policies.workspace_artifacts = artifacts_placement(value());
             } else if ((name == "--modules" ||
-                        name == "--dependency-tracking") &&
+                        name == "--dependency-tracking" ||
+                        name == "--auto-link") &&
                        eq != std::string::npos) {
                 // --modules=on|off|auto (without a value: on).
-                (name == "--modules" ? cli_policies.modules
-                                     : cli_policies.tracking) =
+                (name == "--modules"     ? cli_policies.modules
+                 : name == "--auto-link" ? cli_policies.auto_link
+                                         : cli_policies.tracking) =
                     parse_feature_policy(name, value());
+            } else if (name == "--module-path") {
+                auto directory = value();
+                if (directory.empty()) {
+                    throw Error("--module-path requires a directory");
+                }
+                cli_module_paths.push_back(
+                    cxx::absolute(directory).lexically_normal().string());
+            } else if (name == "--script") {
+                cli_for_script = cxx::absolute(value()).string();
+                scan_option = name;
             } else if (name == "--ldflag") {
                 flags.ld.push_back(value());
             } else if (name == "--lib") {
@@ -463,7 +490,11 @@ Options options(int argc, char **argv) {
                                                 ? FeaturePolicy::Disabled
                                                 : FeaturePolicy::Enabled;
                 } else if (name == "--auto-link" || name == "--no-auto-link") {
-                    cli_policies.auto_link = !name.starts_with("--no-");
+                    cli_policies.auto_link = name.starts_with("--no-")
+                                                 ? FeaturePolicy::Disabled
+                                                 : FeaturePolicy::Enabled;
+                } else if (name == "--no-default-module-paths") {
+                    no_default_module_paths = true;
                 } else if (name == "--modules" || name == "--no-modules") {
                     cli_policies.modules = name.starts_with("--no-")
                                                ? FeaturePolicy::Disabled
@@ -491,15 +522,17 @@ Options options(int argc, char **argv) {
                 }
             }
         } else {
-            const bool subcommand =
-                cli.action == "scan" || cli.action == "packages";
+            const bool subcommand = cli.action == "scan" ||
+                                    cli.action == "packages" ||
+                                    cli.action == "modules";
             if (subcommand) {
                 cli.inputs.push_back(arg);
                 continue;
             }
             // Subcommands only as the first positional argument: a script
             // named "scan" still runs as "cxx_execute -- scan".
-            if (!ended && (arg == "scan" || arg == "packages")) {
+            if (!ended &&
+                (arg == "scan" || arg == "packages" || arg == "modules")) {
                 cli.action = arg;
                 continue;
             }
@@ -531,8 +564,12 @@ Options options(int argc, char **argv) {
         throw Error("a script is required; use --help");
     }
     if (!scan_option.empty() && cli.action != "scan" &&
-        cli.action != "packages") {
-        throw Error(scan_option + " is only valid with scan or packages");
+        cli.action != "packages" && cli.action != "modules") {
+        throw Error(scan_option +
+                    " is only valid with scan, packages or modules");
+    }
+    if (!cli_for_script.empty() && cli.action != "modules") {
+        throw Error("--script is only valid with modules");
     }
     if (cli.action == "scan") {
         if (cli.inputs.empty()) {
@@ -548,6 +585,15 @@ Options options(int argc, char **argv) {
     if (cli.action == "packages" && cli.inputs.empty()) {
         throw Error("packages requires find, resolve or refresh");
     }
+    if (cli.action == "modules") {
+        if (cli.inputs.empty()) {
+            throw Error("modules requires paths, capabilities, find, list or "
+                        "refresh");
+        }
+        // The search path and configuration of a script (its directory
+        // first), otherwise of the working directory.
+        cli.script = cli_for_script;
+    }
 
     Options out;
     Policies policies;
@@ -558,14 +604,14 @@ Options options(int argc, char **argv) {
     }
     for (auto [setting, cli_setting] :
          {std::pair{&policies.tracking, &cli_policies.tracking},
-          std::pair{&policies.modules, &cli_policies.modules}}) {
+          std::pair{&policies.modules, &cli_policies.modules},
+          std::pair{&policies.auto_link, &cli_policies.auto_link}}) {
         if (cli_setting->has_value()) {
             *setting = *cli_setting;
         }
     }
     for (auto [setting, cli_setting] :
-         {std::pair{&policies.auto_link, &cli_policies.auto_link},
-          std::pair{&policies.compile_commands, &cli_policies.compile_commands},
+         {std::pair{&policies.compile_commands, &cli_policies.compile_commands},
           std::pair{&policies.workspace_artifacts,
                     &cli_policies.workspace_artifacts}}) {
         if (cli_setting->has_value()) {
@@ -640,20 +686,28 @@ Options options(int argc, char **argv) {
     out.resolve_packages = cli.resolve_packages;
     out.static_link = cli.static_link;
     out.scan_cache = cli.scan_cache;
+    out.module_paths_cli = cli_module_paths;
+    if (no_default_module_paths) {
+        out.default_module_paths = false;
+    }
 
     if (out.rebuild_pch && !out.pch) {
         throw Error("--rebuild-pch conflicts with disabled PCH");
     }
 
     // Policies: independent, except where one needs another's evidence.
-    out.auto_link = policies.auto_link.value_or(false);
     const auto tracking = policies.tracking.value_or(FeaturePolicy::Automatic);
     out.modules_policy = policies.modules.value_or(FeaturePolicy::Automatic);
-    if (out.modules_policy == FeaturePolicy::Automatic &&
-        tracking == FeaturePolicy::Disabled) {
-        // Modules need a scan: refusing it leaves only the plain build.
-        out.modules_policy = FeaturePolicy::Disabled;
+    out.auto_link_policy =
+        policies.auto_link.value_or(FeaturePolicy::Automatic);
+    for (auto *policy : {&out.modules_policy, &out.auto_link_policy}) {
+        if (*policy == FeaturePolicy::Automatic &&
+            tracking == FeaturePolicy::Disabled) {
+            // Both need a scan: refusing it leaves only the plain build.
+            *policy = FeaturePolicy::Disabled;
+        }
     }
+    out.auto_link = out.auto_link_policy == FeaturePolicy::Enabled;
     out.modules = out.modules_policy == FeaturePolicy::Enabled;
     out.compile_commands = policies.compile_commands.value_or(false);
     out.workspace_artifacts = policies.workspace_artifacts.value_or(false);
@@ -692,6 +746,8 @@ Options options(int argc, char **argv) {
                             source);
             }
         }
+        // auto_link = auto may never look for packages: --static needs
+        // them selected, or auto-link on.
         if (out.static_link && out.packages.empty() && !out.auto_link) {
             throw Error("--static selects static package metadata: it needs "
                         "packages or auto_link (use --ldflag=-static to "

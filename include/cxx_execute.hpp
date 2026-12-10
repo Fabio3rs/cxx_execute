@@ -232,6 +232,19 @@ struct Options {
     bool dependency_tracking = false, auto_link = false, modules = false,
          compile_commands = false, workspace_artifacts = false;
     FeaturePolicy modules_policy = FeaturePolicy::Automatic;
+    // auto_link: on (scan and resolve before building), off (never add a
+    // library by itself), or auto (the default): after a build fails on a
+    // missing header or undefined symbols, or when an imported module is
+    // provided by an installed package. `auto_link` is the setting in
+    // effect (auto starts disabled and is enabled on such evidence).
+    FeaturePolicy auto_link_policy = FeaturePolicy::Automatic;
+    // The module search path (see modules.hpp), by origin: --module-path,
+    // the script's configuration, the global configuration (absolute, in
+    // order). CXX_MODULE_PATH is read from the environment.
+    Strings module_paths_cli, module_paths_script, module_paths_config;
+    // Conventional directories ($XDG_DATA_HOME/cxx/modules, the
+    // cxx_make_module registry, $XDG_DATA_DIRS/cxx/modules) after those.
+    bool default_module_paths = true;
     // Additional translation units (script config "sources", --source),
     // absolute, in order: module interfaces, implementation files...
     Strings sources;
@@ -260,6 +273,9 @@ enum class Counter : std::uint8_t {
     ArtifactsReused,
     ArtifactsPublished,
     CacheEntriesInspected,
+    ModuleSearches,    // provider searches for one imported module
+    ModuleIndexBuilds, // directory or pkg-config indexes (re)built
+    PackageQueries,    // pkg-config processes for module metadata
     Count,
 };
 enum class Timer : std::uint8_t {
@@ -272,6 +288,7 @@ enum class Timer : std::uint8_t {
     P1689Parsing,
     DepfileParsing,
     Publication,
+    ModuleResolution, // provider searches, indexes included
     Count,
 };
 extern std::atomic<bool> active;
@@ -570,6 +587,18 @@ struct CompilerCapabilities {
     // resolved by comparing the input's content).
     Capability pch_content_validation = Capability::Unknown;
 
+    // Native module lookup (probed with a real interface and importer):
+    // Clang -fprebuilt-module-path=DIR finds DIR/<name>.pcm by itself;
+    // -fmodule-file=<name>=<path> maps one module explicitly. GCC's module
+    // mapper is module_mapper above.
+    Capability prebuilt_module_paths = Capability::Unknown;
+    Capability explicit_module_mapping = Capability::Unknown;
+    // Clang's experimental -fmodules-driver (the driver scans and builds
+    // modules itself): reported, never used (see docs/modules.md).
+    Capability modules_driver = Capability::Unknown;
+    // -print-library-module-manifest-path names an installed manifest.
+    Capability std_library_manifest = Capability::Unknown;
+
     bool operator==(const CompilerCapabilities &) const = default;
 
     // One byte per capability, in declaration order. Unknown trailing
@@ -649,6 +678,9 @@ enum class ArtifactKind : std::uint8_t {
     DependencyManifest,
     DependencyScan,
     PackageResolution,
+    // Module provider indexes: one directory's manifests, the pkg-config
+    // files declaring modules, one .pc file's module variables.
+    ModuleIndex,
 };
 
 std::string_view artifact_kind_name(ArtifactKind kind);

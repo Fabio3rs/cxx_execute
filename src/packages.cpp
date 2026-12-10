@@ -319,18 +319,7 @@ PackageResolver::PackageResolver(const Options &options,
                                  Log &log, ExecutionPolicy policy)
     : options_(options), compiler_(compiler), cache_(cache), log_(log),
       policy_(policy) {
-    // PKG_CONFIG selects the implementation, as for build systems.
-    for (const auto &candidate : {env("PKG_CONFIG"), std::string("pkg-config"),
-                                  std::string("pkgconf")}) {
-        if (candidate.empty()) {
-            continue;
-        }
-        try {
-            pkg_config_ = find_executable(candidate);
-            break;
-        } catch (const Error &) {
-        }
-    }
+    pkg_config_ = find_pkg_config();
     owners_ = dpkg_backend(cache, log, policy);
     for (auto *factory : {&rpm_backend, &pacman_backend}) {
         if (owners_->available()) {
@@ -342,6 +331,67 @@ PackageResolver::PackageResolver(const Options &options,
 
 PackageResolver::~PackageResolver() = default;
 
+std::string find_pkg_config() {
+    // PKG_CONFIG selects the implementation, as for build systems.
+    for (const auto &candidate : {env("PKG_CONFIG"), std::string("pkg-config"),
+                                  std::string("pkgconf")}) {
+        if (candidate.empty()) {
+            continue;
+        }
+        try {
+            return find_executable(candidate);
+        } catch (const Error &) {
+        }
+    }
+    return {};
+}
+
+Strings pkg_config_search_path(std::string_view default_path) {
+    Strings out;
+    auto add = [&](std::string_view list) {
+        std::size_t begin = 0;
+        while (begin <= list.size()) {
+            auto end = list.find(':', begin);
+            if (end == std::string_view::npos) {
+                end = list.size();
+            }
+            auto d = trim(list.substr(begin, end - begin));
+            if (!d.empty() && std::ranges::find(out, d) == out.end()) {
+                out.push_back(d);
+            }
+            begin = end + 1;
+        }
+    };
+    add(env("PKG_CONFIG_PATH"));
+    // PKG_CONFIG_LIBDIR replaces the default search path (pkg-config(1)).
+    if (::getenv("PKG_CONFIG_LIBDIR") != nullptr) {
+        add(env("PKG_CONFIG_LIBDIR"));
+    } else {
+        add(default_path);
+    }
+    return out;
+}
+
+std::string pkg_config_path_with(const Strings &extra) {
+    std::string out;
+    for (const auto &d : extra) {
+        out += (out.empty() ? "" : ":") + d;
+    }
+    auto current = env("PKG_CONFIG_PATH");
+    if (!current.empty()) {
+        out += (out.empty() ? "" : ":") + current;
+    }
+    return out;
+}
+
+void PackageResolver::add_search_directories(const Strings &directories) {
+    for (const auto &d : directories) {
+        if (std::ranges::find(extra_, d) == extra_.end()) {
+            extra_.push_back(d);
+        }
+    }
+}
+
 PackageOwnerBackend *PackageResolver::owner_backend() { return owners_.get(); }
 
 Result PackageResolver::pkg_config(const Strings &args) const {
@@ -350,7 +400,11 @@ Result PackageResolver::pkg_config(const Strings &args) const {
         command.emplace_back("--static");
     }
     append(command, args);
-    return process(ProcessSpec{command, {}, false});
+    ProcessSpec spec{command, {}, false};
+    if (!extra_.empty()) {
+        spec.environment = {"PKG_CONFIG_PATH=" + pkg_config_path_with(extra_)};
+    }
+    return process(spec);
 }
 
 Strings PackageResolver::closure(const Strings &modules) const {
@@ -382,22 +436,11 @@ Strings PackageResolver::closure(const Strings &modules) const {
 }
 
 Strings PackageResolver::search_directories() const {
-    Strings out;
     auto r = pkg_config({"--variable", "pc_path", "pkg-config"});
-    for (const auto *variable : {"PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"}) {
-        std::istringstream in(env(variable));
-        std::string directory;
-        while (std::getline(in, directory, ':')) {
-            if (!directory.empty()) {
-                out.push_back(directory);
-            }
-        }
-    }
-    std::istringstream in(trim(r.output));
-    std::string directory;
-    while (std::getline(in, directory, ':')) {
-        if (!directory.empty()) {
-            out.push_back(directory);
+    Strings out = extra_;
+    for (auto &d : pkg_config_search_path(trim(r.output))) {
+        if (std::ranges::find(out, d) == out.end()) {
+            out.push_back(std::move(d));
         }
     }
     return out;
@@ -405,7 +448,8 @@ Strings PackageResolver::search_directories() const {
 
 std::string PackageResolver::cache_key(std::string_view operation,
                                        const Strings &arguments) const {
-    Strings environment{pkg_config_, std::string(owners_->name())};
+    Strings environment{pkg_config_, std::string(owners_->name()),
+                        pack(extra_)};
     for (const auto *variable :
          {"PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR",
           "PKG_CONFIG_ALLOW_SYSTEM_CFLAGS", "PKG_CONFIG_ALLOW_SYSTEM_LIBS",

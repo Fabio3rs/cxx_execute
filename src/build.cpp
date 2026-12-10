@@ -187,24 +187,21 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
                          "you, not writable by others)";
         return out;
     }
-    const auto base = fs::path(manifest).parent_path();
-    auto document = json::parse(read_file(manifest));
-    const auto *modules = document.find("modules");
-    if (modules == nullptr || !modules->is_array()) {
+    // The generic manifest reader (third-party manifests use it too); the
+    // standard library's files must also be trusted toolchain files.
+    const auto document = read_module_manifest(manifest);
+    if (document.modules.empty()) {
         why = manifest + " lists no modules";
         return out;
     }
-    for (const auto &m : modules->array()) {
-        const auto *name = m.find("logical-name");
-        const auto *source = m.find("source-path");
-        if (name == nullptr || source == nullptr || !name->is_string() ||
-            !source->is_string()) {
+    for (const auto &m : document.modules) {
+        if (!m.interface) {
             continue;
         }
         BuildUnit unit;
-        unit.source = (base / source->string()).lexically_normal();
+        unit.source = m.source;
         if (!trusted_toolchain_file(unit.source)) {
-            why += (why.empty() ? "" : "; ") + name->string() + ": " +
+            why += (why.empty() ? "" : "; ") + m.logical_name + ": " +
                    unit.source.string() +
                    " is missing or not a trusted toolchain file";
             continue;
@@ -213,25 +210,18 @@ std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
         unit.text = read_file(unit.source);
         unit.stamp = file_stat(unit.source);
         unit.std_module = true;
-        unit.provides = {name->string()};
-        if (name->string() == "std.compat") {
+        unit.external = true;
+        unit.origin = ProviderOrigin::Toolchain;
+        unit.where = "standard library manifest " + manifest;
+        unit.provides = {m.logical_name};
+        unit.expected = m.logical_name;
+        if (m.logical_name == "std.compat") {
             unit.imports = {"std"};
         }
         // libc++'s module sources use reserved module names and include
         // their own headers.
         unit.extra_flags = {"-Wno-reserved-module-identifier"};
-        if (const auto *local = m.find("local-arguments"); local != nullptr) {
-            if (const auto *dirs = local->find("system-include-directories");
-                dirs != nullptr && dirs->is_array()) {
-                for (const auto &d : dirs->array()) {
-                    if (d.is_string()) {
-                        append(unit.extra_flags,
-                               {"-isystem",
-                                (base / d.string()).lexically_normal()});
-                    }
-                }
-            }
-        }
+        append(unit.extra_flags, m.flags);
         out.push_back(std::move(unit));
     }
     return out;
@@ -494,17 +484,18 @@ struct ProgramBuilder::State {
 };
 
 ProgramBuilder::ProgramBuilder(const Options &options, Compiler &compiler,
-                               Cache &cache, Log &log, ExecutionPolicy policy,
-                               ArtifactStore &store, const fs::path &temp)
-    : options_(options), compiler_(compiler), cache_(cache), log_(log),
-      policy_(policy), store_(store), temp_(temp) {}
+                               const Compiler &base, Cache &cache, Log &log,
+                               ExecutionPolicy policy, ArtifactStore &store,
+                               const fs::path &temp)
+    : options_(options), compiler_(compiler), base_(base), cache_(cache),
+      log_(log), policy_(policy), store_(store), temp_(temp) {}
 
 ProgramBuilder::~ProgramBuilder() = default;
 
 Strings ProgramBuilder::unit_flags(const BuildUnit &unit) const {
-    Strings flags = compiler_.compile_flags;
+    Strings flags = unit_compiler(unit).compile_flags;
     if (flags.size() > 1 && flags[0] == "-iquote") {
-        if (unit.std_module) {
+        if (unit.external) {
             // Shared by every script: no script directory in its identity.
             flags.erase(flags.begin(), flags.begin() + 2);
         } else {
@@ -537,17 +528,14 @@ Strings ProgramBuilder::module_flags(const BuildUnit &unit) {
     return flags;
 }
 
-LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
-                                    Manifest base) {
+LinkedProgram
+ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
+                      const std::vector<PrebuiltModule> &prebuilt) {
     const auto count = units.size();
     const bool clang = compiler_.family == "clang";
-    if (options_.modules && clang && !reduced_bmi_) {
-        auto probe = compiler_.command;
-        append(probe, {"-fmodules-reduced-bmi", "-E", "-x", "c++", "/dev/null",
-                       "-o", "/dev/null"});
-        reduced_bmi_ = process(ProcessSpec{probe, temp_, true}).code == 0;
-    }
-    reduced_bmi_ = reduced_bmi_.value_or(false);
+    // Probed with the toolchain (identity metadata): no process here.
+    reduced_bmi_ =
+        clang && compiler_.capabilities.reduced_bmi == Capability::Available;
 
     std::map<std::string, std::size_t> provider;
     for (std::size_t i = 0; i < count; ++i) {
@@ -562,11 +550,21 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
     }
     // Direct providers, and every module each unit's compilation reads
     // (Clang needs the transitive closure named explicitly).
+    std::map<std::string, const PrebuiltModule *> external_bmi;
+    for (const auto &p : prebuilt) {
+        external_bmi.emplace(p.name, &p);
+    }
     std::vector<std::vector<std::size_t>> after(count);
     std::vector<std::set<std::string>> needed(count);
+    // Prebuilt interfaces each unit reads (found by the compiler itself).
+    std::vector<std::set<std::string>> needed_prebuilt(count);
     for (std::size_t i = 0; i < count; ++i) {
         for (const auto &name : units[i].imports) {
             auto p = provider.find(name);
+            if (p == provider.end() && external_bmi.contains(name)) {
+                needed_prebuilt[i].insert(name);
+                continue;
+            }
             if (p == provider.end()) {
                 throw Error(units[i].display + " imports " + name +
                                 ", which no unit provides",
@@ -582,6 +580,8 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             needed[i].insert(name);
             needed[i].insert(needed[p->second].begin(),
                              needed[p->second].end());
+            needed_prebuilt[i].insert(needed_prebuilt[p->second].begin(),
+                                      needed_prebuilt[p->second].end());
         }
     }
 
@@ -600,7 +600,8 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         auto &state = states[i];
         // The standard library's modules serve every project: always in
         // the user cache.
-        auto store = unit.std_module ? ArtifactStore::global(cache_) : store_;
+        auto store = unit.external ? ArtifactStore::global(cache_) : store_;
+        const auto &toolchain = unit_compiler(unit);
         const auto dir = temp_ / ("unit-" + std::to_string(i));
         private_dir(dir);
 
@@ -625,13 +626,24 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             requires_modules.push_back(name + "=" + p.bmi_digest);
             maps.push_back(name + "=" + p.bmi.string());
         }
+        // Prebuilt interfaces: identified by their contents, found by the
+        // compiler in their (forwarded) directories.
+        Strings forwarded;
+        for (const auto &name : needed_prebuilt[i]) {
+            const auto *p = external_bmi.at(name);
+            requires_modules.push_back(name + "=" + p->bmi_digest);
+            if (std::ranges::find(forwarded, p->directory.string()) ==
+                forwarded.end()) {
+                forwarded.push_back(p->directory.string());
+            }
+        }
         const auto input_key =
             hash(pack({unit.source.string(), unit.display, unit.text}));
         const auto object_id =
-            artifact_identity(ArtifactKind::ObjectFile, compiler_.identity,
+            artifact_identity(ArtifactKind::ObjectFile, toolchain.identity,
                               flags, input_key, requires_modules);
         const auto bmi_id =
-            artifact_identity(ArtifactKind::ModuleInterface, compiler_.identity,
+            artifact_identity(ArtifactKind::ModuleInterface, toolchain.identity,
                               flags, input_key, requires_modules);
 
         // Arguments that name module interfaces of this build.
@@ -640,6 +652,11 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         if (clang) {
             for (const auto &m : maps) {
                 module_arguments.push_back("-fmodule-file=" + m);
+            }
+            // Native lookup for what no source provides; explicit
+            // mappings take precedence over it.
+            for (const auto &d : forwarded) {
+                module_arguments.push_back("-fprebuilt-module-path=" + d);
             }
         } else if (options_.modules) {
             mapper = dir / "module.map";
@@ -660,6 +677,10 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                         name + " " + states[provider.at(name)].bmi.string() +
                         "\n";
                 }
+                for (const auto &name : needed_prebuilt[i]) {
+                    state.command.module_map +=
+                        name + " " + external_bmi.at(name)->bmi.string() + "\n";
+                }
                 for (const auto &name : unit.provides) {
                     state.command.module_map +=
                         name + " " + state.bmi.string() + "\n";
@@ -672,7 +693,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                 return false;
             }
             auto object =
-                store.acquire(ArtifactKind::ObjectFile, compiler_.identity,
+                store.acquire(ArtifactKind::ObjectFile, toolchain.identity,
                               object_id, unit_policy, validation);
             if (!object) {
                 return false;
@@ -680,7 +701,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             std::optional<ArtifactLease> bmi;
             if (interface) {
                 bmi = store.acquire(ArtifactKind::ModuleInterface,
-                                    compiler_.identity, bmi_id, unit_policy,
+                                    toolchain.identity, bmi_id, unit_policy,
                                     validation);
                 if (!bmi) {
                     return false;
@@ -726,6 +747,10 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                 lines +=
                     name + " " + states[provider.at(name)].bmi.string() + "\n";
             }
+            for (const auto &name : needed_prebuilt[i]) {
+                lines +=
+                    name + " " + external_bmi.at(name)->bmi.string() + "\n";
+            }
             for (const auto &name : unit.provides) {
                 lines += name + " " + bmi_out.string() + "\n";
             }
@@ -738,8 +763,26 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         // Search directories are observed before compiling (one created
         // meanwhile is not mistaken for one the compiler saw); the lookups
         // made in them after, from the files it read.
-        Strings roots = compiler_.include_roots;
+        Strings roots = toolchain.include_roots;
+        if (unit.external && !roots.empty() &&
+            !compiler_.include_roots.empty() &&
+            roots.front() == compiler_.include_roots.front()) {
+            roots.erase(roots.begin()); // the script's directory
+        }
         roots.push_back(unit.source.parent_path().string());
+        for (std::size_t f = 0; f < unit.extra_flags.size(); ++f) {
+            const auto &flag = unit.extra_flags[f];
+            for (std::string_view prefix : {"-isystem", "-idirafter", "-I"}) {
+                if (flag == prefix && f + 1 < unit.extra_flags.size()) {
+                    roots.push_back(unit.extra_flags[++f]);
+                    break;
+                }
+                if (flag.starts_with(prefix) && flag.size() > prefix.size()) {
+                    roots.push_back(flag.substr(prefix.size()));
+                    break;
+                }
+            }
+        }
         IncludeLookups lookups(roots, cache_.root, !clang);
         lookups.add_forced(flags);
         if (cacheable && strict) {
@@ -781,7 +824,16 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
         };
         auto result = compile(fixed_epoch);
         if (result.code != 0) {
-            throw Error("compilation failed: " + unit.display, result.code);
+            throw BuildFailure("compilation failed: " + unit.display,
+                               result.code, result.output);
+        }
+        // Warnings: an installed interface's are the library's (shown
+        // with --verbose); the others are the script author's.
+        if (!unit.external) {
+            show(result);
+        } else if (!result.output.empty()) {
+            log_.message("Warnings from " + unit.display + ":\n" +
+                         result.output);
         }
         if (!safe_file(object_out) || (interface && !safe_file(bmi_out))) {
             throw Error("the compiler did not produce the outputs of " +
@@ -791,11 +843,15 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
 
         try {
             PreprocessingHazards hazards;
-            hazards.add(unit.text, unit.std_module, unit.display);
+            hazards.add(unit.text, unit.external, unit.display);
             if (state.input != unit.source) {
                 manifest.add_file(unit.source);
             }
             lookups.add_source(unit.source, unit.text);
+            // Prebuilt interfaces read through the compiler's own lookup.
+            for (const auto &name : needed_prebuilt[i]) {
+                manifest.add_record(external_bmi.at(name)->record);
+            }
             std::string contents;
             for (const auto &path :
                  unit_dependencies(depfile, options_.modules && !clang)) {
@@ -809,8 +865,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
                 lookups.add_file(path, contents);
                 if (!hazards.found()) {
                     hazards.add(contents,
-                                unit.std_module ||
-                                    system_header(compiler_, path),
+                                unit.external || system_header(compiler_, path),
                                 path);
                 }
             }
@@ -868,7 +923,7 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
             Artifact artifact;
             artifact.kind = kind;
             artifact.identity = identity;
-            artifact.toolchain = compiler_.identity;
+            artifact.toolchain = toolchain.identity;
             artifact.flags = flags;
             artifact.inputs = manifest;
             artifact.requires_artifacts = requires_modules;
@@ -928,10 +983,10 @@ LinkedProgram ProgramBuilder::build(const std::vector<BuildUnit> &units,
     }
     log_.message("Linking " + std::to_string(count) + " objects");
     auto result = process(invocation.arguments(), temp_);
-    show(result);
     if (result.code != 0) {
-        throw Error("link failed", result.code);
+        throw BuildFailure("link failed", result.code, result.output);
     }
+    show(result);
     if (!safe_file(linked.executable)) {
         throw Error("the linker did not produce a regular executable", 1);
     }

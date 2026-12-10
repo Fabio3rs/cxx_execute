@@ -453,11 +453,20 @@ int main(int argc, char **argv) {
              contains(
                  f.script(c, {"--package=nonexistent"}, p, 2, {}, pkg.env).err,
                  "package resolution failed");
-             // Without the package the link fails.
-             f.script(
-                 c,
-                 {"--cppflag=-I" + (pkg.prefix / "include/greet-1").string()},
-                 p, 1, {}, pkg.env);
+             // Without the package: auto_link = auto finds it after the
+             // failed link, and is told to use it at once next time.
+             const auto include =
+                 "--cppflag=-I" + (pkg.prefix / "include/greet-1").string();
+             auto lazy = f.script(c, {include}, p, 42, {}, pkg.env);
+             contains(lazy.err, "Auto-link: enabled (auto: the build failed "
+                                "on undefined symbols)");
+             contains(lazy.err, "Auto-link: building again with cxxgreet");
+             contains(
+                 f.script(c, {include, "--rebuild"}, p, 42, {}, pkg.env).err,
+                 "Auto-link: enabled (auto: needed by the last build)");
+             // With auto-link off the link fails.
+             f.script(c, {include, "--no-auto-link"}, p, 1, {}, pkg.env);
+             f.script(c, {include, "--auto-link=off"}, p, 1, {}, pkg.env);
          }},
 
         {"auto_link_local_packages",

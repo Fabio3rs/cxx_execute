@@ -14,6 +14,7 @@ constexpr std::array kinds = {
     ArtifactKind::HeaderUnit,        ArtifactKind::ObjectFile,
     ArtifactKind::Executable,        ArtifactKind::DependencyManifest,
     ArtifactKind::DependencyScan,    ArtifactKind::PackageResolution,
+    ArtifactKind::ModuleIndex,
 };
 
 constexpr std::array store_directories = {
@@ -35,6 +36,7 @@ std::string_view kind_directory(ArtifactKind kind) {
     case ArtifactKind::DependencyManifest:
     case ArtifactKind::DependencyScan:
     case ArtifactKind::PackageResolution:
+    case ArtifactKind::ModuleIndex:
         return "deps";
     }
     throw Error("invalid artifact kind");
@@ -55,6 +57,7 @@ std::string_view kind_extension(ArtifactKind kind) {
         return ".d";
     case ArtifactKind::DependencyScan:
     case ArtifactKind::PackageResolution:
+    case ArtifactKind::ModuleIndex:
         return ".json";
     }
     throw Error("invalid artifact kind");
@@ -133,6 +136,8 @@ std::string_view artifact_kind_name(ArtifactKind kind) {
         return "scan";
     case ArtifactKind::PackageResolution:
         return "packages";
+    case ArtifactKind::ModuleIndex:
+        return "module-index";
     }
     throw Error("invalid artifact kind");
 }

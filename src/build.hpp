@@ -3,6 +3,7 @@
 // goes through, and the builder for programs of several translation units
 // or named modules. A script of one unit without modules keeps the
 // traditional single compile-and-link invocation (runner.cpp).
+#include "modules.hpp"
 #include "scan.hpp"
 #include <optional>
 
@@ -49,9 +50,39 @@ struct BuildUnit {
     FileStat stamp;      // metadata when read
     bool main = false;
     bool std_module = false; // from the standard library's manifest
-    Strings extra_flags;     // std modules: their include directories...
+    // Where the unit came from: given (script, sources), or found as the
+    // provider of an imported module.
+    ProviderOrigin origin = ProviderOrigin::Unit;
+    std::string where; // how it was found (diagnostics)
+    // An installed module unit (package, toolchain, standard library):
+    // compiled with the toolchain's base flags (no script directory, no
+    // other package's include directories or macros) plus extra_flags,
+    // so every script with the same base flags shares its artifacts.
+    bool external = false;
+    Strings extra_flags;    // std modules: their include directories...
+    Strings packages;       // pkg-config packages the unit's module needs
+    Strings manifest_flags; // external: the manifest's own (-I, -D)
+    std::string expected;   // the module it was found to provide
     std::optional<DependencyScanResult> scan;
     Strings provides, imports; // module names ("m", "m:part")
+};
+
+// A module provided by a precompiled interface the compiler finds by
+// itself in a forwarded directory (Clang: -fprebuilt-module-path; GCC: a
+// mapper line), when no interface source provides it.
+struct PrebuiltModule {
+    std::string name;
+    fs::path bmi;
+    fs::path directory; // forwarded to the compiler
+    FileRecord record;  // the interface as validated
+    std::string bmi_digest;
+};
+
+// A compiler or linker failure, with its diagnostics (not shown yet).
+struct BuildFailure : Error {
+    std::string output;
+    BuildFailure(const std::string &message, int status, std::string text)
+        : Error(message, status), output(std::move(text)) {}
 };
 
 // Runs work(i) for every task once the tasks in after[i] have finished, at
@@ -120,14 +151,17 @@ struct LinkedProgram {
 // and inputs still match, and links them.
 class ProgramBuilder {
   public:
-    ProgramBuilder(const Options &options, Compiler &compiler, Cache &cache,
-                   Log &log, ExecutionPolicy policy, ArtifactStore &store,
+    // base: the toolchain without package flags, for external units.
+    ProgramBuilder(const Options &options, Compiler &compiler,
+                   const Compiler &base, Cache &cache, Log &log,
+                   ExecutionPolicy policy, ArtifactStore &store,
                    const fs::path &temp);
     ~ProgramBuilder();
 
     // units: in an order where every provider precedes its importers.
     // Throws Error with the compiler's status when a step fails.
-    LinkedProgram build(const std::vector<BuildUnit> &units, Manifest base);
+    LinkedProgram build(const std::vector<BuildUnit> &units, Manifest base,
+                        const std::vector<PrebuiltModule> &prebuilt = {});
     // Ends the leases on the artifacts the build used.
     void release() { leases_.clear(); }
 
@@ -135,6 +169,7 @@ class ProgramBuilder {
     struct State;
     const Options &options_;
     Compiler &compiler_;
+    const Compiler &base_;
     Cache &cache_;
     Log &log_;
     ExecutionPolicy policy_;
@@ -144,6 +179,9 @@ class ProgramBuilder {
     std::optional<bool> reduced_bmi_;
 
     Strings unit_flags(const BuildUnit &unit) const;
+    const Compiler &unit_compiler(const BuildUnit &unit) const {
+        return unit.external ? base_ : compiler_;
+    }
     Strings module_flags(const BuildUnit &unit);
 };
 

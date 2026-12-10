@@ -11,6 +11,7 @@
 #include "build.hpp"
 #include "cxx_execute.hpp"
 #include "default_pch.hpp"
+#include "modules.hpp"
 #include "packages.hpp"
 #include "scan.hpp"
 #include <algorithm>
@@ -91,7 +92,8 @@ class Invocation {
     Log &log_;
     Cache &cache_;
     fs::path script_;
-    std::vector<BuildUnit> units_; // the script first, then sources
+    std::vector<BuildUnit> units_;         // the script first, then sources
+    std::vector<BuildUnit> initial_units_; // before module resolution
     std::string selection_;
     Strings program_;
 
@@ -103,9 +105,25 @@ class Invocation {
 
     ExecutionPolicy policy_;
     Compiler compiler_;
+    // The toolchain before any package flags: external module units
+    // (installed interfaces, the standard library) are built with it.
+    Compiler base_compiler_;
     std::unique_ptr<PackageResolver> resolver_;
+    std::unique_ptr<ModuleResolver> modules_;
     Strings linked_packages_; // pkg-config modules whose flags apply
     Strings auto_packages_;   // of those, chosen by auto_link
+    Strings module_packages_; // of those, needed by imported modules
+    std::vector<PrebuiltModule> prebuilt_;
+    // The direct receipt's evidence beyond the binary: module units found
+    // along the search path (their contents) and the candidate paths found
+    // absent before them (a file created there takes precedence).
+    Manifest receipt_;
+    // auto_link = auto: the plain build failed on a missing header or
+    // undefined symbols; held diagnostics are shown if nothing is found.
+    bool auto_link_retry_ = false;
+    std::string held_output_;
+    std::string held_error_; // its message (program builds)
+    fs::path hint_;
     BuildPlan plan_;
     bool program_build_ = false;
     // modules = auto: the plain build failed and the scanner found module
@@ -125,6 +143,12 @@ class Invocation {
     PackageResolver &resolver();
     void apply_packages(const Strings &modules);
     void scan_dependencies();
+    void apply_scan(BuildUnit &unit, DependencyScanResult result);
+    void scan_units(const std::vector<std::size_t> &which);
+    Strings external_flags(const BuildUnit &unit);
+    void resolve_modules();
+    Strings selected_packages() const;
+    bool enable_auto_link(const std::string &output);
     Strings
     found_header_packages(const std::vector<DependencyScanResult> &results);
     // Stage 3.
@@ -226,19 +250,42 @@ bool Invocation::scanner_finds_modules() {
 // Options beyond the traditional ones; empty when none is set, so receipts
 // of scripts that use none keep their keys.
 std::string Invocation::policy_fields() const {
+    // The module search path as configured (not what exists there: a
+    // module found by the search is part of the receipt instead).
+    const auto module_path = env("CXX_MODULE_PATH");
+    const bool module_paths = !o_.module_paths_cli.empty() ||
+                              !o_.module_paths_script.empty() ||
+                              !o_.module_paths_config.empty() ||
+                              !module_path.empty() || !o_.default_module_paths;
+    const bool no_auto_link = o_.auto_link_policy == FeaturePolicy::Disabled;
     if (!o_.dependency_tracking && !o_.auto_link && !o_.modules &&
         o_.packages.empty() && o_.sources.empty() && !o_.static_link &&
-        !o_.workspace_artifacts && !o_.compile_commands) {
+        !o_.workspace_artifacts && !o_.compile_commands && !module_paths &&
+        !no_auto_link) {
         return {};
     }
     // compile_commands too: a run asking for the database builds it (a
     // direct hit of a run that did not would skip it).
-    return pack({"policies-1", o_.dependency_tracking ? "tracking" : "",
-                 o_.auto_link ? "auto-link" : "", o_.modules ? "modules" : "",
-                 o_.static_link ? "static" : "",
-                 o_.workspace_artifacts ? "workspace" : "global",
-                 o_.compile_commands ? "compile-commands" : "",
-                 pack(o_.packages), pack(o_.sources)});
+    Strings fields{"policies-1",
+                   o_.dependency_tracking ? "tracking" : "",
+                   o_.auto_link ? "auto-link" : "",
+                   o_.modules ? "modules" : "",
+                   o_.static_link ? "static" : "",
+                   o_.workspace_artifacts ? "workspace" : "global",
+                   o_.compile_commands ? "compile-commands" : "",
+                   pack(o_.packages),
+                   pack(o_.sources)};
+    // Appended only when set: keys of scripts without them are unchanged.
+    if (module_paths) {
+        fields.push_back(
+            pack({"module-paths", pack(o_.module_paths_cli), module_path,
+                  pack(o_.module_paths_script), pack(o_.module_paths_config),
+                  o_.default_module_paths ? "defaults" : ""}));
+    }
+    if (no_auto_link) {
+        fields.emplace_back("auto-link-off");
+    }
+    return pack(fields);
 }
 
 void Invocation::fast_lookup() {
@@ -351,8 +398,10 @@ void Invocation::fast_lookup() {
         auto receipt = Manifest::parse(read_file(direct_metadata_));
         std::string reason;
         bool refreshed = false;
-        if (receipt.extra == Strings{direct_key_} &&
-            receipt.files().size() == 1 && receipt.dirs().empty() &&
+        // The binary first; then module units found along the search path
+        // and the absent candidates before them (a few stats).
+        if (receipt.extra == Strings{direct_key_} && !receipt.files().empty() &&
+            receipt.dirs().empty() &&
             fs::path(receipt.files()[0].path).parent_path() ==
                 cache_.root / "binaries" &&
             receipt.valid(reason, refreshed)) {
@@ -406,6 +455,12 @@ void Invocation::publish_direct(const fs::path &binary) {
         Manifest receipt;
         receipt.extra = {direct_key_};
         receipt.add_file(binary);
+        for (const auto &f : receipt_.files()) {
+            receipt.add_record(f);
+        }
+        for (const auto &p : receipt_.probes()) {
+            receipt.add_probe(p);
+        }
         atomic_write(direct_metadata_, receipt.serialize());
     }
 }
@@ -450,7 +505,17 @@ void Invocation::apply_packages(const Strings &modules) {
 void Invocation::discover_toolchain() {
     auto begin = Clock::now();
     compiler_ = discover(o_, cache_, log_, policy_);
+    base_compiler_ = compiler_;
     log_.timing("Compiler identity", begin);
+    // auto_link = auto: this script needed it before (a hint left by the
+    // build that found its packages), so no failed attempt first.
+    hint_ = cache_.root / "metadata" / ("hint-" + exists_key_);
+    if (o_.auto_link_policy == FeaturePolicy::Automatic && !o_.auto_link &&
+        safe_file(hint_)) {
+        o_.auto_link = true;
+        o_.dependency_tracking = true;
+        log_.message("Auto-link: enabled (auto: needed by the last build)");
+    }
     // Explicit packages need no scan.
     if (!o_.packages.empty()) {
         begin = Clock::now();
@@ -573,6 +638,12 @@ void Invocation::scan_dependencies() {
         begin = Clock::now();
         for (unsigned round = 0;; ++round) {
             Strings selected = o_.packages;
+            for (const auto &m : module_packages_) {
+                if (std::ranges::find(selected, m) == selected.end()) {
+                    selected.push_back(m);
+                }
+            }
+            const auto chosen = selected.size();
             auto outcome = resolver().resolve_missing(results, scan);
             for (const auto &r : outcome.resolutions) {
                 if (r.confidence != Confidence::Reliable) {
@@ -600,10 +671,9 @@ void Invocation::scan_dependencies() {
             }
             const auto flags_before = compiler_.compile_flags;
             apply_packages(selected);
-            auto_packages_.assign(
-                selected.begin() +
-                    static_cast<std::ptrdiff_t>(o_.packages.size()),
-                selected.end());
+            auto_packages_.assign(selected.begin() +
+                                      static_cast<std::ptrdiff_t>(chosen),
+                                  selected.end());
             if (compiler_.compile_flags == flags_before) {
                 // Same preprocessing environment: the scan stands.
                 results = std::move(outcome.units);
@@ -620,37 +690,8 @@ void Invocation::scan_dependencies() {
     for (std::size_t i = 0; i < units_.size(); ++i) {
         auto &u = units_[i];
         auto &r = results[i];
-        for (const auto &p : r.provides) {
-            u.provides.push_back(p.name);
-        }
-        for (const auto &m : r.requires_modules) {
-            if (m.kind == ModuleKind::HeaderUnit) {
-                throw Error(u.display + ": header units (import " + m.name +
-                                ";) are not supported; #include the header "
-                                "or use a named module",
-                            2);
-            }
-            if (std::ranges::find(u.imports, m.name) == u.imports.end()) {
-                u.imports.push_back(m.name);
-            }
-        }
-        if (r.status != ScanStatus::Complete) {
-            log_.message("Scan " + std::string(status_name(r.status)) + ": " +
-                         u.display);
-            for (const auto &d : r.diagnostics) {
-                log_.message("  " + d);
-            }
-            for (const auto &m : r.missing) {
-                log_.message("  missing: " + m.spelling);
-            }
-        }
-        if (o_.modules && r.status == ScanStatus::Unsupported) {
-            throw Error("modules: " + u.display + " cannot be scanned: " +
-                            (r.diagnostics.empty() ? std::string("unsupported")
-                                                   : r.diagnostics.front()),
-                        2);
-        }
-        if (!o_.modules && (!u.provides.empty() || !u.imports.empty())) {
+        if (!o_.modules &&
+            (!r.provides.empty() || !r.requires_modules.empty())) {
             if (o_.modules_policy == FeaturePolicy::Automatic) {
                 enable_modules("the scanner found module directives in " +
                                u.display);
@@ -666,7 +707,368 @@ void Invocation::scan_dependencies() {
                             "(--modules or modules = true)",
                         2);
         }
-        u.scan = std::move(r);
+        apply_scan(u, std::move(r));
+    }
+}
+
+// A unit's scan: what it provides and imports, checked.
+void Invocation::apply_scan(BuildUnit &u, DependencyScanResult r) {
+    u.provides.clear();
+    u.imports.clear();
+    for (const auto &p : r.provides) {
+        u.provides.push_back(p.name);
+    }
+    for (const auto &m : r.requires_modules) {
+        if (m.kind == ModuleKind::HeaderUnit) {
+            throw Error(u.display + ": header units (import " + m.name +
+                            ";) are not supported; #include the header "
+                            "or use a named module",
+                        2);
+        }
+        if (std::ranges::find(u.imports, m.name) == u.imports.end()) {
+            u.imports.push_back(m.name);
+        }
+    }
+    if (r.status != ScanStatus::Complete) {
+        log_.message("Scan " + std::string(status_name(r.status)) + ": " +
+                     u.display);
+        for (const auto &d : r.diagnostics) {
+            log_.message("  " + d);
+        }
+        for (const auto &m : r.missing) {
+            log_.message("  missing: " + m.spelling);
+        }
+    }
+    if (o_.modules && r.status == ScanStatus::Unsupported) {
+        throw Error("modules: " + u.display + " cannot be scanned: " +
+                        (r.diagnostics.empty() ? std::string("unsupported")
+                                               : r.diagnostics.front()),
+                    2);
+    }
+    u.scan = std::move(r);
+}
+
+Strings Invocation::selected_packages() const {
+    Strings out;
+    for (const auto *list :
+         {&o_.packages, &auto_packages_, &module_packages_}) {
+        for (const auto &p : *list) {
+            if (std::ranges::find(out, p) == out.end()) {
+                out.push_back(p);
+            }
+        }
+    }
+    return out;
+}
+
+// What an external unit adds to the base flags: the global package flags
+// that are not include directories or macros (-pthread...: they change
+// language options an importer must share), its own packages' flags and
+// its manifest's.
+Strings Invocation::external_flags(const BuildUnit &unit) {
+    Strings out;
+    const auto &base = base_compiler_.compile_flags;
+    const auto &all = compiler_.compile_flags;
+    // compile_flags = base, then each package's flags (apply_packages).
+    for (std::size_t i = base.size(); i < all.size(); ++i) {
+        const auto &f = all[i];
+        bool scoped = false;
+        for (std::string_view prefix :
+             {"-I", "-isystem", "-idirafter", "-iquote", "-D", "-U"}) {
+            if (f == prefix) {
+                ++i; // and its operand
+                scoped = true;
+                break;
+            }
+            if (f.starts_with(prefix)) {
+                scoped = true;
+                break;
+            }
+        }
+        if (!scoped && std::ranges::find(out, f) == out.end()) {
+            out.push_back(f);
+        }
+    }
+    if (!unit.packages.empty()) {
+        auto resolution = resolver().resolve_modules(unit.packages);
+        if (resolution.confidence != Confidence::Reliable) {
+            throw Error("module " + unit.expected + " (" + unit.display +
+                            ") needs pkg-config package " +
+                            unit.packages.front() +
+                            ", which cannot be resolved: " + resolution.message,
+                        2);
+        }
+        append(out, resolution.cflags);
+    }
+    return out;
+}
+
+// Scans the given units: external ones with the base toolchain and their
+// own flags, the others with the program's flags.
+void Invocation::scan_units(const std::vector<std::size_t> &which) {
+    if (which.empty()) {
+        return;
+    }
+    const auto backend =
+        compiler_.family == "clang" ? ScanBackend::Clang : ScanBackend::Gcc;
+    std::vector<std::size_t> own, external;
+    for (auto i : which) {
+        (units_[i].external ? external : own).push_back(i);
+    }
+    auto run = [&](Compiler &compiler, const std::vector<std::size_t> &list,
+                   bool external_units) {
+        if (list.empty()) {
+            return;
+        }
+        Scanner scanner(o_, compiler, cache_, log_, policy_);
+        std::vector<ScanRequest> requests;
+        for (auto i : list) {
+            requests.push_back(
+                {units_[i].source, backend,
+                 external_units ? units_[i].extra_flags : Strings{},
+                 o_.scan_cache, external_units});
+        }
+        auto results = scanner.scan_all(requests);
+        for (std::size_t k = 0; k < list.size(); ++k) {
+            apply_scan(units_[list[k]], std::move(results[k]));
+        }
+    };
+    run(compiler_, own, false);
+    run(base_compiler_, external, true);
+}
+
+// Finds the providers of the modules the units import and nothing
+// provides yet, adds them (their units, packages and flags), scans what
+// was added, and repeats until every import is provided or known to be
+// missing. Units added by name are confirmed by their scan.
+void Invocation::resolve_modules() {
+    if (!o_.modules) {
+        return;
+    }
+    const auto begin = Clock::now();
+    std::set<std::string> rejected;  // interface paths a scan contradicted
+    std::set<std::string> attempted; // names searched without a provider
+    std::map<std::string, ProviderSearch> missing;
+    std::set<std::string> states; // (units, packages) seen: no repetition
+    bool searched = false;
+    for (unsigned round = 0;; ++round) {
+        if (round == 256) {
+            throw Error("modules: provider resolution did not stabilize", 2);
+        }
+        std::set<std::string> provided;
+        std::map<std::string, fs::path> importer;
+        for (const auto &u : units_) {
+            provided.insert(u.provides.begin(), u.provides.end());
+        }
+        for (const auto &p : prebuilt_) {
+            provided.insert(p.name);
+        }
+        for (const auto &u : units_) {
+            for (const auto &m : u.imports) {
+                if (!provided.contains(m) && m != "std" && m != "std.compat") {
+                    importer.emplace(m, u.source.parent_path());
+                }
+            }
+        }
+        std::vector<std::size_t> added;
+        const auto packages_before = selected_packages();
+        for (const auto &[name, dir] : importer) {
+            if (attempted.contains(name)) {
+                continue;
+            }
+            if (!modules_) {
+                modules_ = std::make_unique<ModuleResolver>(
+                    o_, base_compiler_, cache_, log_, policy_);
+            }
+            searched = true;
+            auto search = modules_->find(name, dir, rejected);
+            for (const auto &a : search.absent) {
+                receipt_.add_probe(a);
+            }
+            if (!search.provider) {
+                attempted.insert(name);
+                missing.emplace(name, std::move(search));
+                continue;
+            }
+            auto &p = *search.provider;
+            log_.message("Module " + name + ": " + p.where);
+            if (p.origin == ProviderOrigin::Prebuilt) {
+                PrebuiltModule m;
+                m.name = name;
+                m.bmi = p.bmi;
+                m.directory = p.directory;
+                Manifest record;
+                record.add_file(p.bmi);
+                m.record = record.files().front();
+                m.bmi_digest = hex(m.record.digest);
+                prebuilt_.push_back(std::move(m));
+                continue;
+            }
+            // Packages are libraries added by themselves: auto_link = off
+            // refuses them unless selected explicitly.
+            for (const auto &pkg : p.packages) {
+                if (o_.auto_link_policy == FeaturePolicy::Disabled &&
+                    std::ranges::find(o_.packages, pkg) == o_.packages.end()) {
+                    throw Error(
+                        "module " + name + " is provided by " + p.where +
+                            " and needs pkg-config package " + pkg +
+                            ", but auto_link is off: pass --package=" + pkg +
+                            " (or packages = [\"" + pkg + "\"])",
+                        2);
+                }
+            }
+            resolver().add_search_directories(p.pkg_config_path);
+            const bool external = p.installed;
+            std::vector<fs::path> files{p.interface};
+            files.insert(files.end(), p.sources.begin(), p.sources.end());
+            for (std::size_t f = 0; f < files.size(); ++f) {
+                BuildUnit unit;
+                unit.source = cxx::absolute(files[f]).lexically_normal();
+                if (std::ranges::any_of(units_, [&](const auto &u) {
+                        return u.source == unit.source;
+                    })) {
+                    continue; // already a unit (an implementation unit)
+                }
+                unit.display = unit.source.string();
+                unit.origin = p.origin;
+                unit.where = p.where;
+                unit.external = external;
+                unit.packages = p.packages;
+                unit.expected = f == 0 ? name : std::string();
+                if (external) {
+                    unit.manifest_flags = p.flags;
+                } else {
+                    unit.extra_flags = p.flags;
+                }
+                unit.stamp = file_stat(unit.source);
+                if (external) {
+                    unit.text = read_file(unit.source);
+                } else {
+                    // A project source found by the search: the direct
+                    // receipt revalidates its contents.
+                    Manifest observed;
+                    observed.add_file(unit.source, &unit.text);
+                    for (const auto &r : observed.files()) {
+                        receipt_.add_record(r);
+                    }
+                }
+                for (const auto &pkg : p.packages) {
+                    if (std::ranges::find(module_packages_, pkg) ==
+                        module_packages_.end()) {
+                        module_packages_.push_back(pkg);
+                    }
+                }
+                units_.push_back(std::move(unit));
+                added.push_back(units_.size() - 1);
+            }
+        }
+        // Package flags of the program changed: its own units scan again.
+        if (selected_packages() != packages_before) {
+            const auto flags_before = compiler_.compile_flags;
+            apply_packages(selected_packages());
+            if (compiler_.compile_flags != flags_before) {
+                for (std::size_t i = 0; i < units_.size(); ++i) {
+                    if (!units_[i].external &&
+                        std::ranges::find(added, i) == added.end()) {
+                        added.push_back(i);
+                    }
+                }
+            }
+        }
+        if (added.empty()) {
+            break;
+        }
+        for (auto i : added) {
+            auto &u = units_[i];
+            if (u.external) {
+                // Its own package flags, resolved before scanning.
+                u.extra_flags = external_flags(u);
+                append(u.extra_flags, u.manifest_flags);
+            }
+        }
+        scan_units(added);
+        // A file found by its name must declare that module.
+        std::vector<std::size_t> wrong;
+        for (auto i : added) {
+            const auto &u = units_[i];
+            if (!u.expected.empty() &&
+                std::ranges::find(u.provides, u.expected) == u.provides.end()) {
+                wrong.push_back(i);
+            }
+        }
+        for (auto it = wrong.rbegin(); it != wrong.rend(); ++it) {
+            const auto &u = units_[*it];
+            auto declared = u.provides.empty() ? std::string("no module")
+                                               : "module " + u.provides.front();
+            log_.message("Module " + u.expected + ": " + u.display +
+                         " rejected (it declares " + declared + ")");
+            std::error_code ec;
+            auto canonical = fs::weakly_canonical(u.source, ec);
+            rejected.insert((ec ? u.source : canonical).string());
+            if (u.external) {
+                throw Error("module " + u.expected + ": " + u.where +
+                                " names " + u.display + ", which declares " +
+                                declared + " (the package's metadata is wrong)",
+                            2);
+            }
+            units_.erase(units_.begin() + static_cast<std::ptrdiff_t>(*it));
+        }
+        auto state = pack({pack(selected_packages())});
+        for (const auto &u : units_) {
+            state +=
+                pack({u.source.string(), pack(u.provides), pack(u.imports)});
+        }
+        if (!states.insert(hash(state)).second && wrong.empty()) {
+            break; // nothing new since a state already seen
+        }
+    }
+    if (!missing.empty()) {
+        std::string text;
+        for (const auto &[name, search] : missing) {
+            std::string by;
+            for (const auto &u : units_) {
+                if (std::ranges::find(u.imports, name) != u.imports.end()) {
+                    by = u.display;
+                    break;
+                }
+            }
+            text += "\n  missing-provider: import " + name + " (in " + by +
+                    "): no provider found";
+            for (const auto &r : search.rejected) {
+                text += "\n    rejected: " + r;
+            }
+            text += "\n    searched:";
+            for (const auto &c : search.consulted) {
+                text += "\n      " + c;
+            }
+        }
+        throw Error("modules cannot be built:" + text +
+                        "\n  hint: put the interface beside the script (" +
+                        "<name>.cppm), add a directory with --module-path, "
+                        "CXX_MODULE_PATH or module_paths, or install a "
+                        "package with module metadata (cxx_modules); "
+                        "`cxx_execute modules find <name>` explains the "
+                        "search",
+                    2);
+    }
+    // Global package flags can have changed after an external unit was
+    // scanned: its flags are final now (scanned again if they differ).
+    std::vector<std::size_t> changed;
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        auto &u = units_[i];
+        if (!u.external || u.std_module) {
+            continue;
+        }
+        auto flags = external_flags(u);
+        append(flags, u.manifest_flags);
+        if (flags != u.extra_flags) {
+            u.extra_flags = std::move(flags);
+            changed.push_back(i);
+        }
+    }
+    scan_units(changed);
+    if (searched) {
+        log_.timing("Module providers", begin);
     }
 }
 
@@ -697,13 +1099,13 @@ void Invocation::order_module_units() {
     }
     if (!wanted.empty()) {
         std::string why;
-        auto available = standard_library_modules(compiler_, why);
+        auto available = standard_library_modules(base_compiler_, why);
         for (const auto *name : {"std", "std.compat"}) {
             if (wanted.contains(name) &&
                 std::ranges::none_of(available, [&](const auto &u) {
                     return u.provides.front() == name;
                 })) {
-                auto suggestion = standard_library_suggestion(compiler_);
+                auto suggestion = standard_library_suggestion(base_compiler_);
                 throw Error(
                     std::string("import ") + name +
                         ": no standard library module source: " +
@@ -717,6 +1119,10 @@ void Invocation::order_module_units() {
             if (!wanted.contains(u.provides.front())) {
                 continue;
             }
+            // The global package flags that importers must share.
+            auto flags = external_flags(u);
+            append(flags, u.extra_flags);
+            u.extra_flags = std::move(flags);
             DependencyScanResult synthetic;
             synthetic.source = u.source.string();
             synthetic.status = ScanStatus::Complete;
@@ -874,20 +1280,99 @@ int Invocation::run() {
     // Created after the direct hit, which needs no concurrency.
     policy_ = ExecutionPolicy::from_jobs(o_.jobs);
     discover_toolchain();
-    scan_dependencies();
-    plan_build();
-    if (program_build_) {
-        return build_program();
+    initial_units_ = units_;
+    // Builds return only when they fail (a success executes the program).
+    auto build = [&] {
+        scan_dependencies();
+        resolve_modules();
+        plan_ = {};
+        plan_build();
+        return program_build_ ? build_program() : build_single();
+    };
+    auto again = [&] {
+        units_ = initial_units_;
+        prebuilt_.clear();
+        module_packages_.clear();
+        return build();
+    };
+    auto code = build();
+    if (modules_confirmed_) {
+        // The plain build failed for want of modules: again, with them.
+        modules_confirmed_ = false;
+        code = again();
     }
-    auto code = build_single();
-    if (!modules_confirmed_) {
+    if (!auto_link_retry_) {
         return code;
     }
-    // The plain build failed for want of modules: again, with them.
+    // auto_link = auto: the build failed on a missing header or undefined
+    // symbols. Again with auto-link, only if it finds a package.
+    auto_link_retry_ = false;
+    const auto before = selected_packages();
+    units_ = initial_units_;
+    prebuilt_.clear();
     scan_dependencies();
+    resolve_modules();
+    if (selected_packages() == before) {
+        std::cerr << held_output_;
+        std::cerr << "cxx_execute: note: auto-link found no installed package "
+                     "metadata for the missing headers or symbols (pass "
+                     "--package=<pkg-config package>, or --verbose for "
+                     "details)\n";
+        std::error_code ec;
+        fs::remove(hint_, ec);
+        if (!held_error_.empty()) {
+            throw Error(held_error_, code); // "link failed", as without
+        }
+        return code;
+    }
+    log_.message("Auto-link: building again with " +
+                 joined(selected_packages()));
+    try {
+        // Later builds of this script start with auto-link (no failed
+        // attempt first); removed when it no longer finds anything.
+        atomic_write(hint_, "auto-link\n");
+    } catch (const Error &) {
+    }
     plan_ = {};
     plan_build();
     return program_build_ ? build_program() : build_single();
+}
+
+// auto_link = auto, still off: whether the failed build's diagnostics show
+// a missing header or undefined symbols (then auto-link is enabled and the
+// diagnostics held). Only the decision to look is taken from them: what is
+// linked comes from package metadata.
+bool Invocation::enable_auto_link(const std::string &output) {
+    if (o_.auto_link_policy != FeaturePolicy::Automatic || o_.auto_link) {
+        return false;
+    }
+    // Diagnostics can be translated (LANG): the markers include the
+    // drivers' untranslated ones. A false positive costs one package
+    // lookup; the build is repeated only if it finds a package.
+    auto has = [&](std::string_view text) {
+        return output.find(text) != std::string::npos;
+    };
+    const bool undefined = has("undefined reference to") ||
+                           has("undefined symbol: ") ||
+                           has("linker command failed") || has("collect2");
+    bool missing_header =
+        has("No such file or directory") || has("' file not found");
+    // GCC echoes the failing line: a failed #include (any language).
+    for (std::size_t at = output.find("| #include");
+         !missing_header && at != std::string::npos;
+         at = output.find("| #include", at + 1)) {
+        missing_header = true;
+    }
+    if (!undefined && !missing_header) {
+        return false;
+    }
+    o_.auto_link = true;
+    o_.dependency_tracking = true;
+    auto_link_retry_ = true;
+    held_output_ = output;
+    log_.message(std::string("Auto-link: enabled (auto: the build failed on ") +
+                 (undefined ? "undefined symbols" : "a missing header") + ")");
+    return true;
 }
 
 // The traditional path: one compiler invocation compiles and links.
@@ -1055,6 +1540,10 @@ int Invocation::build_single() {
             }
         }
 
+        if (result.code != 0 && !modules_confirmed_ &&
+            enable_auto_link(result.output)) {
+            return result.code;
+        }
         if (result.code != 0 && scanner_finds_modules()) {
             // Its diagnostics are those of a build without modules.
             enable_modules("the scanner found module directives in " +
@@ -1276,6 +1765,9 @@ int Invocation::build_program() {
                 log_.timing("Cache lookup", begin);
                 execute_program(fd);
             }
+            if (manifest.extra != Strings{key, mode}) {
+                reason = "recorded under another cache mode";
+            }
             log_.message("Binary cache: MISS (" + reason + ")");
         } catch (const Error &e) {
             if (e.code == 126) {
@@ -1310,11 +1802,21 @@ int Invocation::build_program() {
         base.add_record(f);
     }
 
-    ProgramBuilder builder(o_, compiler_, cache_, log_, policy_, store,
-                           temp.path);
-    // A failing compiler or linker has shown its diagnostics; its status
-    // is the launcher's.
-    auto linked = builder.build(units_, std::move(base));
+    ProgramBuilder builder(o_, compiler_, base_compiler_, cache_, log_, policy_,
+                           store, temp.path);
+    // A failing compiler or linker's diagnostics are shown, its status is
+    // the launcher's; with auto_link = auto they may start auto-link first.
+    LinkedProgram linked;
+    try {
+        linked = builder.build(units_, std::move(base), prebuilt_);
+    } catch (const BuildFailure &failure) {
+        if (enable_auto_link(failure.output)) {
+            held_error_ = failure.what();
+            return failure.code;
+        }
+        std::cerr << failure.output;
+        throw;
+    }
     for (const auto &u : units_) {
         if (!u.std_module && file_stat(u.source) != u.stamp) {
             compiler_.bypass("source changed during the build: " +
@@ -1376,6 +1878,9 @@ int run(int argc, char **argv) {
     }
     if (o.action == "packages") {
         return packages_command(o);
+    }
+    if (o.action == "modules") {
+        return modules_command(o);
     }
 
     Log log;

@@ -96,6 +96,9 @@ struct ScanRequest {
     // appended after the configured flags.
     Strings extra_flags;
     bool use_cache = true;
+    // An installed module interface (package, toolchain, registry): its
+    // headers are trusted like system headers (hazards).
+    bool installed = false;
 };
 
 // Module and import lines found lexically: after line splicing, outside

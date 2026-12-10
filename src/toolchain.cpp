@@ -162,6 +162,10 @@ constexpr std::array capability_fields = {
     &CompilerCapabilities::compile_std_module,
     &CompilerCapabilities::pch_with_modules,
     &CompilerCapabilities::pch_content_validation,
+    &CompilerCapabilities::prebuilt_module_paths,
+    &CompilerCapabilities::explicit_module_mapping,
+    &CompilerCapabilities::modules_driver,
+    &CompilerCapabilities::std_library_manifest,
 };
 
 bool pread_all(int fd, void *buffer, std::size_t size, std::uint64_t offset) {
@@ -297,6 +301,10 @@ enum Probe : std::size_t {
     ClangConfig,
     PchContentValidation,
     LibraryModules,
+    ClangModule,   // an interface precompiled (Clang)
+    GccModule,     // an interface compiled through a module mapper (GCC)
+    ModulesDriver, // -fmodules-driver accepted (Clang)
+    ReducedBmi,    // -fmodules-reduced-bmi accepted (Clang)
     ProbeCount
 };
 
@@ -327,6 +335,55 @@ CompilerCapabilities CompilerCapabilities::decode(std::string_view data) {
 }
 
 std::string find_executable(const std::string &name) { return resolve(name); }
+
+namespace {
+// Completes the module capabilities from the interface probes: with Clang,
+// an importer is compiled against the precompiled probe interface twice,
+// mapped explicitly and found through a prebuilt module path.
+void probe_module_capabilities(Compiler &c, bool clang_module, bool gcc_module,
+                               bool driver, bool reduced, const fs::path &temp,
+                               const fs::path &pcm,
+                               const ExecutionPolicy &policy) {
+    auto &caps = c.capabilities;
+    const auto set = [](bool available) {
+        return available ? Capability::Available : Capability::Unavailable;
+    };
+    caps.std_library_manifest =
+        set(c.family == "clang" && c.std_module_manifest.starts_with('/') &&
+            fs::is_regular_file(c.std_module_manifest));
+    caps.modules_driver = set(c.family == "clang" && driver);
+    caps.reduced_bmi = set(c.family == "clang" && reduced);
+    caps.module_mapper = set(c.family == "gcc" && gcc_module);
+    caps.prebuilt_module_paths = Capability::Unavailable;
+    caps.explicit_module_mapping = Capability::Unavailable;
+    if (c.family == "gcc") {
+        caps.named_modules = set(gcc_module);
+        // GCC names its interfaces through the mapper: one module, one
+        // file, which is an explicit mapping.
+        caps.explicit_module_mapping = set(gcc_module);
+        return;
+    }
+    caps.named_modules = set(clang_module && fs::is_regular_file(pcm));
+    if (caps.named_modules != Capability::Available) {
+        return;
+    }
+    const auto importer = temp / "probe-importer.cpp";
+    write_file(importer, "import cxx_execute_probe;\n"
+                         "int main() { return cxx_execute_probe_value(); }\n");
+    auto spec = [&](const std::string &option) {
+        ProcessSpec out{c.command, temp, true};
+        append(out.args, c.compile_flags);
+        append(out.args, {option, "-fsyntax-only", importer.string()});
+        return out;
+    };
+    auto results = run_processes(
+        {spec("-fmodule-file=cxx_execute_probe=" + pcm.string()),
+         spec("-fprebuilt-module-path=" + pcm.parent_path().string())},
+        policy.max_subprocesses);
+    caps.explicit_module_mapping = set(results[0].code == 0);
+    caps.prebuilt_module_paths = set(results[1].code == 0);
+}
+} // namespace
 
 Compiler discover(const Options &o, Cache &cache, Log &log,
                   const ExecutionPolicy &policy) {
@@ -387,7 +444,12 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             auto m = Manifest::parse(read_file(meta));
             std::string reason;
             bool refreshed = false;
-            if (m.extra.size() == 7 && m.valid(reason, refreshed, policy)) {
+            // Metadata from before the module capabilities existed is
+            // discovered again (their probes never ran).
+            if (m.extra.size() == 7 &&
+                CompilerCapabilities::decode(m.extra[5])
+                        .explicit_module_mapping != Capability::Unknown &&
+                m.valid(reason, refreshed, policy)) {
                 c.family = m.extra[0];
                 c.identity = m.extra[1];
                 c.include_roots = unpack(m.extra[2]);
@@ -510,6 +572,33 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         spec({"-fpch-validate-input-files-content", "-fsyntax-only", "-x",
               "c++", "/dev/null"},
              false);
+
+    // Native module support, probed by compiling a real interface (each
+    // family rejects the other's options); importers are probed below,
+    // after the interface exists. Never inferred from a version number.
+    const auto probe_module = temp.path / "cxx_execute_probe.cppm";
+    write_file(probe_module, "export module cxx_execute_probe;\n"
+                             "export int cxx_execute_probe_value() "
+                             "{ return 0; }\n");
+    const auto probe_modules = temp.path / "prebuilt";
+    private_dir(probe_modules);
+    const auto probe_pcm = probe_modules / "cxx_execute_probe.pcm";
+    specs[ClangModule] = spec({"-x", "c++-module", probe_module.string(),
+                               "--precompile", "-o", probe_pcm.string()},
+                              true);
+    const auto probe_mapper = temp.path / "probe.map";
+    write_file(probe_mapper, "cxx_execute_probe " +
+                                 (temp.path / "probe.gcm").string() + "\n");
+    specs[GccModule] =
+        spec({"-fmodules-ts", "-fmodule-mapper=" + probe_mapper.string(), "-x",
+              "c++", "-c", probe_module.string(), "-o",
+              (temp.path / "probe-module.o").string()},
+             true);
+    specs[ModulesDriver] = spec(
+        {"-fmodules-driver", "-fsyntax-only", "-x", "c++", "/dev/null"}, true);
+    specs[ReducedBmi] = spec({"-fmodules-reduced-bmi", "-E", "-x", "c++",
+                              "/dev/null", "-o", "/dev/null"},
+                             true);
 
     auto begin = Clock::now();
     auto results = run_processes(specs, policy.max_subprocesses);
@@ -845,6 +934,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         results[LinkProbe].code == 0 && fs::exists(probe_linkdeps)
             ? Capability::Available
             : Capability::Unavailable;
+    probe_module_capabilities(
+        c, results[ClangModule].code == 0, results[GccModule].code == 0,
+        results[ModulesDriver].code == 0, results[ReducedBmi].code == 0,
+        temp.path, probe_pcm, policy);
     if (!c.link_dependencies()) {
         c.bypass("linker cannot emit dependency files for these flags");
     }

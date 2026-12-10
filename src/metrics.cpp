@@ -92,6 +92,12 @@ void report(std::ostream &out, double launcher_ms) {
                 static_cast<unsigned long long>(value(C::ArtifactsReused)),
                 static_cast<unsigned long long>(value(C::ArtifactsPublished)),
                 ms(T::Publication)));
+    line(format("module providers: %llu searches in %.3f ms, %llu indexes "
+                "built, %llu pkg-config queries",
+                static_cast<unsigned long long>(value(C::ModuleSearches)),
+                ms(T::ModuleResolution),
+                static_cast<unsigned long long>(value(C::ModuleIndexBuilds)),
+                static_cast<unsigned long long>(value(C::PackageQueries))));
 }
 
 } // namespace cxx::metrics

@@ -828,6 +828,7 @@ std::string Scanner::cache_identity(const ScanRequest &request,
               // The request too: an automatic selection can move to a
               // module backend that an explicit legacy request does not.
               byte(request.backend), byte(backend), scanner,
+              request.installed ? "installed" : "project",
               cxx::absolute(request.source).string(), pack(flags_for(request)),
               options_.pch
                   ? (options_.pch_header.empty() ? "pch:" + hash(default_pch)
@@ -1187,7 +1188,8 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
             continue;
         }
         const bool system = f.role == FileRole::SystemHeader ||
-                            f.role == FileRole::ToolchainResource;
+                            f.role == FileRole::ToolchainResource ||
+                            request.installed;
         auto contents = read_file(f.path);
         if (!hazards.found()) {
             hazards.add(contents, system, f.path);
