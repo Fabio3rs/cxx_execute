@@ -255,6 +255,7 @@ Pch prepare_pch(const Options &o, Compiler &compiler, Cache &cache, Log &log,
         throw Error("cannot sync PCH artifact");
     }
     fs::rename(temporary, pch.artifact);
+    note_publication(file_stat(pch.artifact).size);
     fs::remove(depfile);
     pch.manifest.add_file(pch.artifact);
     if (backend.sentinel) {

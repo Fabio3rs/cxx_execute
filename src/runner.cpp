@@ -1115,6 +1115,7 @@ int Invocation::build_single() {
                 throw Error("cannot sync executable", 1);
             }
             fs::rename(output, binary);
+            note_publication(file_stat(binary).size);
             manifest.add_file(binary);
             atomic_write(metadata, manifest.serialize());
             publish_direct(binary);
@@ -1129,7 +1130,7 @@ int Invocation::build_single() {
         pch.lease.reset();
         begin = Clock::now();
         fs::remove_all(temp.path); // exec does not run C++ destructors.
-        cache.clean(o.cache_limit, false, log);
+        cache.collect(o.cache_limit, log);
         log.timing("Cache cleanup", begin);
         execute_program(fd);
     }
@@ -1244,6 +1245,7 @@ int Invocation::build_program() {
             throw Error("cannot sync executable", 1);
         }
         fs::rename(linked.executable, binary);
+        note_publication(file_stat(binary).size);
         linked.manifest.add_file(binary);
         atomic_write(metadata, linked.manifest.serialize());
         publish_direct(binary);
@@ -1257,7 +1259,7 @@ int Invocation::build_program() {
     builder.release();
     begin = Clock::now();
     fs::remove_all(temp.path); // exec does not run C++ destructors.
-    cache_.clean(o_.cache_limit, false, log_);
+    cache_.collect(o_.cache_limit, log_);
     log_.timing("Cache cleanup", begin);
     execute_program(fd);
 }

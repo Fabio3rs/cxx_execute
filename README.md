@@ -370,8 +370,15 @@ internos durante `exec`; argumentos, ambiente, cwd, umask, stdin/stdout/stderr
 e sinais permanecem os do programa Linux.
 
 A limpeza automática ocorre após compilações, por idade de publicação, sem
-escritas de recência a cada hit. O limite é flexível enquanto artefatos estão
-em uso. Locks não bloqueantes e `ETXTBSY` evitam remover executáveis ativos.
+escritas de recência a cada hit. Ela é amortizada: cada build soma os bytes que
+publicou (binário, PCH, artefatos do store global) num estado pequeno
+(`metadata/collection`). A varredura completa, que percorre todas as entradas,
+só roda quando esses bytes chegam a 1/16 do limite (128 MiB no padrão), quando
+a última tem mais de 24 h, ou quando o estado falta ou é inválido. Nos demais
+builds, a limpeza custa a leitura desse estado. O cache pode passar do limite
+por essa fração (mais a saída de um build) por até 24 h. Hits nunca limpam.
+`--verbose` mostra `Cache collection: deferred (...)` ou o motivo da
+varredura. O limite é flexível enquanto artefatos estão em uso. Locks não bloqueantes e `ETXTBSY` evitam remover executáveis ativos.
 `cache clean` também respeita processos em andamento, remove metadados e limpa
 temporários abandonados que possuem uma lease liberada. O limite contabiliza
 artefatos, manifests e temporários; arquivos de lock são pequenos e estáveis.

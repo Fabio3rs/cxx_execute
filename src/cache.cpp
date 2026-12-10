@@ -1,6 +1,9 @@
 #include "internal.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <fcntl.h>
 #include <iostream>
 #include <optional>
@@ -219,6 +222,12 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
         }
     }
     ArtifactStore::global(*this).collect_temporaries();
+    if (all) {
+        // Everything goes, the collection state too.
+        Lock state(lock_path("collection"));
+        std::error_code ec;
+        fs::remove(root / "metadata" / "collection", ec);
+    }
 } catch (const fs::filesystem_error &error) {
     if (error.code() != std::errc::no_such_file_or_directory &&
         error.code() != std::errc::not_a_directory) {
@@ -227,6 +236,117 @@ void Cache::clean(std::uint64_t limit, bool all, Log &log) const try {
     // Concurrent jobs can remove temporary files while collection enumerates
     // them. Collection is best-effort; their compilation must remain usable.
     log.message("Cache cleanup: concurrent removal; collection deferred");
+}
+
+namespace {
+std::atomic<std::uint64_t> published{0};
+
+// "<version> <bytes since the last full collection> <its time, seconds
+// since the epoch>"
+constexpr std::string_view kCollectionVersion = "1";
+
+struct CollectionState {
+    std::uint64_t bytes = 0;
+    std::int64_t time = 0;
+};
+
+std::optional<CollectionState> parse_collection(std::string_view text) {
+    CollectionState state;
+    auto field = [&](auto &value) {
+        while (!text.empty() && text.front() == ' ') {
+            text.remove_prefix(1);
+        }
+        auto [end, error] =
+            std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end == text.data()) {
+            return false;
+        }
+        text.remove_prefix(static_cast<std::size_t>(end - text.data()));
+        return true;
+    };
+    if (!text.starts_with(kCollectionVersion)) {
+        return std::nullopt;
+    }
+    text.remove_prefix(kCollectionVersion.size());
+    if (text.empty() || text.front() != ' ' || !field(state.bytes) ||
+        !field(state.time) || text != "\n") {
+        return std::nullopt;
+    }
+    return state;
+}
+
+std::string serialize_collection(const CollectionState &state) {
+    return std::string(kCollectionVersion) + " " + std::to_string(state.bytes) +
+           " " + std::to_string(state.time) + "\n";
+}
+
+// Replaces the state without fsync: it is a hint, and a state lost or torn
+// by a crash is invalid, which only makes the next build collect.
+void write_collection(const fs::path &path, const CollectionState &state) {
+    const auto text = serialize_collection(state);
+    std::string pattern = path.string() + ".tmp-XXXXXX";
+    Fd fd(::mkostemp(pattern.data(), O_CLOEXEC));
+    if (fd.value < 0) {
+        throw Error("cannot create collection state");
+    }
+    if (::write(fd.value, text.data(), text.size()) !=
+            static_cast<ssize_t>(text.size()) ||
+        ::rename(pattern.c_str(), path.c_str()) != 0) {
+        ::unlink(pattern.c_str());
+        throw Error("cannot write collection state");
+    }
+}
+} // namespace
+
+void note_publication(std::uint64_t bytes) {
+    published.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void Cache::collect(std::uint64_t limit, Log &log) const {
+    // In metadata/: an abandoned temporary of it is collected (under the
+    // same lock name), the state itself never.
+    const auto path = root / "metadata" / "collection";
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    std::string reason;
+    {
+        // Held only to read and replace the state, never while collecting.
+        Lock lock(lock_path("collection"));
+        std::optional<CollectionState> state;
+        if (safe_file(path)) {
+            try {
+                state = parse_collection(read_file(path));
+            } catch (const Error &) {
+            }
+        }
+        const auto added = published.exchange(0, std::memory_order_relaxed);
+        if (!state) {
+            reason = "no valid collection state";
+        } else if (state->bytes + added >= limit / kCollectionShare) {
+            reason = std::to_string(state->bytes + added) +
+                     " bytes published since the last collection";
+        } else if (now - state->time >= kCollectionInterval.count() ||
+                   state->time > now + 60 * 60) {
+            reason = "last collection " + std::to_string(now - state->time) +
+                     " s ago";
+        }
+        if (reason.empty()) {
+            if (added != 0) {
+                write_collection(path, {state->bytes + added, state->time});
+            }
+            log.message("Cache collection: deferred (" +
+                        std::to_string(state->bytes + added) + " of " +
+                        std::to_string(limit / kCollectionShare) +
+                        " bytes, last " + std::to_string(now - state->time) +
+                        " s ago)");
+            return;
+        }
+        // Claimed before collecting: concurrent builds defer to this one.
+        write_collection(path, {0, now});
+    }
+    log.message("Cache collection: " + reason);
+    clean(limit, false, log);
 }
 
 } // namespace cxx

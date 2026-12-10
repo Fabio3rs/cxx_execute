@@ -1213,6 +1213,82 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              contains(again, "Toolchain files: 0 hashed");
          }},
 
+        {"amortized_cache_collection",
+         [](Fixture &f) {
+             // A build collects the cache only when enough was published
+             // since the last collection, when it is a day old, or when
+             // that state is missing or invalid; a hit never does.
+             write(f.root / "config/cxx_execute/config.conf",
+                   "cache_size_mb = 1\n");
+             const std::uint64_t share = 1024 * 1024 / 16;
+             auto cache = f.root / "cache/cxx_execute";
+             auto state = cache / "metadata" / "collection";
+             auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+             auto set_state = [&](std::uint64_t bytes, std::int64_t time) {
+                 fs::remove(state);
+                 write(state, "1 " + std::to_string(bytes) + " " +
+                                  std::to_string(time) + "\n");
+                 // As the launcher writes it: not writable by others.
+                 fs::permissions(state, fs::perms::owner_read |
+                                            fs::perms::owner_write);
+             };
+             // An old entry that exceeds the limit: evicted only by a
+             // collection.
+             auto stale = cache / "binaries" / (std::string(64, 'a') + ".bin");
+             auto plant = [&] {
+                 write(stale, std::string(2 * 1024 * 1024, 'x'));
+                 write(cache / "metadata" / ("bin-" + std::string(64, 'a')),
+                       "stale");
+                 fs::last_write_time(stale, fs::file_time_type::clock::now() -
+                                                std::chrono::hours(48));
+             };
+             int value = 0;
+             auto build = [&] {
+                 ++value;
+                 auto p = f.source("int main(){return " +
+                                   std::to_string(value) + ";}\n");
+                 return f.invoke(compilers[0], p, value).err;
+             };
+
+             contains(build(), "Cache collection: no valid collection state");
+
+             plant();
+             auto deferred = build();
+             contains(deferred, "Cache collection: deferred (");
+             require(fs::exists(stale), "collected while deferred");
+             // This build's binary was added to the state.
+             auto text = read(state);
+             require(text.starts_with("1 ") && !text.starts_with("1 0 "),
+                     "publication not recorded: " + text);
+
+             set_state(share - 1, now);
+             contains(build(), "bytes published since the last collection");
+             require(!fs::exists(stale), "not collected when due");
+             require(read(state).starts_with("1 0 "), "state not reset");
+
+             plant();
+             set_state(0, now - 25 * 60 * 60);
+             contains(build(), "s ago");
+             require(!fs::exists(stale), "not collected after a day");
+
+             plant();
+             fs::remove(state);
+             write(state, "garbage\n");
+             fs::permissions(state,
+                             fs::perms::owner_read | fs::perms::owner_write);
+             contains(build(), "no valid collection state");
+             require(!fs::exists(stale), "not collected without a state");
+
+             // A hit: no collection at all.
+             auto p = f.source("int main(){return " + std::to_string(value) +
+                               ";}\n");
+             auto hit = f.invoke(compilers[0], p, value);
+             contains(hit.err, "Binary cache: HIT");
+             require(!hit.err.contains("Cache collection"), hit.err);
+         }},
+
         {"no_artifacts_beside_sources_and_store_excluded",
          [](Fixture &f) {
              auto p = f.source("int main(){return 0;}\n");

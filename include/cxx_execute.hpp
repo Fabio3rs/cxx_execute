@@ -505,8 +505,23 @@ struct Cache {
     explicit Cache();
     fs::path lock_path(std::string_view key) const;
     void stats() const;
+    // A full collection: every entry is enumerated and the oldest are
+    // evicted until the cache fits the limit (all: everything unused).
     void clean(std::uint64_t limit, bool all, Log &log) const;
+    // The collection after a build, amortized: this process's publications
+    // are added to the bytes published since the last full collection,
+    // which runs only when they reach limit / kCollectionShare, when it is
+    // older than kCollectionInterval, or when that state is missing or
+    // invalid. The cache can exceed its limit by that share (and one
+    // build's output) for at most that interval.
+    void collect(std::uint64_t limit, Log &log) const;
+    static constexpr std::uint64_t kCollectionShare = 16;
+    static constexpr std::chrono::seconds kCollectionInterval{24 * 60 * 60};
 };
+
+// Records bytes this process published into the user's cache (binaries,
+// PCHs, global store artifacts): what Cache::collect() is amortized against.
+void note_publication(std::uint64_t bytes);
 
 // What a toolchain was observed to support. Capabilities are established by
 // feature probes, not inferred from version numbers; Unknown means the probe

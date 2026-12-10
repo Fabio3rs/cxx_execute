@@ -374,6 +374,9 @@ ArtifactStore::publish(Artifact &artifact,
     artifact.path = destination;
     record.path = destination.string();
     record.stat = file_stat(destination); // rename may update ctime
+    if (global_) {
+        note_publication(record.stat.size);
+    }
     record.link = link_fingerprint(destination);
     artifact.inputs.add_record(record);
     atomic_write(metadata, artifact.serialize());

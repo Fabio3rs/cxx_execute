@@ -579,3 +579,38 @@ LLVM 23 tem 72 MB. Pela taxa de hash medida no caso frio (331 MiB em 226 ms),
 seriam cerca de 45 ms a cada identificação. É uma estimativa: a diferença no
 caso frio da primeira medição (+46 ms) não foi isolada desse custo. Basta o `stat`: qualquer mudança só repete a sondagem
 (11 ms), e a checagem de versão decide.
+
+# Passo 4: limpeza do cache amortizada — 09/12/2026
+
+Antes, todo build percorria o cache inteiro antes do `exec`, mesmo bem abaixo
+do limite: cerca de 11 µs por script em cache. Agora cada build soma os bytes
+que publicou em `metadata/collection`. A varredura completa só roda quando
+esses bytes chegam a 1/16 do limite, quando a última passou de 24 h, ou sem um
+estado válido.
+
+Grupo novo, `cache N`: um script editado a cada amostra, com N binários
+sintéticos (4 KiB cada, bem abaixo do limite) de outros scripts no cache. Duas
+variantes: coleta adiada, e coleta devida (estado removido antes de cada
+amostra). 8 amostras, 2 aquecimentos; atual contra o passo 3, mediana / p95 em
+ms, com a etapa `Cache cleanup` (que inclui remover o diretório temporário do
+job):
+
+| N | caso | atual | `Cache cleanup` | passo 3 | `Cache cleanup` |
+|---:|---|---:|---:|---:|---:|
+| 1.000 | coleta adiada | 324.3 / 334.0 | 0.28 | 331.9 / 348.4 | 10.86 |
+| 1.000 | coleta devida | 327.3 / 333.1 | 11.01 | 329.7 / 334.1 | 11.12 |
+| 10.000 | coleta adiada | 324.2 / 328.5 | 0.29 | 433.0 / 462.5 | 108.79 |
+| 10.000 | coleta devida | 435.9 / 447.6 | 109.65 | 433.5 / 445.0 | 109.81 |
+| 50.000 | coleta adiada | 332.2 / 376.3 | 0.30 | 871.5 / 910.7 | 542.56 |
+| 50.000 | coleta devida | 875.0 / 915.9 | 545.30 | 880.2 / 941.0 | 549.43 |
+
+Um build comum não depende mais do tamanho do cache. A coleta, quando devida,
+custa o mesmo de antes. No grupo `isolated` (GCC), os casos ficaram iguais ao
+passo 3, dentro do ruído (`source` hit 2.58 contra 2.65; `strict` hit 4.66 contra
+4.49; edição 321.5 contra 319.4).
+
+Corrigido no caminho: a primeira versão gravava o estado com `atomic_write`
+(dois `fsync`), e a etapa ficou em 1.7 ms contra 0.3 ms antes, mesmo num cache
+vazio. O estado é só uma pista. Perdido ou corrompido num crash, ele fica
+inválido e o próximo build coleta. Por isso agora é gravado com rename e sem
+`fsync`.

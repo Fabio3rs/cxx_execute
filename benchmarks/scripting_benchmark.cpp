@@ -5,8 +5,9 @@
 //
 //   scripting_benchmark.cpp <cxx_execute> [--samples N] [--warmups N]
 //       [--output results.json] [--groups isolated,siblings,tree,
-//       repository,modules,std] [--dirs 1000,10000,20000,100000]
-//       [--scripts 100,1000] [--gcc PATH] [--clang PATH]
+//       repository,modules,std,cache] [--dirs 1000,10000,20000,100000]
+//       [--scripts 100,1000] [--entries 1000,10000,50000] [--gcc PATH]
+//       [--clang PATH, empty for none]
 //       [--std-clang PATH] [--baseline <other cxx_execute>]
 //
 // Scenarios (wall time of one complete invocation, spawn to exit, the
@@ -19,6 +20,8 @@
 //   hit         nothing changed
 //   new dir     the script copied to a new directory every sample
 //   new flags   a preprocessor flag never used before, every sample
+//   cache N     an edit with N other scripts' binaries in the cache, with
+//               the collection deferred or due (its state removed)
 // Each sample also records the --timings stages; one extra run per case
 // records the --metrics counters. With --baseline, every case also runs
 // with that launcher, interleaved sample by sample.
@@ -38,15 +41,20 @@ struct Case {
     std::function<void()> before;  // untimed, before every sample
     bool cold = false;             // the launcher's cache removed first
     std::function<Args()> dynamic; // a command computed per sample
+    // Untimed, before every sample of every launcher: its cache directory
+    // (XDG_CACHE_HOME), the launcher, its environment.
+    std::function<void(const fs::path &, const std::string &, const Env &)>
+        cache_setup;
 };
 
 struct Settings {
     std::string exe, baseline, output, gcc, clang, std_clang;
     int samples = 10, warmups = 2;
-    std::set<std::string> groups{"isolated",   "siblings", "tree",
-                                 "repository", "modules",  "std"};
+    std::set<std::string> groups{"isolated", "siblings", "tree", "repository",
+                                 "modules",  "std",      "cache"};
     std::vector<int> dirs{1000, 10000, 20000, 100000};
     std::vector<int> scripts{100, 1000};
+    std::vector<int> entries{1000, 10000, 50000};
 };
 
 std::vector<int> numbers(const std::string &list) {
@@ -85,10 +93,13 @@ Settings parse(int argc, char **argv) {
             s.dirs = numbers(value);
         } else if (key == "--scripts") {
             s.scripts = numbers(value);
+        } else if (key == "--entries") {
+            s.entries = numbers(value);
         } else if (key == "--gcc") {
             s.gcc = which(value);
         } else if (key == "--clang") {
-            s.clang = which(value);
+            // Empty: no Clang group.
+            s.clang = value.empty() ? std::string("-") : which(value);
         } else if (key == "--std-clang") {
             s.std_clang = which(value);
         } else if (key == "--baseline") {
@@ -107,6 +118,8 @@ Settings parse(int argc, char **argv) {
     }
     if (s.clang.empty()) {
         s.clang = which("clang++");
+    } else if (s.clang == "-") {
+        s.clang.clear();
     }
     return s;
 }
@@ -456,6 +469,81 @@ int main(int argc, char **argv) {
         }
     }
 
+    // 7. A cache holding many other scripts' binaries: what a build pays to
+    // keep the cache within its limit.
+    if (wants("cache") && !compilers.empty()) {
+        const auto &c = compilers.front();
+        for (int n : settings.entries) {
+            const auto dir = root / ("cache-" + std::to_string(n));
+            fs::create_directories(dir);
+            const auto script = dir / "hello.cpp";
+            write(script, program("x"));
+            // n synthetic binaries (4 KiB each, far below the limit) with
+            // their metadata, named apart from real keys; replaces those of
+            // another count.
+            auto seed = [=](const fs::path &cache, const std::string &launcher,
+                            const Env &env) {
+                const auto store = cache / "cxx_execute";
+                const auto marker = store / ("synthetic-" + std::to_string(n));
+                if (fs::exists(marker)) {
+                    return;
+                }
+                if (!fs::exists(store / "binaries")) {
+                    run({launcher, "cache", "stats"}, env); // creates it
+                }
+                for (const auto *category : {"binaries", "metadata"}) {
+                    for (const auto &e :
+                         fs::directory_iterator(store / category)) {
+                        auto name = e.path().filename().string();
+                        if (name.starts_with("5ee5") ||
+                            name.starts_with("bin-5ee5") ||
+                            name.starts_with("synthetic-")) {
+                            fs::remove(e.path());
+                        }
+                    }
+                }
+                for (const auto &e : fs::directory_iterator(store)) {
+                    if (e.path().filename().string().starts_with(
+                            "synthetic-")) {
+                        fs::remove(e.path());
+                    }
+                }
+                const std::string payload(4096, 'x');
+                for (int i = 0; i < n; ++i) {
+                    auto index = std::to_string(i);
+                    auto key =
+                        "5ee5" + std::string(60 - index.size(), '0') + index;
+                    write(store / "binaries" / (key + ".bin"), payload);
+                    write(store / "metadata" / ("bin-" + key), "synthetic");
+                }
+                write(marker, "");
+            };
+            const auto g = "cache " + std::to_string(n);
+            auto body = [](int k) { return program(std::to_string(k)); };
+            cases.push_back({g,
+                             "edit, collection deferred",
+                             base(c, {}, script),
+                             dir,
+                             editor(script, body),
+                             false,
+                             {},
+                             seed});
+            cases.push_back({g,
+                             "edit, collection due",
+                             base(c, {}, script),
+                             dir,
+                             editor(script, body),
+                             false,
+                             {},
+                             [=](const fs::path &cache,
+                                 const std::string &launcher, const Env &env) {
+                                 seed(cache, launcher, env);
+                                 fs::remove(cache / "cxx_execute" / "metadata" /
+                                            "collection");
+                             }});
+        }
+    }
+
     // Runs: per group, each case warmed up, then sampled, cases (and the
     // baseline) interleaved sample by sample.
     struct Runner {
@@ -490,6 +578,9 @@ int main(int argc, char **argv) {
     auto prepare = [&](Case &c, const Runner &r) {
         if (c.cold) {
             fs::remove_all(r.cache);
+        }
+        if (c.cache_setup) {
+            c.cache_setup(r.cache, r.launcher, r.env);
         }
     };
 
