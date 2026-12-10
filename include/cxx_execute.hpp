@@ -369,13 +369,11 @@ struct ProbeRecord {
 
 PathState path_state(const std::string &path);
 
-// The start of the period in which a build step reads its inputs, on the
-// clock the kernel stamps files with (coarse realtime): a change made after
-// the start has an mtime or ctime at or after it. (A fine-grained start can
-// be later than the coarse stamp of a change made just after it.) The start
-// is the next tick boundary, so earlier changes are stamped before it.
-// Opened before any input is read; an input stamped inside the window may
-// have been read in either version, so the step's result is not reused.
+// The timestamp cutoff for a build step, established before reading its
+// inputs. Linux can stamp local files with coarse or fine realtime. A stamp
+// at or after the cutoff may reflect a change while the step read its inputs,
+// so the step's result is not reused. This assumes a common clock and a
+// filesystem that preserves the kernel timestamp precision.
 struct InputWindow {
     std::int64_t sec = 0;
     std::uint32_t nsec = 0;

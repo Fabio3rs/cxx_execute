@@ -460,25 +460,30 @@ void Manifest::add_probe(const ProbeRecord &record) {
 }
 
 InputWindow InputWindow::open() {
-    // Stamps are quantized to the coarse clock's tick: a write in the
-    // tick the window opens in could precede or follow the opening. The
-    // window starts at the next tick instead (at most one tick later, only
-    // on paths that compile or scan): every earlier write is stamped
-    // before it, and any input is read after it.
     timespec first{};
     ::clock_gettime(CLOCK_REALTIME_COARSE, &first);
+    timespec opening = first;
+    ::clock_gettime(CLOCK_REALTIME, &opening);
+
+    // A multigrain inode timestamp can exceed the current coarse clock,
+    // and a delayed tick can advance that clock to a value still before
+    // opening. Wait for a coarse reading strictly past the fine reading
+    // so that earlier local writes precede the cutoff, and coarse stamps
+    // assigned after reads begin can still meet it.
     timespec now = first;
-    for (int i = 0;
-         i < 1000 && now.tv_sec == first.tv_sec && now.tv_nsec == first.tv_nsec;
-         ++i) {
+    for (int i = 0; i < 1000; ++i) {
+        if (now.tv_sec > opening.tv_sec ||
+            (now.tv_sec == opening.tv_sec && now.tv_nsec > opening.tv_nsec)) {
+            return {static_cast<std::int64_t>(now.tv_sec),
+                    static_cast<std::uint32_t>(now.tv_nsec)};
+        }
         timespec pause{0, 100'000};
         ::nanosleep(&pause, nullptr);
         ::clock_gettime(CLOCK_REALTIME_COARSE, &now);
     }
-    // Without a tick in 100 ms, the first reading stays: writes in its
-    // tick then count as changes (false positives only).
-    return {static_cast<std::int64_t>(now.tv_sec),
-            static_cast<std::uint32_t>(now.tv_nsec)};
+    // If the coarse clock fails to catch up, keep the conservative bound.
+    return {static_cast<std::int64_t>(first.tv_sec),
+            static_cast<std::uint32_t>(first.tv_nsec)};
 }
 
 bool InputWindow::touched(const FileStat &stat) const {

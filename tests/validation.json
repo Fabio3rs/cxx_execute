@@ -24,6 +24,35 @@
   "sanitizers": "unit, scan, process, integration (36) and build_integration (20) passed under ASan+UBSan; all six suites passed under TSan with no reports, after fixing the race between the signal handler and the scheduler's workers (atomic interrupt state)",
   "format": "clang-format --dry-run --Werror passes on src/, include/ and the unit tests; the C++ scripts are formatted without their shebang line (clang-format cannot express it)",
   "tidy": "clang-analyzer, bugprone, performance and concurrency checks over src/: one actionable finding (sigprocmask in a multithreaded process) fixed; remaining are intentional (empty catch with comments, MT-safe strerror on glibc >= 2.32, signed bitwise on mode masks)",
+  "input_window_validation": {
+    "date": "2026-12-10",
+    "baseline": "501e162262e58607b9abfa2fe437221e374c2ae8",
+    "baseline_ci": "GCC 14 passed. Clang 20 failed in unit with an include candidate reported as changed.",
+    "environment": "Linux 6.14.0-1020-oem, ext4 temporary directory",
+    "instrumented_baseline_unit": "300 runs passed. In 27 first lookup windows the cutoff was at or before the fine realtime sample.",
+    "local_ctest": {
+      "compilers": ["GCC 14.2.0 Release", "Clang 20.1.2 Release"],
+      "passed_suites_per_build": 11,
+      "passed_config_cases_per_build": 20,
+      "consecutive_unit_passes_per_build": 300,
+      "scanners_required": true,
+      "optional_skips": "The local environment lacks the GLM pkg-config module, some real-library fixtures and the Clang 20 libc++ module manifest. The GLM source-tree case ran.",
+      "direct_cache_hit": "The strace case passed separately in NativeLab on both builds."
+    },
+    "timestamp_probe": {
+      "iterations_per_version": 3000,
+      "pre_window_writes_rejected_before_after": [25, 0],
+      "post_window_writes_missed_before_after": [0, 0],
+      "open_median_microseconds_before_after": [944.6, 946.9],
+      "open_p95_microseconds_before_after": [1109.2, 1113.3]
+    },
+    "warm_executable_cache": {
+      "samples_per_version": 400,
+      "command": "cxx_execute --compiler /usr/bin/clang++-20 --no-pch empty.cpp",
+      "median_milliseconds_before_after": [2.562, 2.562],
+      "p95_milliseconds_before_after": [3.275, 3.117]
+    }
+  },
   "benchmarks": [
     "benchmarks/results.json",
     "benchmarks/flags-results.json",

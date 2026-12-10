@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <sys/stat.h>
 
@@ -312,6 +313,23 @@ int main() {
         }
 
         {
+            const InputWindow window{12, 100};
+            FileStat s{};
+            s.exists = true;
+            s.mtime_sec = s.ctime_sec = 12;
+            s.mtime_nsec = s.ctime_nsec = 99;
+            require(!window.touched(s), "both stamps precede the window");
+            s.mtime_nsec = 100;
+            require(window.touched(s), "mtime on the boundary counts");
+            s.mtime_nsec = 99;
+            s.ctime_nsec = 100;
+            require(window.touched(s), "ctime on the boundary counts");
+            s.ctime_sec = 13;
+            s.ctime_nsec = 0;
+            require(window.touched(s), "a stamp in the next second counts");
+        }
+
+        {
             // IncludeLookups: the candidates of the lookups spelled in the
             // files a compilation read, not directory listings.
             auto inc = root / "lookups";
@@ -332,7 +350,9 @@ int main() {
                 "#if defined(__has_include)\n#endif\n"
                 "const char *s = \"__has_include(UNKNOWN)\";\n"
                 "int big = 1'000'000; // __has_include(UNKNOWN)\n";
-            auto window = InputWindow::open();
+            // These lookup cases exercise path discovery and invalidation.
+            const InputWindow stable{std::numeric_limits<std::int64_t>::max(),
+                                     0};
             IncludeLookups lookups({a.string(), b.string()}, root / "excluded",
                                    false);
             Manifest m;
@@ -341,7 +361,7 @@ int main() {
             for (const auto &dep : {b / "lib/x.hpp", b / "common.hpp"}) {
                 lookups.add_file(dep, read_file(dep));
             }
-            lookups.record(m, window);
+            lookups.record(m, stable);
             require(lookups.fallback().empty(), "every query resolved");
             std::map<std::string, PathState> probes;
             for (const auto &p : m.probes()) {
@@ -372,6 +392,25 @@ int main() {
             require(state(a) == PathState::Directory, "search directory");
             require(m.dirs().empty(), "no traversal");
 
+            // Place the boundary on the observed candidate stamp so the
+            // rejection does not depend on how the filesystem stamps writes.
+            const auto candidate = b / "lib/x.hpp";
+            const auto stamp = file_stat(candidate);
+            const auto [sec, nsec] =
+                std::max(std::pair{stamp.mtime_sec, stamp.mtime_nsec},
+                         std::pair{stamp.ctime_sec, stamp.ctime_nsec});
+            bool rejected = false;
+            try {
+                IncludeLookups during({b.string()}, root / "excluded", false);
+                during.add_source(src / "main.cpp", "#include <lib/x.hpp>\n");
+                Manifest changed;
+                during.record(changed, {sec, nsec});
+            } catch (const Error &e) {
+                rejected =
+                    std::string_view(e.what()).ends_with(candidate.string());
+            }
+            require(rejected, "include candidate stamped inside the window");
+
             auto parsed = Manifest::parse(m.serialize());
             require(parsed.probes() == m.probes(), "probes round trip");
             for (const auto &policy :
@@ -398,7 +437,7 @@ int main() {
             opaque.add_source(src / "main.cpp",
                               "#if __has_include(WRAP(name))\n#endif\n");
             Manifest traversed;
-            opaque.record(traversed, InputWindow::open());
+            opaque.record(traversed, stable);
             require(!opaque.fallback().empty() && !traversed.dirs().empty(),
                     "opaque query falls back to traversal");
 
@@ -409,7 +448,7 @@ int main() {
             computed.add_source(src / "main.cpp", "#include PICK(x)\n");
             computed.add_file(b / "lib/x.hpp", "\n");
             Manifest derived;
-            computed.record(derived, InputWindow::open());
+            computed.record(derived, stable);
             bool covered = false;
             for (const auto &p : derived.probes()) {
                 covered |= p.path == (a / "lib").string() ||
