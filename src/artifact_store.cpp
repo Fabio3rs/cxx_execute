@@ -21,6 +21,34 @@ constexpr std::array store_directories = {
     "objects", "modules",  "pch",       "deps",
     "bin",     "metadata", "temporary", "locks",
 };
+constexpr std::string_view workspace_marker = ".store-version";
+constexpr std::string_view workspace_version = "cxx_execute workspace 1\n";
+constexpr std::string_view workspace_ignore =
+    "# Build artifacts of cxx_execute; safe to delete.\n*\n";
+
+bool private_directory(const fs::path &path) {
+    struct stat s{};
+    return ::lstat(path.c_str(), &s) == 0 && S_ISDIR(s.st_mode) &&
+           s.st_uid == ::geteuid() && (s.st_mode & 0077) == 0;
+}
+
+bool marked_workspace(const fs::path &root) {
+    const auto marker = root / workspace_marker;
+    return private_directory(root) && safe_file(marker) &&
+           read_file(marker) == workspace_version;
+}
+
+bool legacy_workspace(const fs::path &root) {
+    struct stat st{};
+    const auto ignore = root / ".gitignore";
+    return private_directory(root) &&
+           ::lstat((root / workspace_marker).c_str(), &st) != 0 &&
+           errno == ENOENT && safe_file(ignore) &&
+           read_file(ignore) == workspace_ignore &&
+           std::ranges::all_of(store_directories, [&](const char *dir) {
+               return private_directory(root / dir);
+           });
+}
 
 std::string_view kind_directory(ArtifactKind kind) {
     switch (kind) {
@@ -202,7 +230,51 @@ bool ArtifactStore::exists() const {
     return ::lstat(root_.c_str(), &s) == 0;
 }
 
-void ArtifactStore::ensure() {
+void ArtifactStore::ensure() { auto lock = lock_store(true); }
+
+Lock ArtifactStore::lock_store(bool create) const {
+    if (global_) {
+        if (create) {
+            initialize();
+        }
+        return Lock(root_ / "locks" / "store.lock", false);
+    }
+    const auto workspace = fs::canonical(root_.parent_path());
+    require_safe_ancestors(workspace);
+    for (;;) {
+        auto shared = Lock::directory(workspace, false);
+        if (!create && !exists()) {
+            return shared;
+        }
+        if (marked_workspace(root_)) {
+            if (create) {
+                initialize();
+            }
+            return shared;
+        }
+        shared.fd = Fd();
+        // Another builder may initialize the store between locks, then hold
+        // a shared lease until our publication completes. Recheck under a
+        // shared lock instead of waiting for that lease to end.
+        auto exclusive = Lock::directory(workspace, true, false);
+        if (!exclusive.acquired) {
+            continue;
+        }
+        if (!create && !exists()) {
+            continue;
+        }
+        if (marked_workspace(root_)) {
+            continue;
+        }
+        if (exists() && !legacy_workspace(root_)) {
+            throw Error("not a cxx_execute workspace store: " + root_.string());
+        }
+        initialize();
+        atomic_write(root_ / workspace_marker, workspace_version);
+    }
+}
+
+void ArtifactStore::initialize() const {
     if (!global_) {
         auto workspace = root_.parent_path();
         struct stat s{};
@@ -225,10 +297,9 @@ void ArtifactStore::ensure() {
     Fd fd(::open(ignore.c_str(),
                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (fd.value >= 0) {
-        constexpr std::string_view text =
-            "# Build artifacts of cxx_execute; safe to delete.\n*\n";
-        if (::write(fd.value, text.data(), text.size()) !=
-            static_cast<ssize_t>(text.size())) {
+        if (::write(fd.value, workspace_ignore.data(),
+                    workspace_ignore.size()) !=
+            static_cast<ssize_t>(workspace_ignore.size())) {
             throw Error("cannot write " + ignore.string());
         }
     } else if (errno != EEXIST || !safe_file(ignore)) {
@@ -310,13 +381,12 @@ fs::path lease_path(const fs::path &root, const std::string &entry) {
 ArtifactLease
 ArtifactStore::publish(Artifact &artifact,
                        const std::function<void(const fs::path &)> &produce) {
-    ensure();
     metrics::count(metrics::Counter::ArtifactsPublished);
     metrics::Scope timed(metrics::Timer::Publication);
     ArtifactLease lease;
     // Shared: publications and leases proceed concurrently; remove()
     // excludes them.
-    lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    lease.store = std::make_unique<Lock>(lock_store(true));
     Lock lock(lock_path(artifact));
 
     const auto directory = path_of(artifact).parent_path();
@@ -385,6 +455,11 @@ ArtifactStore::publish(Artifact &artifact,
     record.link = link_fingerprint(destination);
     artifact.inputs.add_record(record);
     atomic_write(metadata, artifact.serialize());
+    // A content-addressed path can become current again.
+    fs::remove(metadata.parent_path() /
+                   (entry + std::string(superseded_marker) +
+                    destination.filename().string()),
+               ec);
 
     // The superseded generation goes now unless a consumer leases it; then
     // a marker lists it for eviction once the lease ends. New leases read
@@ -417,13 +492,21 @@ ArtifactStore::acquire(ArtifactKind kind, const std::string &toolchain,
                        const std::string &identity,
                        const ExecutionPolicy &policy,
                        ValidationPolicy required) const {
+    ArtifactLease lease;
+    if (!global_ && exists()) {
+        lease.store = std::make_unique<Lock>(lock_store());
+    }
     struct stat s{};
     if (::lstat((root_ / "locks").c_str(), &s) != 0 || !S_ISDIR(s.st_mode) ||
         s.st_uid != ::geteuid()) {
         return std::nullopt;
     }
-    ArtifactLease lease;
-    lease.store = std::make_unique<Lock>(root_ / "locks" / "store.lock", false);
+    if (!lease.store) {
+        if (!global_) {
+            return std::nullopt;
+        }
+        lease.store = std::make_unique<Lock>(lock_store());
+    }
     lease.entry = std::make_unique<Lock>(
         lease_path(root_, entry_name(kind, identity)), false);
     auto found = lookup(kind, toolchain, identity, policy, required);
@@ -457,8 +540,12 @@ std::vector<StoredArtifact> ArtifactStore::stored() const {
             StoredArtifact entry;
             entry.metadata = it->path();
             entry.lock_name = name;
+            entry.metadata_stat = file_stat(entry.metadata);
+            if (!entry.metadata_stat.exists) {
+                continue;
+            }
             entry.time = it->last_write_time(inner);
-            entry.size = it->file_size(inner);
+            entry.size = entry.metadata_stat.size;
             if (auto marker = name.find(superseded_marker);
                 marker != std::string::npos) {
                 // A superseded generation: evicted under its entry's locks.
@@ -499,17 +586,39 @@ bool ArtifactStore::evict(const StoredArtifact &entry) const {
         (!entry.path.empty() && !within(entry.path, root_))) {
         return false;
     }
+    std::optional<Lock> workspace;
+    if (!global_) {
+        workspace.emplace(lock_store());
+        if (!exists()) {
+            return false;
+        }
+    }
     Lock lock(root_ / "locks" / (entry.lock_name + ".lock"), true, false);
     Lock lease(lease_path(root_, entry.lock_name), true, false);
-    if (!lock.acquired || !lease.acquired) {
+    if (!lock.acquired || !lease.acquired ||
+        file_stat(entry.metadata) != entry.metadata_stat) {
         return false;
     }
     std::error_code ec;
     if (!entry.path.empty()) {
-        fs::remove(entry.path, ec);
+        if (entry.metadata.filename() != entry.lock_name) {
+            auto current = entry.metadata.parent_path() / entry.lock_name;
+            if (safe_file(current)) {
+                try {
+                    if (Artifact::parse(read_file(current)).path ==
+                        entry.path) {
+                        return fs::remove(entry.metadata, ec) && !ec;
+                    }
+                } catch (const Error &) {
+                    return false;
+                }
+            }
+        }
+        if (!fs::remove(entry.path, ec) && ec) {
+            return false;
+        }
     }
-    fs::remove(entry.metadata, ec);
-    return !ec;
+    return fs::remove(entry.metadata, ec) && !ec;
 }
 
 std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
@@ -522,6 +631,7 @@ std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
         return std::nullopt;
     }
     try {
+        const auto publication = file_stat(metadata);
         auto artifact = Artifact::parse(read_file(metadata));
         std::string reason;
         bool refreshed = false;
@@ -535,7 +645,7 @@ std::optional<Artifact> ArtifactStore::lookup(ArtifactKind kind,
         }
         if (refreshed) {
             Lock lock(lock_path(artifact), true, false);
-            if (lock.acquired) {
+            if (lock.acquired && file_stat(metadata) == publication) {
                 atomic_write(metadata, artifact.serialize());
             }
         }
@@ -550,6 +660,13 @@ void ArtifactStore::collect_temporaries() const {
     if (!exists()) {
         return;
     }
+    std::optional<Lock> workspace;
+    if (!global_) {
+        workspace.emplace(lock_store());
+    }
+    if (!exists()) {
+        return;
+    }
     collect_abandoned(root_ / "temporary", root_ / "locks");
     std::error_code ec;
     for (fs::directory_iterator it(root_ / "metadata", ec), end;
@@ -561,6 +678,13 @@ void ArtifactStore::collect_temporaries() const {
 }
 
 void ArtifactStore::remove_kind(ArtifactKind kind) const {
+    if (!exists()) {
+        return;
+    }
+    std::optional<Lock> workspace;
+    if (!global_) {
+        workspace.emplace(lock_store());
+    }
     if (!exists()) {
         return;
     }
@@ -609,19 +733,20 @@ void ArtifactStore::remove() const {
     if (global_) {
         throw Error("the global store is cleaned with 'cache clean'");
     }
-    struct stat s{};
-    if (::lstat(root_.c_str(), &s) != 0) {
+    if (!exists()) {
         return;
     }
-    // Only a directory this launcher created: never a symlink, another
-    // user's directory or an unrelated ".cxxexecute".
-    if (!S_ISDIR(s.st_mode) || s.st_uid != ::geteuid() ||
-        (s.st_mode & 0077) != 0 || !safe_file(root_ / ".gitignore")) {
-        throw Error("not a cxx_execute workspace store: " + root_.string());
-    }
-    Lock store(root_ / "locks" / "store.lock", true, false);
+    const auto workspace = fs::canonical(root_.parent_path());
+    require_safe_ancestors(workspace);
+    auto store = Lock::directory(workspace, true, false);
     if (!store.acquired) {
         throw Error("workspace store in use: " + root_.string());
+    }
+    if (!exists()) {
+        return;
+    }
+    if (!marked_workspace(root_)) {
+        throw Error("not a cxx_execute workspace store: " + root_.string());
     }
     fs::remove_all(root_);
 }

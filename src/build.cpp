@@ -318,7 +318,7 @@ bool compile_commands_present(const ArtifactStore &store,
 void write_compile_commands(ArtifactStore &store, const fs::path &script,
                             const std::vector<CompileCommand> &commands,
                             Log &log) {
-    store.ensure();
+    auto store_lock = store.lock_store(true);
     const auto scripts = store.root() / "scripts";
     private_dir(scripts);
     // One writer at a time: each rewrite sees every record.

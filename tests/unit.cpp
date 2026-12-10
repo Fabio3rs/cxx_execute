@@ -5,6 +5,7 @@
 #include "sha256.hpp"
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -620,6 +621,40 @@ int main() {
                         !store.exists(),
                     "lookup created the store");
 
+            {
+                // All callers must enter a new store while the others
+                // keep their shared leases, just as build workers do.
+                auto fresh = ArtifactStore::workspace(temporary.path);
+                constexpr int workers = 8;
+                std::barrier start(workers);
+                std::promise<void> release;
+                auto unlocked = release.get_future().share();
+                std::vector<std::future<void>> acquired, jobs;
+                for (int i = 0; i < workers; ++i) {
+                    std::promise<void> ready;
+                    acquired.push_back(ready.get_future());
+                    jobs.push_back(
+                        std::async(std::launch::async,
+                                   [&, ready = std::move(ready)]() mutable {
+                                       start.arrive_and_wait();
+                                       auto lock = fresh.lock_store(true);
+                                       ready.set_value();
+                                       unlocked.wait();
+                                   }));
+                }
+                const auto deadline = Clock::now() + std::chrono::seconds(3);
+                const bool all_acquired =
+                    std::ranges::all_of(acquired, [&](auto &f) {
+                        return f.wait_until(deadline) ==
+                               std::future_status::ready;
+                    });
+                release.set_value();
+                for (auto &job : jobs) {
+                    job.get();
+                }
+                require(all_acquired, "concurrent first workspace leases");
+            }
+
             Artifact object;
             object.kind = ArtifactKind::ObjectFile;
             object.toolchain = tc_a;
@@ -774,6 +809,27 @@ int main() {
                     same.artifact.path ==
                         store.lookup(ArtifactKind::ObjectFile, tc_a, id)->path,
                     "identical republication");
+                same = {};
+
+                const auto snapshot = store.stored().front();
+                auto leased = store.acquire(ArtifactKind::ObjectFile, tc_a, id);
+                publish("gen-4");
+                auto entries = store.stored();
+                auto marker = std::ranges::find_if(entries, [&](const auto &e) {
+                    return e.path == snapshot.path &&
+                           e.metadata != snapshot.metadata;
+                });
+                require(marker != entries.end(), "superseded marker listed");
+                leased.reset();
+                require(
+                    !store.evict(snapshot) &&
+                        store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                    "stale eviction snapshot cannot remove current metadata");
+
+                publish("gen-3");
+                require(!store.evict(*marker) && fs::exists(snapshot.path) &&
+                            store.lookup(ArtifactKind::ObjectFile, tc_a, id),
+                        "old marker cannot evict a republished generation");
             }
 
             // A failed production publishes nothing and leaves no temporary.
@@ -827,7 +883,7 @@ int main() {
             // Removal: refused while a publication holds the store, and
             // for anything that is not a store.
             {
-                Lock publishing(store.root() / "locks" / "store.lock", false);
+                auto publishing = store.lock_store();
                 failed = false;
                 try {
                     store.remove();
@@ -841,6 +897,8 @@ int main() {
                     "store removal");
 
             fs::create_directories(workspace / ".cxxexecute");
+            ::chmod((workspace / ".cxxexecute").c_str(), 0700);
+            write_file(workspace / ".cxxexecute/.gitignore", "*\n");
             write_file(workspace / ".cxxexecute/keep", "user data");
             failed = false;
             try {

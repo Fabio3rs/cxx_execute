@@ -740,6 +740,7 @@ struct ArtifactLease {
 struct StoredArtifact {
     fs::path metadata, path;
     std::string lock_name; // entry name: "<kind>-<identity>"
+    FileStat metadata_stat;
     std::uint64_t size = 0;
     fs::file_time_type time;
 };
@@ -761,6 +762,7 @@ class ArtifactStore {
     // Creates the store if needed and checks it is a private directory of
     // this user (not a symlink). Idempotent and safe against races.
     void ensure();
+    Lock lock_store(bool create = false) const;
 
     // The artifact's location without a generation: its directory, and the
     // path artifacts had before generations (still accepted).
@@ -799,6 +801,7 @@ class ArtifactStore {
   private:
     fs::path root_;
     bool global_ = false;
+    void initialize() const;
 
     fs::path metadata_path(ArtifactKind kind, const std::string &toolchain,
                            const std::string &identity) const;
