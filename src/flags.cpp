@@ -18,6 +18,50 @@ bool system_header(const Compiler &compiler, const fs::path &path) {
                fs::path(compiler.command.front()).parent_path().parent_path());
 }
 
+bool gcc_selection_flag(std::string_view flag) {
+    return flag == "--gcc-install-dir" || flag == "--gcc-toolchain" ||
+           flag.starts_with("--gcc-install-dir=") ||
+           flag.starts_with("--gcc-toolchain=");
+}
+
+bool compiler_flag_has_operand(std::string_view flag) {
+    return flag == "-I" || flag == "-iquote" || flag == "-isystem" ||
+           flag == "-idirafter" || flag == "-D" || flag == "-U" ||
+           flag == "-L" || flag == "-l" || flag == "-include" ||
+           flag == "-imacros" || flag == "-isysroot" || flag == "--sysroot" ||
+           flag == "-B" || flag == "-T" || flag == "-Xlinker" ||
+           flag == "--gcc-install-dir" || flag == "--gcc-toolchain";
+}
+
+// Keep one spelling and one working directory for the compile, scanner and
+// linker processes, even on drivers that only accept the joined form.
+Strings extract_gcc_selection(Strings &flags) {
+    Strings selection, remaining;
+    for (std::size_t i = 0; i < flags.size(); ++i) {
+        const auto &flag = flags[i];
+        const bool separate = compiler_flag_has_operand(flag);
+        if (separate && i + 1 == flags.size()) {
+            throw Error("missing operand for compiler option " + flag);
+        }
+        if (!gcc_selection_flag(flag)) {
+            remaining.push_back(flag);
+            if (separate) {
+                remaining.push_back(flags[++i]);
+            }
+            continue;
+        }
+        const auto equal = flag.find('=');
+        const auto path = separate ? flags[++i] : flag.substr(equal + 1);
+        if (path.empty()) {
+            throw Error("missing path for " + flag);
+        }
+        selection.push_back(flag.substr(0, equal) + "=" +
+                            cxx::absolute(path).string());
+    }
+    flags = std::move(remaining);
+    return selection;
+}
+
 void classify_flags(Compiler &c, const Options &o) {
     auto check = [&](const Strings &flags, bool linking) {
         for (std::size_t i = 0; i < flags.size(); ++i) {
@@ -35,9 +79,9 @@ void classify_flags(Compiler &c, const Options &o) {
                   f == "-pthread" || f.starts_with("-fopenmp") ||
                   f.starts_with("-fsanitize=") ||
                   f.starts_with("-fno-sanitize=") ||
-                  f.starts_with("-stdlib=") || f.starts_with("-m") ||
-                  f == "-static" || f == "-pie" || f == "-no-pie" ||
-                  f == "-s")) {
+                  f.starts_with("-stdlib=") || gcc_selection_flag(f) ||
+                  f.starts_with("-m") || f == "-static" || f == "-pie" ||
+                  f == "-no-pie" || f == "-s")) {
                 c.bypass(
                     "compile option in linker flags; use CPPFLAGS/CXXFLAGS: " +
                     f);
@@ -65,13 +109,7 @@ void classify_flags(Compiler &c, const Options &o) {
                 throw Error("link output/dependency options are reserved");
             }
 
-            bool argument = f == "-I" || f == "-iquote" || f == "-isystem" ||
-                            f == "-idirafter" || f == "-D" || f == "-U" ||
-                            f == "-L" || f == "-l" || f == "-include" ||
-                            f == "-imacros" || f == "-isysroot" ||
-                            f == "--sysroot" || f == "-B" || f == "-T" ||
-                            f == "-Xlinker";
-            if (argument) {
+            if (compiler_flag_has_operand(f)) {
                 if (i + 1 == flags.size()) {
                     throw Error("missing operand for compiler option " + f);
                 }
@@ -106,11 +144,11 @@ void classify_flags(Compiler &c, const Options &o) {
                 f.starts_with("-l") || f.starts_with("-m") ||
                 f.starts_with("-iquote") || f.starts_with("-isystem") ||
                 f.starts_with("-idirafter") || f.starts_with("-stdlib=") ||
-                f.starts_with("--sysroot=") || f.starts_with("-fuse-ld=") ||
-                f == "-pthread" || f == "-pipe" || f == "-pedantic" ||
-                f == "-pedantic-errors" || f == "-ansi" || f == "-w" ||
-                f == "-static" || f == "-pie" || f == "-no-pie" || f == "-s" ||
-                f.starts_with("-fno-") || f == "-fexceptions" ||
+                gcc_selection_flag(f) || f.starts_with("--sysroot=") ||
+                f.starts_with("-fuse-ld=") || f == "-pthread" || f == "-pipe" ||
+                f == "-pedantic" || f == "-pedantic-errors" || f == "-ansi" ||
+                f == "-w" || f == "-static" || f == "-pie" || f == "-no-pie" ||
+                f == "-s" || f.starts_with("-fno-") || f == "-fexceptions" ||
                 f == "-frtti" || f.starts_with("-fvisibility=") ||
                 f.starts_with("-fdiagnostics-") || f == "-fPIC" ||
                 f == "-fPIE" || f == "-fpic" || f == "-fpie" ||

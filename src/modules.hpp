@@ -47,10 +47,12 @@ struct ModuleManifest {
     Strings problems; // entries ignored, with the reason
 };
 
-// Throws Error when the file is not a manifest. trusted_sources: an entry
-// whose source is not a trusted file (trusted_toolchain_file) is ignored,
-// with the reason in problems.
-ModuleManifest read_module_manifest(const fs::path &path);
+// Throws Error when the file is not a manifest. The optional resolver
+// applies the selected toolchain's layout and trust policy to paths.
+using ManifestPathResolver =
+    std::function<fs::path(const fs::path &, const std::string &, bool)>;
+ModuleManifest read_module_manifest(const fs::path &path,
+                                    const ManifestPathResolver &resolve = {});
 
 // The file is a module manifest by its name (<anything>.modules.json).
 bool module_manifest_name(std::string_view filename);

@@ -985,3 +985,71 @@ cxx_execute benchmarks/scripting_benchmark.cpp build/cxx_execute \
   --samples 10 --baseline /path/to/baseline/cxx_execute \
   --std-clang /path/to/clang++ --output /tmp/scripting-results.json
 ```
+
+## Standard-library providers and relocated GCC
+
+Single wall-clock samples in milliseconds on the Linux x86-64 validation
+host, using Clang 23.1.2 and the Ubuntu GCC 16.0.1 snapshot. Each row had
+its own XDG cache and used the same program, which sums a small vector and
+prints the result. The traditional and PCH runs used `<cstdio>`,
+`<numeric>` and `<vector>`. The module runs used `import std;`.
+A plain probe warmed the compiler identity for the second column of
+measurements without constructing the PCH or the standard-library
+module. The concurrent samples used two independent scripts and one
+initially empty cache. The flags column adds a preprocessor definition.
+
+| Clang 23.1.2 with system libstdc++ | Cold | Warm identity | New script | Edited script | Cached executable | Concurrent cold pair | Changed flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Traditional headers | 380.1 | 195.5 | 189.9 | 197.6 | 2.5 | 400.1 / 379.4 | 270.9 |
+| PCH | 459.6 | 276.2 | 102.4 | 103.8 | 2.6 | 587.5 / 483.6 | 368.1 |
+| Automatic experimental `std` | 1947.8 | 1766.6 | 114.9 | 99.3 | 2.7 | 1969.2 / 1972.1 | 1801.7 |
+
+The standalone Clang header-unit experiment took 1389.7 ms to build
+`bits/stdc++.h`, 75.3 ms to compile and link its consumer, and 1.6 ms to
+execute. These measurements use direct compiler commands. The automatic
+`std` run above started from an empty launcher cache and built its own
+header unit and wrapper.
+
+| Different STL or frontend | Cold | Warm identity | New script | Edited script | Cached executable | Concurrent cold pair | Changed flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clang + private libstdc++ 16, official `std` | 2320.0 | 2117.3 | 102.9 | 97.6 | 3.2 | 2323.5 / 2323.2 | 2224.0 |
+| Clang + libc++ 23, official `std` | 2055.3 | 1906.7 | 109.9 | 99.0 | 2.9 | 2032.1 / 2031.8 | 1933.9 |
+| GCC 16 + private libstdc++ 16, native mapper | 3667.5 | 3477.6 | 406.9 | 386.4 | 3.2 | 3682.1 / 3673.9 | 3476.8 |
+
+The concurrent module runs built one shared provider per configuration.
+In the same launcher cache, switching from system libstdc++ to private
+libstdc++ took 2189.0 ms, switching to libc++ took 1935.7 ms, and restoring
+system libstdc++ reused the cached executable in 3.1 ms.
+
+### Functional validation
+
+- Clang + system libstdc++ ran the `std::println` shebang case with no
+  launcher configuration. Independent and edited scripts reused the
+  header unit and wrapper. A repeat reused the executable.
+- Clang + libc++ ran `std::println` and `std.compat` with the installed
+  manifest. ELF inspection and `ldd` identified the LLVM distribution's
+  libc++, libc++abi, and libunwind.
+- Clang + private libstdc++ ran `helloworld.cpp` with the installed relative
+  manifest and the explicit GCC selector among the compiler flags.
+  `readelf` showed a RUNPATH to the private directory. With
+  `LD_LIBRARY_PATH` unset, `ldd` resolved both `libstdc++.so.6` and
+  `libgcc_s.so.1` there. The integration test builds independent fixtures
+  for absolute and relative manifest paths.
+- GCC 16 + private libstdc++ built and shared a native CMI through the
+  module mapper for a `std::puts` script and the vector workload. Separate
+  driver probes compiled and ran an interface and consumer with both
+  `-fmodules` and `-fmodules-ts` using `-fmodule-mapper`. The convenience
+  option `--compile-std-module` also ran a `std::puts` consumer. The
+  snapshot's `std::println` consumer emitted `.base64`, which the host
+  GNU assembler 2.42 rejected.
+- Default header-based scripts compiled and ran with system Clang 18,
+  19, and 20 and system GCC 13.
+
+To run the private-prefix fixtures, pass the paths for your installation
+to CTest.
+
+```sh
+CXX_EXECUTE_TEST_CLANG=/path/to/clang++ \\
+CXX_EXECUTE_TEST_GCC_ROOT=/path/to/private/gcc/usr \\
+  ctest --test-dir build --output-on-failure -R std_toolchain_integration
+```

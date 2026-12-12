@@ -167,68 +167,205 @@ void run_graph(const std::vector<std::vector<std::size_t>> &after,
     }
 }
 
+namespace {
+struct GccLibraryLayout {
+    fs::path prefix;
+    std::vector<fs::path> headers; // paths relative to prefix
+};
+
+GccLibraryLayout gcc_library_layout(const Compiler &compiler) {
+    const auto installation = compiler.gcc_installation.lexically_normal();
+    const auto triple = installation.parent_path();
+    const auto gcc = triple.parent_path();
+    const auto lib = gcc.parent_path();
+    if (compiler.standard_library != "libstdc++" ||
+        !installation.is_absolute() || gcc.filename() != "gcc" ||
+        (lib.filename() != "lib" && lib.filename() != "lib64")) {
+        return {};
+    }
+    GccLibraryLayout layout{lib.parent_path(), {}};
+    const auto version = installation.filename();
+    for (const auto &path :
+         {fs::path("include/c++") / version,
+          fs::path("include") / triple.filename() / "c++" / version}) {
+        if (std::ranges::any_of(compiler.include_roots, [&](const auto &root) {
+                std::error_code ec;
+                const auto expected = layout.prefix / path;
+                return fs::path(root).lexically_normal() == expected ||
+                       (fs::equivalent(root, expected, ec) && !ec);
+            })) {
+            layout.headers.push_back(path);
+        }
+    }
+    return layout;
+}
+
+BuildUnit official_std_unit(const Compiler &compiler, const fs::path &source,
+                            const std::string &name, std::string where,
+                            const Strings &flags = {}) {
+    BuildUnit unit;
+    unit.source = source;
+    unit.display = source.string();
+    unit.stamp = inspect_file(unit.display, &unit.text).stat;
+    unit.std_module = true;
+    unit.external = true;
+    unit.origin = ProviderOrigin::Toolchain;
+    unit.where = std::move(where);
+    unit.provides = {name};
+    unit.expected = name;
+    if (name == "std.compat") {
+        unit.imports = {"std"};
+    }
+    if (compiler.family == "clang") {
+        unit.extra_flags = {"-Wno-reserved-module-identifier"};
+    }
+    append(unit.extra_flags, flags);
+    return unit;
+}
+} // namespace
+
 std::vector<BuildUnit> standard_library_modules(const Compiler &compiler,
                                                 std::string &why) {
     std::vector<BuildUnit> out;
     why.clear();
-    if (compiler.family != "clang") {
-        why = "GCC 14 and its libstdc++ install no standard library module "
-              "sources this launcher can use (only Clang's module manifest "
-              "is read)";
+    const fs::path manifest = compiler.std_module_manifest;
+    const auto layout = gcc_library_layout(compiler);
+    if (manifest.empty() || manifest == "<NOT PRESENT>") {
+        // GCC installs these interfaces inside the matching C++ include
+        // tree. A source from some other include search path is ineligible.
+        for (const auto &headers : layout.headers) {
+            const auto root = layout.prefix / headers;
+            std::error_code ec;
+            const auto real_root = fs::canonical(root, ec);
+            if (ec || !within(real_root, fs::canonical(layout.prefix))) {
+                continue;
+            }
+            for (const auto *name : {"std", "std.compat"}) {
+                const auto source = root / "bits" / (std::string(name) + ".cc");
+                if (!fs::is_regular_file(source, ec)) {
+                    continue;
+                }
+                const auto real_source = fs::canonical(source, ec);
+                if (ec || !within(real_source, real_root) ||
+                    !trusted_toolchain_file(source) ||
+                    !trusted_toolchain_file(real_source)) {
+                    throw Error(
+                        "untrusted installed standard library source: " +
+                            source.string(),
+                        2);
+                }
+                out.push_back(official_std_unit(compiler, source, name,
+                                                "installed libstdc++ source"));
+            }
+            if (!out.empty()) {
+                return out;
+            }
+        }
+        why = "the driver reported no standard library manifest and no "
+              "official source was found in the selected headers";
         return out;
     }
-    // Asked once, with the toolchain's identity and these flags.
-    const auto &manifest = compiler.std_module_manifest;
-    if (manifest.empty() || manifest.front() != '/') {
-        why = manifest.empty()
-                  ? "this Clang does not support "
-                    "-print-library-module-manifest-path (Clang 19+)"
-                  : "the standard library these flags select has no module "
-                    "manifest (not installed: " +
-                        manifest + ")";
-        return out;
+    const auto manifest_name = manifest.string();
+    std::error_code ec;
+    const auto real_manifest = fs::canonical(manifest, ec);
+    if (!manifest.is_absolute() || ec || !trusted_toolchain_file(manifest) ||
+        !trusted_toolchain_file(real_manifest)) {
+        throw Error(manifest_name + " is not a trusted toolchain manifest", 2);
     }
-    if (!trusted_toolchain_file(manifest)) {
-        why = manifest + " is not a trusted toolchain file (owned by root or "
-                         "you, not writable by others)";
-        return out;
+
+    // A Debian-layout manifest in the driver's GCC directory may retain
+    // packaged /usr paths under that version's C++ header roots.
+    fs::path prefix, real_prefix;
+    if (!layout.prefix.empty() &&
+        manifest.filename() == "libstdc++.modules.json" &&
+        fs::equivalent(manifest.parent_path(), compiler.gcc_installation, ec) &&
+        !ec) {
+        prefix = layout.prefix;
+        real_prefix = fs::canonical(prefix);
+        if (!within(real_manifest, real_prefix)) {
+            throw Error(manifest_name + " resolves outside its GCC prefix " +
+                            prefix.string(),
+                        2);
+        }
     }
-    // The generic manifest reader (third-party manifests use it too); the
-    // standard library's files must also be trusted toolchain files.
-    const auto document = read_module_manifest(manifest);
+    auto resolve = [&](const fs::path &base, const std::string &value,
+                       bool source) -> fs::path {
+        if (value.empty()) {
+            throw Error("empty manifest path");
+        }
+        const fs::path original(value);
+        auto candidate = cxx::absolute(base / original);
+        fs::path header_root;
+        if (!prefix.empty()) {
+            for (const auto &suffix : layout.headers) {
+                const auto installed = prefix / suffix;
+                const auto packaged = fs::path("/usr") / suffix;
+                if (original.is_absolute() &&
+                    within(original.lexically_normal(), packaged)) {
+                    candidate = installed /
+                                original.lexically_normal().lexically_relative(
+                                    packaged);
+                }
+                std::error_code ec;
+                const auto real_headers = fs::weakly_canonical(installed, ec);
+                if (within(candidate, installed) ||
+                    (!original.is_absolute() && !ec &&
+                     within(candidate, real_headers))) {
+                    header_root = installed;
+                    break;
+                }
+            }
+        }
+        std::error_code error;
+        const auto real = fs::canonical(candidate, error);
+        bool valid = !error;
+        if (valid && source) {
+            valid = trusted_toolchain_file(candidate) &&
+                    trusted_toolchain_file(real);
+        }
+        if (valid && !source) {
+            valid = fs::is_directory(real);
+        }
+        if (valid && !prefix.empty()) {
+            const auto root = fs::weakly_canonical(header_root, error);
+            valid = !header_root.empty() && !error && within(real, root) &&
+                    within(root, real_prefix);
+        } else if (valid && compiler.standard_library == "libstdc++") {
+            // A layout we cannot relocate must still refer to this driver's
+            // C++ headers, rather than another GCC installation.
+            valid =
+                std::ranges::any_of(compiler.include_roots, [&](const auto &p) {
+                    const fs::path root(p);
+                    if (std::ranges::find(root, "c++") == root.end() ||
+                        root == root.root_path()) {
+                        return false;
+                    }
+                    std::error_code root_error;
+                    const auto resolved = fs::canonical(root, root_error);
+                    return !root_error && within(real, resolved);
+                });
+        }
+        if (!valid) {
+            throw Error("cannot resolve trusted manifest path " + value +
+                        " (identified prefix: " +
+                        (prefix.empty() ? "<none>" : prefix.string()) +
+                        ", local candidate: " + candidate.string() + ")");
+        }
+        return candidate;
+    };
+    const auto document = read_module_manifest(manifest, resolve);
+    if (!document.problems.empty()) {
+        throw Error(manifest_name + ": " + document.problems.front(), 2);
+    }
     if (document.modules.empty()) {
-        why = manifest + " lists no modules";
-        return out;
+        throw Error(manifest_name + " lists no modules", 2);
     }
     for (const auto &m : document.modules) {
-        if (!m.interface) {
-            continue;
+        if (m.interface) {
+            out.push_back(official_std_unit(
+                compiler, m.source, m.logical_name,
+                "standard library manifest " + manifest_name, m.flags));
         }
-        BuildUnit unit;
-        unit.source = m.source;
-        if (!trusted_toolchain_file(unit.source)) {
-            why += (why.empty() ? "" : "; ") + m.logical_name + ": " +
-                   unit.source.string() +
-                   " is missing or not a trusted toolchain file";
-            continue;
-        }
-        unit.display = unit.source.string();
-        unit.text = read_file(unit.source);
-        unit.stamp = file_stat(unit.source);
-        unit.std_module = true;
-        unit.external = true;
-        unit.origin = ProviderOrigin::Toolchain;
-        unit.where = "standard library manifest " + manifest;
-        unit.provides = {m.logical_name};
-        unit.expected = m.logical_name;
-        if (m.logical_name == "std.compat") {
-            unit.imports = {"std"};
-        }
-        // libc++'s module sources use reserved module names and include
-        // their own headers.
-        unit.extra_flags = {"-Wno-reserved-module-identifier"};
-        append(unit.extra_flags, m.flags);
-        out.push_back(std::move(unit));
     }
     return out;
 }
@@ -471,12 +608,12 @@ Strings unit_dependencies(const fs::path &depfile, bool gcc_modules) {
 // Options that change what the driver links (the rest of the compilation
 // flags are meaningless, and some warned about, for objects).
 bool link_relevant(const std::string &f) {
-    return f.starts_with("-stdlib=") || f == "-pthread" ||
-           f.starts_with("-fsanitize=") || f.starts_with("-fno-sanitize=") ||
-           f.starts_with("-fopenmp") || f == "-static" ||
-           f.starts_with("-static-") || f == "-pie" || f == "-no-pie" ||
-           f.starts_with("-fuse-ld=") || f.starts_with("--sysroot=") ||
-           (f.starts_with("-m") && f != "-m");
+    return f.starts_with("-stdlib=") || gcc_selection_flag(f) ||
+           f == "-pthread" || f.starts_with("-fsanitize=") ||
+           f.starts_with("-fno-sanitize=") || f.starts_with("-fopenmp") ||
+           f == "-static" || f.starts_with("-static-") || f == "-pie" ||
+           f == "-no-pie" || f.starts_with("-fuse-ld=") ||
+           f.starts_with("--sysroot=") || (f.starts_with("-m") && f != "-m");
 }
 } // namespace
 
@@ -485,6 +622,8 @@ struct ProgramBuilder::State {
     fs::path object; // what the link reads
     fs::path bmi;    // what importers read
     std::string bmi_digest;
+    fs::path header_unit;
+    std::string header_unit_digest;
     Manifest inputs;
     CompileCommand command;
 };
@@ -528,11 +667,119 @@ Strings ProgramBuilder::module_flags(const BuildUnit &unit) {
     // reduced form omits what importers do not need (implementation-only
     // changes then often leave it identical).
     Strings flags{"-Xclang", "-fno-pch-timestamp"};
-    if (*reduced_bmi_) {
+    if (*reduced_bmi_ && !unit.generated_std) {
         flags.push_back("-fmodules-reduced-bmi");
     }
     return flags;
 }
+
+namespace {
+struct StdHeaderUnit {
+    fs::path path;
+    std::string digest;
+    Manifest inputs;
+    std::optional<ArtifactLease> lease;
+};
+
+StdHeaderUnit build_std_header_unit(const Compiler &compiler,
+                                    const Strings &base_flags,
+                                    const fs::path &dir, const Cache &cache,
+                                    ArtifactStore &store, bool rebuild,
+                                    bool strict, ValidationPolicy validation,
+                                    Log &log, std::stop_token stop) {
+    Strings flags = base_flags;
+    append(flags, {"-Xclang", "-fno-pch-timestamp", "-xc++-system-header",
+                   "--precompile"});
+    const auto identity = artifact_identity(
+        ArtifactKind::HeaderUnit, compiler.identity, flags, "bits/stdc++.h");
+    auto reuse = [&]() -> std::optional<StdHeaderUnit> {
+        if (!compiler.cacheable || rebuild) {
+            return std::nullopt;
+        }
+        auto lease = store.acquire(ArtifactKind::HeaderUnit, compiler.identity,
+                                   identity, {1, 1}, validation);
+        if (!lease) {
+            return std::nullopt;
+        }
+        const auto &artifact = lease->artifact;
+        const auto *record = artifact.inputs.find_file(artifact.path.string());
+        if (record == nullptr) {
+            return std::nullopt;
+        }
+        log.message("Header unit: cache HIT bits/stdc++.h");
+        return StdHeaderUnit{artifact.path, hex(record->digest),
+                             artifact.inputs, std::move(lease)};
+    };
+    if (auto hit = reuse()) {
+        return std::move(*hit);
+    }
+    Lock lock(cache.lock_path("build-" + identity));
+    if (auto hit = reuse()) {
+        return std::move(*hit);
+    }
+
+    log.message("Header unit: cache MISS bits/stdc++.h");
+    auto roots = compiler.include_roots;
+    if (!roots.empty() && compiler.compile_flags.size() > 1 &&
+        compiler.compile_flags.front() == "-iquote" &&
+        roots.front() == compiler.compile_flags[1]) {
+        roots.erase(roots.begin());
+    }
+    IncludeLookups lookups(roots, cache.root, false);
+    lookups.add_forced(flags);
+    Manifest inputs;
+    if (strict && compiler.cacheable) {
+        lookups.observe_search(inputs);
+    }
+    const auto window = InputWindow::open();
+    const auto output = dir / "bits.pcm";
+    const auto depfile = dir / "bits.d";
+    CompilerInvocation command{
+        compiler.command,
+        flags,
+        {"bits/stdc++.h"},
+        DependencyScanner::compile_arguments(depfile, "std_header_unit"),
+        {},
+        output};
+    auto result = process(ProcessSpec{command.arguments(), dir, true}, stop);
+    if (result.code != 0 || !safe_file(output)) {
+        throw BuildFailure(
+            "experimental std provider could not build <bits/stdc++.h> with " +
+                compiler.command.front() + " and libstdc++",
+            result.code == 0 ? 1 : result.code, result.output);
+    }
+    PreprocessingHazards hazards;
+    for (const auto &file : DependencyScanner::read(depfile)) {
+        std::string contents;
+        inputs.add_file(file, &contents);
+        lookups.add_file(file, contents);
+        hazards.add(contents, system_header(compiler, file), file);
+    }
+    if (strict && compiler.cacheable) {
+        lookups.record(inputs, window);
+    }
+    if (auto changed = inputs.changed_in(window, cache.root, false);
+        !changed.empty()) {
+        throw Error("header unit input changed during compilation: " + changed);
+    }
+    const auto digest = file_hash(output);
+    if (!compiler.cacheable || hazards.found()) {
+        return {output, digest, std::move(inputs), std::nullopt};
+    }
+    Artifact artifact;
+    artifact.kind = ArtifactKind::HeaderUnit;
+    artifact.identity = identity;
+    artifact.toolchain = compiler.identity;
+    artifact.flags = std::move(flags);
+    artifact.inputs = std::move(inputs);
+    artifact.validation = validation;
+    auto lease = store.publish(artifact, [&](const fs::path &destination) {
+        fs::copy_file(output, destination);
+    });
+    return {lease.artifact.path, digest, lease.artifact.inputs,
+            std::move(lease)};
+}
+} // namespace
 
 LinkedProgram
 ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
@@ -603,6 +850,14 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
     auto build_unit = [&](std::size_t i, std::stop_token stop) {
         check_interrupted();
         const auto &unit = units[i];
+        auto validate_std_source = [&] {
+            if (unit.std_module && !unit.generated_std &&
+                file_stat(unit.source) != unit.stamp) {
+                throw Error("standard library module source changed: " +
+                            unit.display);
+            }
+        };
+        validate_std_source();
         auto &state = states[i];
         // The standard library's modules serve every project: always in
         // the user cache.
@@ -613,7 +868,14 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
 
         // The script, and any unit starting with "#!", compile from a copy
         // naming the original (#line) without that line.
-        if (unit.main || unit.text.starts_with("#!")) {
+        if (unit.generated_std) {
+            state.input = unit.source;
+            Lock source_lock(cache_.lock_path(unit.source.filename().string()));
+            if (!safe_file(state.input) ||
+                read_file(state.input) != unit.text) {
+                atomic_write(state.input, unit.text);
+            }
+        } else if (unit.main || unit.text.starts_with("#!")) {
             state.input = dir / unit.source.filename();
             write_file(state.input, effective_source(unit.text, unit.display));
         } else {
@@ -622,13 +884,35 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         const bool interface = !unit.provides.empty();
         const std::string language = interface && clang ? "c++-module" : "c++";
         Strings flags = unit_flags(unit);
+        std::optional<StdHeaderUnit> header;
+        if (unit.generated_std) {
+            header = build_std_header_unit(toolchain, flags, dir, cache_, store,
+                                           options_.rebuild, strict, validation,
+                                           log_, stop);
+            state.header_unit = header->path;
+            state.header_unit_digest = header->digest;
+            if (header->lease) {
+                std::lock_guard lock(leases_mutex);
+                leases_.push_back(std::move(*header->lease));
+            }
+        }
         append(flags, module_flags(unit));
         append(flags, {"-x", language});
 
         Strings requires_modules;
-        Strings maps;
+        Strings maps, header_arguments;
+        auto add_header = [&](const State &producer) {
+            if (!producer.header_unit.empty()) {
+                requires_modules.push_back("bits/stdc++.h=" +
+                                           producer.header_unit_digest);
+                header_arguments.push_back("-fmodule-file=" +
+                                           producer.header_unit.string());
+            }
+        };
+        add_header(state);
         for (const auto &name : needed[i]) {
             const auto &p = states[provider.at(name)];
+            add_header(p);
             requires_modules.push_back(name + "=" + p.bmi_digest);
             maps.push_back(name + "=" + p.bmi.string());
         }
@@ -653,7 +937,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
                               flags, input_key, requires_modules);
 
         // Arguments that name module interfaces of this build.
-        Strings module_arguments;
+        Strings module_arguments = header_arguments;
         fs::path mapper;
         if (clang) {
             for (const auto &m : maps) {
@@ -695,7 +979,8 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         };
 
         auto reuse = [&]() -> bool {
-            if (!compiler_.cacheable || options_.rebuild) {
+            if (!compiler_.cacheable || options_.rebuild ||
+                (header && !header->lease)) {
                 return false;
             }
             auto object =
@@ -764,8 +1049,22 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         }
 
         Manifest manifest;
+        if (header) {
+            for (const auto &file : header->inputs.files()) {
+                if (!within(file.path, cache_.root)) {
+                    manifest.add_record(file);
+                }
+            }
+            for (const auto &directory : header->inputs.dirs()) {
+                manifest.add_record(directory);
+            }
+        }
         bool cacheable = compiler_.cacheable;
         std::string reason;
+        if (header && !header->lease) {
+            cacheable = false;
+            reason = "header unit cannot be reused";
+        }
         // Search directories are observed before compiling (one created
         // meanwhile is not mistaken for one the compiler saw); the lookups
         // made in them after, from the files it read.
@@ -803,6 +1102,11 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
             {},
             object_out};
         append(invocation.flags, module_arguments);
+        if (!clang && options_.modules) {
+            // Module relationships are already in the build graph. The
+            // depfile needs only file inputs, across GCC rule formats.
+            invocation.dependencies.push_back("-Mno-modules");
+        }
         if (options_.time_trace) {
             append(invocation.flags,
                    time_trace_arguments(compiler_, cache_, options_.script,
@@ -829,6 +1133,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
             return process(spec, stop);
         };
         auto result = compile(fixed_epoch);
+        validate_std_source();
         if (result.code != 0) {
             throw BuildFailure("compilation failed: " + unit.display,
                                result.code, result.output);
@@ -850,7 +1155,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         try {
             PreprocessingHazards hazards;
             hazards.add(unit.text, unit.external, unit.display);
-            if (state.input != unit.source) {
+            if (!unit.generated_std && state.input != unit.source) {
                 manifest.add_file(unit.source);
             }
             lookups.add_source(unit.source, unit.text);
@@ -973,9 +1278,13 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
     linked.executable = temp_ / "program";
     const auto linkdeps = temp_ / "link.d";
     Strings link_flags;
-    for (const auto &f : compiler_.compile_flags) {
+    for (std::size_t i = 0; i < compiler_.compile_flags.size(); ++i) {
+        const auto &f = compiler_.compile_flags[i];
         if (link_relevant(f)) {
             link_flags.push_back(f);
+        }
+        if (compiler_flag_has_operand(f)) {
+            ++i;
         }
     }
     CompilerInvocation invocation{compiler_.command, link_flags,       {}, {},
@@ -984,6 +1293,7 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         invocation.inputs.push_back(s.object.string());
     }
     append(invocation.link, options_.flags.libs);
+    extract_gcc_selection(invocation.link);
     append(invocation.link, runtime_library_flags(compiler_));
     if (compiler_.link_dependencies()) {
         append(invocation.link, DependencyScanner::link_arguments(linkdeps));

@@ -622,11 +622,11 @@ struct Compiler {
     std::string family, identity;
     Manifest toolchain;
     Strings include_roots, library_roots;
-    // What `-print-library-module-manifest-path` printed with the compile
-    // flags, so for the standard library they select (Clang 19+: e.g.
-    // libc++.modules.json, or "<NOT PRESENT>"); empty when the driver lacks
-    // the option.
+    // Manifest query result from the selected driver and compile flags.
+    // Clang can report "<NOT PRESENT>"; GCC's unresolved basename is omitted.
     std::string std_module_manifest;
+    fs::path gcc_installation, runtime_library;
+    std::string standard_library;
     CompilerCapabilities capabilities;
     bool cacheable = true;
     std::string bypass_reason;
@@ -645,12 +645,13 @@ struct Compiler {
 Compiler discover(const Options &options, Cache &cache, Log &log,
                   const ExecutionPolicy &policy = {});
 std::string environment_identity();
+bool gcc_selection_flag(std::string_view flag);
+bool compiler_flag_has_operand(std::string_view flag);
+Strings extract_gcc_selection(Strings &flags);
 void classify_flags(Compiler &compiler, const Options &options);
 bool system_header(const Compiler &compiler, const fs::path &path);
-// Link flags that make the program load the C++ standard library it was
-// linked with: a toolchain's own libc++ (beside its module manifest)
-// outside the loader's default directories gets an rpath; a system one
-// nothing. Otherwise the loader finds an older system libc++ first.
+// Link flags that find the selected private C++ runtime under the loader's
+// normal search rules.
 Strings runtime_library_flags(const Compiler &compiler);
 // Discovers the files a compilation and a link read. This implementation
 // costs no extra process: the compiler and the linker write dependency files

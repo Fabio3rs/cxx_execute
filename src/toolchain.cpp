@@ -1,3 +1,4 @@
+#include "build.hpp"
 #include "internal.hpp"
 #include <algorithm>
 #include <array>
@@ -52,13 +53,30 @@ bool relative_context(const Options &o, const Strings &compile_flags) {
     auto relative = [](std::string_view path) {
         return path.empty() || path.front() != '/';
     };
-    constexpr std::array<std::string_view, 11> separate = {
-        "-I",       "-iquote",  "-isystem",  "-idirafter",
-        "-include", "-imacros", "-isysroot", "--sysroot",
-        "-B",       "-L",       "-T"};
-    constexpr std::array<std::string_view, 9> joined = {
-        "-iquote", "-isystem", "-idirafter", "-isysroot", "--sysroot=",
-        "-I",      "-B",       "-L",         "-T"};
+    constexpr std::array<std::string_view, 13> separate = {"-I",
+                                                           "-iquote",
+                                                           "-isystem",
+                                                           "-idirafter",
+                                                           "-include",
+                                                           "-imacros",
+                                                           "-isysroot",
+                                                           "--sysroot",
+                                                           "-B",
+                                                           "-L",
+                                                           "-T",
+                                                           "--gcc-install-dir",
+                                                           "--gcc-toolchain"};
+    constexpr std::array<std::string_view, 11> joined = {"-iquote",
+                                                         "-isystem",
+                                                         "-idirafter",
+                                                         "-isysroot",
+                                                         "--sysroot=",
+                                                         "-I",
+                                                         "-B",
+                                                         "-L",
+                                                         "-T",
+                                                         "--gcc-install-dir=",
+                                                         "--gcc-toolchain="};
     auto check = [&](const Strings &flags) {
         for (std::size_t i = 0; i < flags.size(); ++i) {
             const std::string_view f = flags[i];
@@ -294,17 +312,23 @@ enum Probe : std::size_t {
     SearchPaths,
     SearchDirs,
     LinkProbe,
+    ClangModule,   // an interface precompiled (Clang)
+    GccModule,     // an interface compiled through a module mapper (GCC)
+    ModulesDriver, // -fmodules-driver accepted (Clang)
+    ReducedBmi,    // -fmodules-reduced-bmi accepted (Clang)
+    LibraryMacros,
+    LibraryModules,
+    GccLibraryModules,
+    Libstdcxx,
+    Libcxx,
+    Libgcc,
+    CrtBegin,
     FlagDependentCount,
     Version = FlagDependentCount,
     Target,
     Specs,
     ClangConfig,
     PchContentValidation,
-    LibraryModules,
-    ClangModule,   // an interface precompiled (Clang)
-    GccModule,     // an interface compiled through a module mapper (GCC)
-    ModulesDriver, // -fmodules-driver accepted (Clang)
-    ReducedBmi,    // -fmodules-reduced-bmi accepted (Clang)
     ProbeCount
 };
 
@@ -348,9 +372,8 @@ void probe_module_capabilities(Compiler &c, bool clang_module, bool gcc_module,
     const auto set = [](bool available) {
         return available ? Capability::Available : Capability::Unavailable;
     };
-    caps.std_library_manifest =
-        set(c.family == "clang" && c.std_module_manifest.starts_with('/') &&
-            fs::is_regular_file(c.std_module_manifest));
+    caps.std_library_manifest = set(c.std_module_manifest.starts_with('/') &&
+                                    fs::is_regular_file(c.std_module_manifest));
     caps.modules_driver = set(c.family == "clang" && driver);
     caps.reduced_bmi = set(c.family == "clang" && reduced);
     caps.module_mapper = set(c.family == "gcc" && gcc_module);
@@ -410,11 +433,15 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     append(c.command, o.compiler_args);
     c.compile_flags = {"-std=" + o.standard, "-O" + o.optimization};
     append(c.compile_flags, o.flags.ordered);
+    Strings linking = o.flags.ld;
+    append(linking, o.flags.libs);
+    auto compile_selection = extract_gcc_selection(c.compile_flags);
+    auto link_selection = extract_gcc_selection(linking);
+    append(c.compile_flags, compile_selection);
+    append(c.compile_flags, link_selection);
 
     // Some conventional link/library arguments also affect preprocessing or
     // code generation. Match their effective state when constructing the PCH.
-    Strings linking = o.flags.ld;
-    append(linking, o.flags.libs);
     for (const auto &flag : linking) {
         if (flag == "-pthread" || flag.starts_with("-fopenmp") ||
             flag.starts_with("-fsanitize=") ||
@@ -446,7 +473,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             bool refreshed = false;
             // Metadata from before the module capabilities existed is
             // discovered again (their probes never ran).
-            if (m.extra.size() == 7 &&
+            if (m.extra.size() == 10 &&
                 CompilerCapabilities::decode(m.extra[5])
                         .explicit_module_mapping != Capability::Unknown &&
                 m.valid(reason, refreshed, policy)) {
@@ -457,6 +484,9 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
                 c.compile_flags = unpack(m.extra[4]);
                 c.capabilities = CompilerCapabilities::decode(m.extra[5]);
                 c.std_module_manifest = m.extra[6];
+                c.gcc_installation = m.extra[7];
+                c.runtime_library = m.extra[8];
+                c.standard_library = m.extra[9];
                 if (refreshed) {
                     atomic_write(meta, m.serialize());
                 }
@@ -479,6 +509,8 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     private_dir(scratch);
     const auto probe_source = temp.path / "probe.cpp";
     write_file(probe_source, "int main() { return 0; }\n");
+    const auto library_source = temp.path / "library.cpp";
+    write_file(library_source, "#include <cstddef>\n");
     const auto probe_linkdeps = temp.path / "link.d";
 
     // Every probe of the toolchain is independent of the others, so all run
@@ -500,8 +532,18 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         }
         specs[SearchPaths] = spec({"-E", "-v", "-x", "c++", "/dev/null"}, true);
         specs[SearchDirs] = spec({"-print-search-dirs"}, true);
+        specs[LibraryModules] =
+            spec({"-print-library-module-manifest-path"}, true);
+        specs[GccLibraryModules] =
+            spec({"-print-file-name=libstdc++.modules.json"}, true);
+        specs[LibraryMacros] =
+            spec({"-dM", "-E", library_source.string()}, true);
+        specs[Libstdcxx] = spec({"-print-file-name=libstdc++.so"}, true);
+        specs[Libcxx] = spec({"-print-file-name=libc++.so"}, true);
+        specs[Libgcc] = spec({"-print-file-name=libgcc_s.so"}, true);
+        specs[CrtBegin] = spec({"-print-file-name=crtbeginS.o"}, true);
         Strings link{probe_source.string()};
-        append(link, o.flags.ld);
+        append(link, linking);
         append(link,
                {"-Xlinker", "--dependency-file=" + probe_linkdeps.string(),
                 "-o", (temp.path / "probe").string()});
@@ -564,10 +606,6 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         });
     }
 
-    // Where the standard library selected by these flags (-stdlib, or the
-    // driver's default) installed its module sources (import std); read
-    // only by Clang, but the family is not known yet.
-    specs[LibraryModules] = spec({"-print-library-module-manifest-path"}, true);
     specs[PchContentValidation] =
         spec({"-fpch-validate-input-files-content", "-fsyntax-only", "-x",
               "c++", "/dev/null"},
@@ -583,22 +621,26 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     const auto probe_modules = temp.path / "prebuilt";
     private_dir(probe_modules);
     const auto probe_pcm = probe_modules / "cxx_execute_probe.pcm";
-    specs[ClangModule] = spec({"-x", "c++-module", probe_module.string(),
-                               "--precompile", "-o", probe_pcm.string()},
-                              true);
     const auto probe_mapper = temp.path / "probe.map";
     write_file(probe_mapper, "cxx_execute_probe " +
                                  (temp.path / "probe.gcm").string() + "\n");
-    specs[GccModule] =
-        spec({"-fmodules-ts", "-fmodule-mapper=" + probe_mapper.string(), "-x",
-              "c++", "-c", probe_module.string(), "-o",
-              (temp.path / "probe-module.o").string()},
-             true);
-    specs[ModulesDriver] = spec(
-        {"-fmodules-driver", "-fsyntax-only", "-x", "c++", "/dev/null"}, true);
-    specs[ReducedBmi] = spec({"-fmodules-reduced-bmi", "-E", "-x", "c++",
-                              "/dev/null", "-o", "/dev/null"},
-                             true);
+    auto set_module_probes = [&] {
+        specs[ClangModule] = spec({"-x", "c++-module", probe_module.string(),
+                                   "--precompile", "-o", probe_pcm.string()},
+                                  true);
+        specs[GccModule] =
+            spec({"-fmodules-ts", "-fmodule-mapper=" + probe_mapper.string(),
+                  "-x", "c++", "-c", probe_module.string(), "-o",
+                  (temp.path / "probe-module.o").string()},
+                 true);
+        specs[ModulesDriver] = spec(
+            {"-fmodules-driver", "-fsyntax-only", "-x", "c++", "/dev/null"},
+            true);
+        specs[ReducedBmi] = spec({"-fmodules-reduced-bmi", "-E", "-x", "c++",
+                                  "/dev/null", "-o", "/dev/null"},
+                                 true);
+    };
+    set_module_probes();
 
     auto begin = Clock::now();
     auto results = run_processes(specs, policy.max_subprocesses);
@@ -611,6 +653,7 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         for (const auto *standard : {"c++2b", "c++20"}) {
             c.compile_flags[standard_flag] = "-std=" + std::string(standard);
             set_flag_dependent();
+            set_module_probes();
             auto macros = process(specs[Macros]);
             if (macros.code != 0) {
                 continue;
@@ -643,12 +686,99 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     }
 
     Strings files;
-    if (c.family == "clang" && results[LibraryModules].code == 0) {
-        c.std_module_manifest = trim(results[LibraryModules].output);
-        // A change of the manifest is a change of the toolchain.
-        if (c.std_module_manifest.starts_with('/') &&
-            fs::is_regular_file(c.std_module_manifest)) {
-            files.push_back(c.std_module_manifest);
+    const auto &library_macros = results[LibraryMacros];
+    if (library_macros.code == 0) {
+        if (library_macros.output.contains("#define _LIBCPP_VERSION ")) {
+            c.standard_library = "libc++";
+        } else if (library_macros.output.contains("#define __GLIBCXX__ ")) {
+            c.standard_library = "libstdc++";
+        }
+    }
+    auto driver_file = [&](Probe probe) -> fs::path {
+        fs::path path = trim(results[probe].output);
+        std::error_code ec;
+        if (results[probe].code != 0 || !path.is_absolute() ||
+            !fs::is_regular_file(path, ec)) {
+            return {};
+        }
+        files.push_back(path.string());
+        return path;
+    };
+    if (!c.standard_library.empty()) {
+        const auto driver_library =
+            driver_file(c.standard_library == "libc++" ? Libcxx : Libstdcxx);
+        auto library = driver_library;
+        const auto library_name = c.standard_library + ".so";
+        if (results[LinkProbe].code == 0 &&
+            fs::is_regular_file(probe_linkdeps)) {
+            try {
+                for (const auto &input :
+                     DependencyScanner::read(probe_linkdeps)) {
+                    auto file = scratch / input;
+                    auto name = file.filename().string();
+                    if ((name == library_name ||
+                         name.starts_with(library_name + ".") ||
+                         name.starts_with("libgcc") ||
+                         name.starts_with("crt") ||
+                         name.starts_with("libc++abi.so") ||
+                         name.starts_with("libunwind.so")) &&
+                        fs::is_regular_file(file)) {
+                        files.push_back(file.string());
+                        if (name == library_name) {
+                            library = file;
+                        }
+                    }
+                }
+            } catch (const Error &e) {
+                log.message("Toolchain link dependencies: " +
+                            std::string(e.what()));
+            }
+        }
+        if (c.standard_library == "libstdc++" && !driver_library.empty() &&
+            library != driver_library &&
+            (!compile_selection.empty() || !link_selection.empty()) &&
+            !fs::equivalent(driver_library, library)) {
+            throw Error("selected GCC uses " + driver_library.string() +
+                        ", but the linker selects " + library.string() +
+                        "; check the library search flags");
+        }
+        if (!library.empty()) {
+            const auto soname = c.standard_library == "libc++"
+                                    ? "libc++.so.1"
+                                    : "libstdc++.so.6";
+            std::error_code ec;
+            const auto resolved = fs::canonical(library, ec);
+            if (!ec) {
+                const auto runtime = resolved.parent_path() / soname;
+                c.toolchain.add_directory(runtime.parent_path());
+                if (fs::is_regular_file(runtime, ec)) {
+                    c.runtime_library = runtime;
+                    files.push_back(runtime.string());
+                    for (const auto *dependency :
+                         {"libgcc_s.so.1", "libc++abi.so.1",
+                          "libunwind.so.1"}) {
+                        const auto sibling = runtime.parent_path() / dependency;
+                        if (fs::is_regular_file(sibling, ec)) {
+                            files.push_back(sibling.string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    driver_file(Libgcc);
+    driver_file(CrtBegin);
+    const auto &module_probe =
+        results[c.family == "clang" ? LibraryModules : GccLibraryModules];
+    if (module_probe.code == 0) {
+        auto path = trim(module_probe.output);
+        if (path.starts_with('/')) {
+            c.std_module_manifest = cxx::absolute(path).string();
+            if (fs::is_regular_file(c.std_module_manifest)) {
+                files.push_back(c.std_module_manifest);
+            }
+        } else if (c.family == "clang") {
+            c.std_module_manifest = path;
         }
     }
     if (c.family == "gcc") {
@@ -725,6 +855,12 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
     // created later joins its search (they are observed absent).
     Strings absent;
     while (std::getline(lines, line)) {
+        constexpr std::string_view selected = "Selected GCC installation: ";
+        if (line.starts_with(selected)) {
+            c.gcc_installation =
+                cxx::absolute(trim(line.substr(selected.size())));
+            c.toolchain.add_directory(c.gcc_installation);
+        }
         constexpr std::string_view ignoring =
             "ignoring nonexistent directory \"";
         if (auto at = line.find(ignoring); at != std::string::npos) {
@@ -804,7 +940,14 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             c.library_roots = paths(line.substr(12));
         }
         if (line.starts_with("install: ")) {
-            c.toolchain.add_directory(trim(line.substr(9)));
+            auto installation = trim(line.substr(9));
+            c.toolchain.add_directory(installation);
+            if (c.family == "gcc") {
+                c.gcc_installation = cxx::absolute(installation);
+                if (c.gcc_installation.filename().empty()) {
+                    c.gcc_installation = c.gcc_installation.parent_path();
+                }
+            }
         }
     }
     if (c.family == "clang" && !c.std_module_manifest.empty() &&
@@ -828,6 +971,16 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         }
     }
 
+    // Record trusted official sources alongside the manifest. Errors are
+    // diagnosed when an invocation actually needs the provider.
+    try {
+        std::string why;
+        for (const auto &unit : standard_library_modules(c, why)) {
+            files.push_back(unit.source.string());
+        }
+    } catch (const Error &) {
+    }
+
     // Detect newly installed GCC toolchains selected implicitly by Clang.
     for (const auto *p :
          {"/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"}) {
@@ -836,6 +989,36 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
             for (const auto &entry : fs::directory_iterator(p)) {
                 if (entry.is_directory()) {
                     c.toolchain.add_directory(entry.path());
+                }
+            }
+        }
+    }
+
+    if (!c.gcc_installation.empty() && c.standard_library == "libstdc++") {
+        for (const auto &include_root : c.include_roots) {
+            const fs::path root(include_root);
+            if (root.is_absolute() &&
+                std::ranges::find(root, "c++") != root.end()) {
+                c.toolchain.add_directory(root);
+            }
+        }
+    }
+    for (const auto &flag : c.compile_flags) {
+        if (gcc_selection_flag(flag)) {
+            const fs::path path = flag.substr(flag.find('=') + 1);
+            c.toolchain.add_directory(path);
+            if (flag.starts_with("--gcc-toolchain=")) {
+                for (const auto *suffix :
+                     {"lib/gcc", "lib64/gcc", "lib/gcc-cross"}) {
+                    const auto directory = path / suffix;
+                    c.toolchain.add_directory(directory);
+                    std::error_code ec;
+                    for (fs::directory_iterator it(directory, ec), end;
+                         !ec && it != end; it.increment(ec)) {
+                        if (it->is_directory()) {
+                            c.toolchain.add_directory(it->path());
+                        }
+                    }
                 }
             }
         }
@@ -942,8 +1125,14 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
         c.bypass("linker cannot emit dependency files for these flags");
     }
 
-    Strings identities{pack(c.command), results[Version].output,
-                       results[Target].output, macros.output, environment};
+    Strings identities{pack(c.command),
+                       results[Version].output,
+                       results[Target].output,
+                       macros.output,
+                       environment,
+                       c.gcc_installation.string(),
+                       pack(c.include_roots),
+                       cwd_dependent ? fs::current_path().string() : ""};
     for (const auto &f : c.toolchain.files()) {
         if (!link_tools.contains(f.path)) {
             append(identities, {f.path, f.link, hex(f.digest)});
@@ -960,7 +1149,10 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
                          pack(c.library_roots),
                          pack(c.compile_flags),
                          c.capabilities.encode(),
-                         c.std_module_manifest};
+                         c.std_module_manifest,
+                         c.gcc_installation.string(),
+                         c.runtime_library.string(),
+                         c.standard_library};
     if (c.cacheable) {
         atomic_write(meta, c.toolchain.serialize());
     }
@@ -972,29 +1164,36 @@ Compiler discover(const Options &o, Cache &cache, Log &log,
 }
 
 Strings runtime_library_flags(const Compiler &compiler) {
+    auto library = compiler.runtime_library;
+    // Keep the manifest-based libc++ path for drivers with limited queries.
     const fs::path manifest = compiler.std_module_manifest;
-    if (!manifest.is_absolute() ||
-        manifest.filename() != "libc++.modules.json") {
-        return {};
+    if (library.empty() && manifest.is_absolute() &&
+        manifest.filename() == "libc++.modules.json") {
+        library = manifest.parent_path() / "libc++.so.1";
     }
     std::error_code ec;
-    const auto library = manifest.parent_path() / "libc++.so.1";
-    const auto real = fs::canonical(library, ec);
+    if (library.empty() || !fs::is_regular_file(library, ec)) {
+        return {};
+    }
+    const auto directory = fs::canonical(library.parent_path(), ec);
     if (ec) {
-        return {}; // static only, or not there
+        return {};
     }
     // The loader's default directories (ld.so.conf's multiarch ones too).
-    const auto dir = real.parent_path();
+    const auto &dir = directory;
     const auto parent = dir.parent_path().string();
     const auto name = dir.filename().string();
     const bool system = dir == "/lib" || dir == "/usr/lib" || dir == "/lib64" ||
-                        dir == "/usr/lib64" || dir == "/usr/local/lib" ||
+                        dir == "/usr/lib64" ||
                         ((parent == "/lib" || parent == "/usr/lib") &&
                          name.find("-linux-") != std::string::npos);
     if (system) {
         return {};
     }
-    return {"-Wl,-rpath," + fs::canonical(manifest.parent_path(), ec).string()};
+    if (directory.string().contains(',')) {
+        return {"-Xlinker", "-rpath", "-Xlinker", directory.string()};
+    }
+    return {"-Wl,-rpath," + directory.string()};
 }
 
 } // namespace cxx

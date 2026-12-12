@@ -50,7 +50,8 @@ struct BuildUnit {
     std::string text;    // contents as read
     FileStat stamp;      // metadata when read
     bool main = false;
-    bool std_module = false; // from the standard library's manifest
+    bool std_module = false;
+    bool generated_std = false; // Clang libstdc++ header-unit provider
     // Where the unit came from: given (script, sources), or found as the
     // provider of an imported module.
     ProviderOrigin origin = ProviderOrigin::Unit;

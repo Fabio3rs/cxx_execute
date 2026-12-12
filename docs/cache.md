@@ -14,7 +14,10 @@ Use `--cache=MODE` or `cache = "MODE"` in
 
 `--rebuild` forces a build. `--rebuild-pch` also regenerates the PCH.
 Installed packages and system headers can change without invalidating a
-direct hit in `source` or `exists`. The legacy config key
+direct hit in `source` or `exists`. The `source` receipt records official
+standard-library module sources and the selected manifest and runtime.
+With an explicit GCC selector, it also records the toolchain files and
+selection directories. The legacy config key
 `validate_external_dependencies = true` selects `strict` and `false`
 selects `source`. Flags, compiler/PCH selection, the working directory,
 and relevant build environment variables affect cache identity. Program
@@ -35,8 +38,8 @@ permissions cause an error.
 SHA-256 identities use length-prefixed binary serialization. The direct
 executable record associates script content and options with a published
 binary. A hit checks the local artifact's integrity, permissions, and
-symlink safety and avoids loading the external manifest or starting the
-compiler. Older cache entries may need one full lookup to create the new
+symlink safety and validates the receipt's recorded inputs. It avoids
+loading the full dependency manifest or starting the compiler. Older cache entries may need one full lookup to create the new
 record.
 
 Full validation records device, inode, size, permissions, nanosecond mtime

@@ -79,10 +79,15 @@ bool module_manifest_name(std::string_view filename) {
     return filename.size() > suffix.size() && filename.ends_with(suffix);
 }
 
-ModuleManifest read_module_manifest(const fs::path &path) {
+ModuleManifest read_module_manifest(const fs::path &path,
+                                    const ManifestPathResolver &resolve) {
     ModuleManifest out;
     out.path = cxx::absolute(path).lexically_normal();
     const auto base = out.path.parent_path();
+    auto resolve_path = [&](const std::string &value, bool source) {
+        return resolve ? resolve(base, value, source)
+                       : manifest_path(base, value);
+    };
     auto document = json::parse(read_file(out.path));
     const auto *modules = member(document, "modules");
     if (modules == nullptr || !modules->is_array()) {
@@ -106,19 +111,19 @@ ModuleManifest read_module_manifest(const fs::path &path) {
                 throw Error("an entry without logical-name or source-path");
             }
             entry.logical_name = name->string();
-            entry.source = manifest_path(base, source->string());
+            entry.source = resolve_path(source->string(), true);
             entry.interface = boolean(member(m, "is-interface"), true);
             entry.std_library = boolean(member(m, "is-std-library"), false);
             if (const auto *local = member(m, "local-arguments")) {
                 for (const auto &d :
                      strings(member(*local, "include-directories"))) {
                     entry.flags.push_back("-I" +
-                                          manifest_path(base, d).string());
+                                          resolve_path(d, false).string());
                 }
                 for (const auto &d :
                      strings(member(*local, "system-include-directories"))) {
                     append(entry.flags,
-                           {"-isystem", manifest_path(base, d).string()});
+                           {"-isystem", resolve_path(d, false).string()});
                 }
                 if (const auto *definitions = member(*local, "definitions")) {
                     if (!definitions->is_array()) {

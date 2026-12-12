@@ -106,9 +106,8 @@ C++20. For longer options or scripts shared across machines, use a
 
 ## Import the C++23 standard library
 
-Use Clang, its matching scanner, and a libc++ installation that provides
-`std.cppm`, the module manifest, and `std::println`. Save this script as
-`std_hello.cpp`.
+Save this script as `std_hello.cpp`. The selected compiler and library
+must support the features it uses, including `std::println`.
 
 ```cpp
 #!/usr/bin/env -S cxx_execute
@@ -119,23 +118,16 @@ int main() {
 }
 ```
 
-Put `std_hello.cpp.cxx.conf` beside it. If needed, replace `clang++` with
-the path to the Clang installation that provides the required libc++.
-
-```toml
-compiler = "clang++"
-standard = "c++23"
-cxxflags = ["-stdlib=libc++"]
-ldflags = ["-stdlib=libc++"]
-```
-
 ```sh
 chmod +x std_hello.cpp
 ./std_hello.cpp
 ```
 
-Compatible scripts can share the compiled standard-library module. GCC 14
-does not support this example.
+The launcher builds the standard-library module on demand and shares it
+between scripts with compatible compiler settings. It uses official module
+sources where available. Clang with libstdc++ can provision an experimental
+`std` using a header unit when the installation lacks official modules.
+See [standard-library providers](docs/module-discovery.md#standard-library-modules).
 
 ## Import a module from an installed package
 

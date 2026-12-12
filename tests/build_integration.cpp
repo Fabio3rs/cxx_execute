@@ -816,10 +816,8 @@ int main(int argc, char **argv) {
 
         {"import_std_without_flags",
          [&](Fixture &f) {
-             // The goal: chmod +x teste.cpp; ./teste.cpp, once a toolchain
-             // with standard library modules is configured. Before that,
-             // the error says which configuration would provide them;
-             // nothing switches the library or the compiler by itself.
+             // A configured libc++ toolchain supplies its official module
+             // to a script invoked directly through its shebang.
              if (!libcxx_modules) {
                  throw Skip("Clang with libc++ module sources required");
              }
@@ -831,20 +829,6 @@ int main(int argc, char **argv) {
                                  "Python\");\n}\n");
              fs::permissions(teste, fs::perms::owner_exec,
                              fs::perm_options::add);
-
-             // This Clang, with libstdc++: libc++ suggested, with the ABI
-             // caveat.
-             auto r = f.script(clang_modules, {}, teste, 2);
-             contains(r.err, "import std: no standard library module source");
-             contains(r.err, "hint: this Clang's libc++ has them");
-             contains(r.err, "cxxflags = [\"-stdlib=libc++\"]");
-             contains(r.err, "ABI");
-             // GCC: a Clang on PATH that has them.
-             if (!gcc_modules.empty()) {
-                 auto g = f.script(gcc_modules, {}, teste, 2);
-                 contains(g.err, "hint: ");
-                 contains(g.err, "with libc++ has them: run with --compiler ");
-             }
 
              // Configured once, globally: then no flag at all.
              write(f.root / "config/cxx_execute/config.conf",

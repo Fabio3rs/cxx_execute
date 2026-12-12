@@ -114,6 +114,10 @@ if(ENABLE_TESTS)
   add_script_test(config_integration 600 $<TARGET_FILE:cxx_execute>)
   add_script_test(scan_integration 600 $<TARGET_FILE:cxx_execute>)
   add_script_test(build_integration 900 $<TARGET_FILE:cxx_execute>)
+  add_isolated_test(std_toolchain_integration /bin/sh
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_toolchain_integration.sh"
+    $<TARGET_FILE:cxx_execute> "${CMAKE_CXX_COMPILER}")
+  set_tests_properties(std_toolchain_integration PROPERTIES TIMEOUT 240)
   add_script_test(module_discovery_integration 900 $<TARGET_FILE:cxx_execute>)
   add_script_test(module_real_libraries 1800
     $<TARGET_FILE:cxx_execute> $<TARGET_FILE:cxx_make_module>)

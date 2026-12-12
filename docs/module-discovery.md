@@ -75,7 +75,7 @@ cxx_execute: modules cannot be built:
 
 - `--no-default-module-paths` or `default_module_paths = false` removes
   the default XDG paths and the registry (levels 7–9).
-- `std` and `std.*` come exclusively from the toolchain's libc++ manifest.
+- `std` and `std.*` come exclusively from the selected toolchain's standard-library provider.
 - Relative CLI and environment paths resolve against the current directory.
   Paths from configuration files resolve against their file's directory.
   Canonical paths are deduplicated in first-seen order and symlinks are
@@ -88,7 +88,7 @@ cxx_execute: modules cannot be built:
   `packages = [...]`.
 - Discovery rejects interfaces and manifests from world-writable
   directories or owners other than the current user and root. Group-writable
-  files are accepted. The libc++ toolchain manifest follows stricter
+  files are accepted for third-party modules. The standard-library manifest follows stricter
   ownership and permission checks. Manifests supply paths, names, and
   `-I`, `-isystem`, and `-D` options.
 
@@ -225,6 +225,38 @@ standard library, and the digests of transitively imported BMIs. The program
 identity includes the policies, the configured search order, the packages,
 and the interfaces. Installed interfaces are shareable across script paths.
 
+## Standard library modules
+
+With the default `modules = "auto"`, an import of `std` in a script or one
+of its dependencies triggers standard-library provisioning. Compatible
+scripts share the compiled provider. The launcher prefers the selected
+driver's official module manifest and builds only the modules the graph
+requires. GCC uses its native module mapper for installed interfaces.
+
+Clang with libstdc++ and no official provider can precompile
+`<bits/stdc++.h>` as a header unit and export it through an internally
+generated `std` module. This experimental provider exposes the declarations
+available in that header for the selected flags. Its export surface can
+differ from the standardized `std` module and it supplies only `std`. Use
+`--verbose` to see the selected provider and cache decisions.
+
+For a private GCC installation with Clang, set the selection in the
+compiler flags. The launcher uses it for both compiling and linking.
+
+```sh
+cxx_execute --compiler clang++ --cxxflag=-stdlib=libstdc++ \
+  --cxxflag="--gcc-install-dir=$gcc_install_dir" ./example.cpp
+```
+
+`--gcc-toolchain=PATH` selects a GCC prefix. `--gcc-install-dir=PATH`
+selects the driver installation directory for one version and target.
+Relative operands are based on the current working directory. When
+provided as separate flag and path arguments, the launcher joins them
+into the driver's `=PATH` spelling.
+For Debian-layout libstdc++ manifests, absolute packaged header paths under
+`/usr` can be resolved within the selected prefix and header tree. Manifest
+files and their resolved sources must satisfy the toolchain trust checks.
+
 ## Compiler integration
 
 `cxx_execute modules capabilities` reports probes that compile and import
@@ -237,7 +269,7 @@ a test module. The launcher caches the results with the compiler identity.
 | `module_mapper` (GCC `-fmodule-mapper`) | A mapper per unit with stored and prebuilt BMIs |
 | `modules_driver` (Clang `-fmodules-driver`) | Probe only. The launcher manages persistent artifacts and parallel builds itself |
 | `reduced_bmi` | `-fmodules-reduced-bmi` for interface builds |
-| `standard_library_manifest` | `import std` with libc++ |
+| `standard_library_manifest` | The selected driver reports an installed standard-library manifest |
 
 User-supplied `-fmodule*` options passed through `--cxxflag` disable
 persistent executable caching. Launcher-generated options participate in
@@ -262,9 +294,9 @@ Supply libraries for a prebuilt BMI through metadata or `--ldflag`.
 Libc++ and libstdc++ have incompatible ABIs. Keep separate installation
 prefixes for each variant, as the integration tests do with `cpprequests`
 and `cpprequests-libcxx`. Metadata does not identify the standard library
-used to build a binary package. The launcher adds an rpath for the libc++
-directory of a private toolchain so the program loads the corresponding
-library at runtime.
+used to build a binary package. The launcher queries the selected driver and adds a RUNPATH for private
+standard-library directories outside the loader defaults. The executable
+then locates the selected library under the normal loader rules.
 
 ## Auto-link policy
 

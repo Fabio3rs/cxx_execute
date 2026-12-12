@@ -372,16 +372,15 @@ void Invocation::fast_lookup() {
     read_units();
 
     // A small receipt lets the default policy execute before toolchain
-    // discovery or external dependency validation. Only the published
-    // binary itself is checked; sources and effective options are part of
-    // the key.
+    // discovery. It checks the binary and recorded inputs; the script
+    // contents and effective options are part of the key.
     if (o_.cache_mode != CacheMode::Source &&
         o_.cache_mode != CacheMode::Exists) {
         return;
     }
     const auto &main = units_.front();
     Strings fields{std::string(format_version),
-                   "direct-1",
+                   "direct-2",
                    effective_source(main.text, o_.script),
                    o_.script,
                    script_.string(),
@@ -417,7 +416,6 @@ void Invocation::fast_lookup() {
         // The binary first; then module units found along the search path
         // and the absent candidates before them (a few stats).
         if (receipt.extra == Strings{direct_key_} && !receipt.files().empty() &&
-            receipt.dirs().empty() &&
             fs::path(receipt.files()[0].path).parent_path() ==
                 cache_.root / "binaries" &&
             receipt.valid(reason, refreshed)) {
@@ -473,6 +471,25 @@ void Invocation::publish_direct(const fs::path &binary) {
         receipt.add_file(binary);
         for (const auto &f : receipt_.files()) {
             receipt.add_record(f);
+        }
+        for (const auto &d : receipt_.dirs()) {
+            receipt.add_record(d);
+        }
+        // An explicit GCC selector may still point at a different
+        // installation on a later invocation of the same command.
+        for (const auto &flag : compiler_.compile_flags) {
+            if (!gcc_selection_flag(flag)) {
+                continue;
+            }
+            const fs::path selected = flag.substr(flag.find('=') + 1);
+            for (const auto &d : compiler_.toolchain.dirs()) {
+                if (within(d.path, selected)) {
+                    receipt.add_record(d);
+                }
+            }
+            for (const auto &f : compiler_.toolchain.files()) {
+                receipt.add_record(f);
+            }
         }
         for (const auto &p : receipt_.probes()) {
             receipt.add_probe(p);
@@ -1200,6 +1217,49 @@ void Invocation::order_module_units() {
     if (!wanted.empty()) {
         std::string why;
         auto available = standard_library_modules(base_compiler_, why);
+        if (available.empty() && wanted.contains("std") &&
+            base_compiler_.family == "clang" &&
+            base_compiler_.standard_library == "libstdc++") {
+            BuildUnit generated;
+            generated.text =
+                "export module std;\nexport import <bits/stdc++.h>;\n";
+            generated.source = cache_.root / ("generated-std-" +
+                                              hash(generated.text) + ".cppm");
+            generated.display = "generated std.cppm";
+            generated.external = true;
+            generated.std_module = true;
+            generated.generated_std = true;
+            generated.origin = ProviderOrigin::Toolchain;
+            generated.where = "experimental Clang libstdc++ header unit";
+            generated.provides = {"std"};
+            generated.expected = "std";
+            generated.extra_flags = {"-Wno-reserved-module-identifier"};
+            available.push_back(std::move(generated));
+            why += ". The experimental header-unit provider supplies only std";
+        }
+        log_.message("Standard library: " + base_compiler_.standard_library);
+        log_.message("Standard library manifest: " +
+                     (base_compiler_.std_module_manifest.empty()
+                          ? "NOT PRESENT"
+                          : base_compiler_.std_module_manifest));
+        if (!available.empty()) {
+            for (const auto &path : {base_compiler_.command.front(),
+                                     base_compiler_.std_module_manifest,
+                                     base_compiler_.runtime_library.string()}) {
+                if (const auto *file =
+                        base_compiler_.toolchain.find_file(path)) {
+                    receipt_.add_record(*file);
+                }
+            }
+            log_.message(
+                "Std module provider: " +
+                std::string(
+                    available.front().generated_std
+                        ? "generated-header-unit (experimental)"
+                    : base_compiler_.std_module_manifest.starts_with('/')
+                        ? "official manifest"
+                        : "installed sources"));
+        }
         for (const auto *name : {"std", "std.compat"}) {
             if (wanted.contains(name) &&
                 std::ranges::none_of(available, [&](const auto &u) {
@@ -1208,7 +1268,9 @@ void Invocation::order_module_units() {
                 auto suggestion = standard_library_suggestion(base_compiler_);
                 throw Error(
                     std::string("import ") + name +
-                        ": no standard library module source: " +
+                        ": no standard library module source for " +
+                        base_compiler_.command.front() + " (" +
+                        base_compiler_.standard_library + "): " +
                         (why.empty() ? "the manifest does not list it" : why) +
                         (suggestion.empty() ? std::string()
                                             : "\n  hint: " + suggestion),
@@ -1218,6 +1280,14 @@ void Invocation::order_module_units() {
         for (auto &u : available) {
             if (!wanted.contains(u.provides.front())) {
                 continue;
+            }
+            if (!u.generated_std) {
+                if (const auto *record =
+                        base_compiler_.toolchain.find_file(u.source.string())) {
+                    receipt_.add_record(*record);
+                } else {
+                    receipt_.add_file(u.source);
+                }
             }
             // The global package flags that importers must share.
             auto flags = external_flags(u);
@@ -1613,6 +1683,7 @@ int Invocation::build_single() {
                                                        o.script, script, log));
             }
             append(out.link, o.flags.libs);
+            extract_gcc_selection(out.link);
             append(out.link, runtime_library_flags(compiler));
             if (compiler.link_dependencies()) {
                 append(out.link, DependencyScanner::link_arguments(linkdeps));
