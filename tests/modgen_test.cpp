@@ -2,6 +2,7 @@
 // Clang's JSON AST dump (location state, skipping, escapes, depth, errors)
 // and the export rules, on synthetic dumps. No compiler is run here.
 #include "clang_ast.hpp"
+#include "macro_extract.hpp"
 #include "module_facade.hpp"
 #include "project_inspect.hpp"
 #include <algorithm>
@@ -402,6 +403,166 @@ int main() {
     test_rules();
     test_module_names();
     test_inspect_helpers();
+
+    // Macro extraction unit tests.
+    {
+        auto dm = macro::parse_dm_output(
+            "#define __STDC__ 1\n"
+            "#define FOO 42\n"
+            "#define ADD(a, b) ((a) + (b))\n");
+        check(dm.size() == 3 && dm["FOO"] == " 42" &&
+                  dm["ADD"] == "(a, b) ((a) + (b))",
+              "parse_dm_output");
+
+        std::string dd_text =
+            "# 1 \"/lib/a.h\"\n"
+            "#define LIB_A_H\n"
+            "#define VAL 10\n"
+            "#define TEMP 99\n"
+            "# 20 \"/lib/b.h\"\n"
+            "#define VAL 20\n"
+            "#undef TEMP\n"
+            "#define CAT_IMPL(a, b) a##b\n"
+            "#define CAT(a, b) CAT_IMPL(a, b)\n"
+            "#define STR(x) #x\n"
+            "#define LOG(fmt, ...) printf(fmt, __VA_ARGS__)\n"
+            "#define HERE __LINE__\n"
+            "#define FEAT_ON\n"
+            "#define TYPE_LONG unsigned long\n";
+        auto active = macro::parse_dd_output(dd_text, "/tmp/unit.cpp");
+        check(!active.contains("TEMP"), "parse_dd_output respects #undef");
+        check(active.contains("VAL") && active["VAL"].replacement == "20" &&
+                  active["VAL"].origin == "/lib/b.h" &&
+                  active["VAL"].line == 20,
+              "parse_dd_output tracks redefinition provenance");
+        check(macro::classify_preliminary(active["LIB_A_H"]) ==
+                  macro::MacroKind::IncludeGuard,
+              "include guard classified");
+        check(macro::classify_preliminary(active["CAT_IMPL"]) ==
+                  macro::MacroKind::TokenPasting,
+              "token pasting classified");
+        check(macro::classify_preliminary(active["STR"]) ==
+                  macro::MacroKind::Stringification,
+              "stringification classified");
+        check(macro::classify_preliminary(active["LOG"]) ==
+                  macro::MacroKind::Variadic,
+              "variadic classified");
+        check(macro::classify_preliminary(active["HERE"]) ==
+                  macro::MacroKind::ContextDependent,
+              "context dependent classified");
+        check(macro::classify_preliminary(active["FEAT_ON"]) ==
+                  macro::MacroKind::Configuration,
+              "empty configuration macro classified");
+        check(macro::classify_preliminary(active["VAL"]) ==
+                  macro::MacroKind::Constant,
+              "object-like candidate classified");
+        check(macro::classify_preliminary(active["TYPE_LONG"]) ==
+                  macro::MacroKind::Constant,
+              "type candidate sent to probe");
+
+        auto closure = macro::transitive_closure({active["CAT"]}, active);
+        check(closure.size() == 2 && closure[0].name == "CAT_IMPL" &&
+                  closure[1].name == "CAT",
+              "transitive closure pulls helper before dependent");
+
+        // Deeply nested AST JSON (> 64 levels) must parse without hitting depth cap.
+        std::string deep = "{\"kind\":\"NamespaceDecl\",\"name\":\"probe\",\"inner\":["
+                           "{\"kind\":\"VarDecl\",\"name\":\"macro_0\","
+                           "\"type\":{\"qualType\":\"const int\"},\"constexpr\":true,"
+                           "\"inner\":[";
+        for (int i = 0; i < 80; ++i) {
+            deep += "{\"kind\":\"ParenExpr\",\"inner\":[";
+        }
+        deep += "{\"kind\":\"IntegerLiteral\",\"value\":\"7\"}";
+        for (int i = 0; i < 80; ++i) {
+            deep += "]}";
+        }
+        deep += "]}]}";
+        auto nodes = macro::parse_probe_ast(deep);
+        check(nodes.size() == 1 && nodes[0].name == "macro_0" &&
+                  nodes[0].is_constexpr && !nodes[0].is_invalid &&
+                  !nodes[0].has_recovery,
+              "parse_probe_ast handles nesting > 64");
+
+        // StringLiteral extraction + capture-before-#undef emission order.
+        std::string sl_json =
+            "{\"kind\":\"NamespaceDecl\",\"inner\":[{"
+            "\"kind\":\"VarDecl\",\"name\":\"macro_1\","
+            "\"type\":{\"qualType\":\"const char *const\"},"
+            "\"constexpr\":true,\"inner\":[{"
+            "\"kind\":\"ImplicitCastExpr\",\"inner\":[{"
+            "\"kind\":\"StringLiteral\",\"type\":{\"qualType\":\"const char[6]\"},"
+            "\"value\":\"\\\"3.6.0\\\"\"}]}]}]}";
+        auto sl_nodes = macro::parse_probe_ast(sl_json);
+        check(sl_nodes.size() == 1 && sl_nodes[0].has_string_literal &&
+                  sl_nodes[0].string_literal_value == "\"3.6.0\"" &&
+                  sl_nodes[0].string_literal_type == "const char[6]",
+              "parse_probe_ast extracts StringLiteral");
+
+        macro::Result mr;
+        mr.module_constants.push_back(
+            {active["VAL"], macro::MacroKind::Constant,
+             macro::MacroDestination::Module, "const int", "", "",
+             "inline_constexpr", "", "", true, true});
+        macro::MacroAnalysis str_a;
+        str_a.candidate.name = "VER";
+        str_a.kind = macro::MacroKind::StringLiteral;
+        str_a.destination = macro::MacroDestination::Module;
+        str_a.literal_elem_type = "const char";
+        str_a.literal_value = "\"3.6.0\"";
+        mr.module_strings.push_back(str_a);
+        mr.module_types.push_back(
+            {active["TYPE_LONG"], macro::MacroKind::TypeAlias,
+             macro::MacroDestination::Module, "unsigned long", "", "",
+             "using_alias", "", "", true, true});
+        auto emitted = macro::module_sections("demo", mr);
+        auto cap_pos = emitted.find("macro_0 = VAL;");
+        auto undef_pos = emitted.find("#undef VAL");
+        auto exp_pos = emitted.find("inline constexpr auto VAL =");
+        check(cap_pos != std::string::npos && undef_pos != std::string::npos &&
+                  exp_pos != std::string::npos && cap_pos < undef_pos &&
+                  undef_pos < exp_pos,
+              "module_sections captures before #undef then exports");
+        check(emitted.find("inline constexpr const char VER[] = \"3.6.0\";") !=
+                  std::string::npos,
+              "module_sections emits constexpr char array for StringLiteral");
+        check(emitted.find("using TYPE_LONG = cxx_make_module_demo_detail::type_0;") !=
+                  std::string::npos,
+              "module_sections emits type alias");
+    }
+
+    // Unnamed unscoped enum at namespace scope exports its enumerators.
+    {
+        auto text = tu(decl("0x2", "EnumDecl", "", loc("/lib/a.h", 1),
+                            "\"completeDefinition\": true",
+                            decl("0x3", "EnumConstantDecl", "IFF_PNG",
+                                 loc("/lib/a.h", 2)) +
+                                "," +
+                                decl("0x4", "EnumConstantDecl", "IFF_BMP",
+                                     loc("/lib/a.h", 3))));
+        auto d = ast::read_dump(text);
+        facade::Spec spec;
+        spec.module_name = "img";
+        spec.roots = {"/lib"};
+        auto f = facade::build(d, spec);
+        auto names = facade::exported_names(f);
+        check(names.contains("::IFF_PNG") && names.contains("::IFF_BMP"),
+              "unnamed unscoped enum exports its enumerators");
+        auto plain = f.interface_unit(spec);
+        check(plain.find("using ::IFF_PNG;") != std::string::npos &&
+                  plain.find("_enum_detail") == std::string::npos,
+              "default leaves unnamed enum enumerators as plain using");
+        spec.gcc14_unnamed_enums = true;
+        auto compat = f.interface_unit(spec);
+        check(compat.find("inline constexpr auto e_0 = +::IFF_BMP;") !=
+                      std::string::npos &&
+                  compat.find("inline namespace cxx_make_module_img_enums") !=
+                      std::string::npos &&
+                  compat.find("inline constexpr auto IFF_PNG =") !=
+                      std::string::npos,
+              "gcc14_unnamed_enums emits guarded inline namespace workaround");
+    }
+
     if (failures != 0) {
         std::cerr << failures << " failures\n";
         return 1;

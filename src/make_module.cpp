@@ -3,6 +3,7 @@
 #include "clang_ast.hpp"
 #include "internal.hpp"
 #include "json.hpp"
+#include "macro_extract.hpp"
 #include "module_facade.hpp"
 #include "project_inspect.hpp"
 #include <algorithm>
@@ -27,13 +28,16 @@ constexpr int kFormat = 1;
 
 struct Settings {
     fs::path path;
-    std::string package, module_name, compiler = "clang++",
-                                      standard = "c++23";
+    std::string package, name, module_name, compiler = "clang++",
+                                            standard = "c++23";
+    std::string macros = "none";
+    macro::Options macro_options;
     Strings headers, prelude, cflags, libs, pkg_config_path;
     facade::Filters filters;
     Strings validate; // compilers; empty: automatic
     bool no_validate = false, require_all = false, publish = false,
-         inspect_only = false, print = false, force = false;
+         inspect_only = false, print = false, force = false,
+         gcc14_unnamed_enums = false;
     // Explicit CMake operations.
     std::string cmake_package, cmake_target, build_compiler;
     fs::path compare; // an existing interface to compare the names with
@@ -71,8 +75,44 @@ Settings parse(const Strings &args) {
         };
         if (is("--package")) {
             s.package = value("--package");
+        } else if (is("--name")) {
+            s.name = value("--name");
         } else if (is("--module")) {
             s.module_name = value("--module");
+        } else if (is("--macros")) {
+            s.macros = value("--macros");
+            s.macro_options.constants = false;
+            s.macro_options.types = false;
+            if (s.macros == "none") {
+                // both false
+            } else {
+                std::string rest = s.macros;
+                for (;;) {
+                    auto comma = rest.find(',');
+                    auto part = rest.substr(0, comma);
+                    if (part == "constants") {
+                        s.macro_options.constants = true;
+                    } else if (part == "types") {
+                        s.macro_options.types = true;
+                    } else {
+                        bad("--macros is none, constants, types or constants,types");
+                    }
+                    if (comma == std::string::npos) {
+                        break;
+                    }
+                    rest = rest.substr(comma + 1);
+                }
+            }
+        } else if (is("--macro-prefix")) {
+            s.macro_options.prefixes.push_back(value("--macro-prefix"));
+        } else if (is("--exclude-macro")) {
+            s.macro_options.exclude.push_back(value("--exclude-macro"));
+        } else if (a == "--emit-macro-header") {
+            s.macro_options.emit_macro_header = true;
+        } else if (a == "--emit-compat-header") {
+            s.macro_options.emit_compat_header = true;
+        } else if (a == "--gcc14-unnamed-enums") {
+            s.gcc14_unnamed_enums = true;
         } else if (is("--header")) {
             s.headers.push_back(value("--header"));
         } else if (is("--prelude")) {
@@ -272,6 +312,7 @@ struct AstMethod {
     std::uint64_t prefix_bytes = 0; // the dump with the prefix (verify)
     Strings kept_out;               // dependency headers left in the dump
     Strings skipped;                // external headers left in place, and why
+    Strings probe_command;          // compiler command with PCH flags, for macro probing
     bool verified = false;
 };
 
@@ -281,6 +322,9 @@ struct Context {
     inspect::Project project;
     facade::Spec spec;
     facade::Facade facade;
+    macro::Result macros;
+    std::string macro_header_text;
+    std::string compat_header_text;
     ast::DumpResult dump;
     Toolchain ast_compiler;
     std::string interface_text;
@@ -325,6 +369,24 @@ std::string probe_unit(const Context &c) {
             if (guarded) {
                 out << "#endif\n";
             }
+        }
+        out << "}\n";
+    }
+    if (c.macros.exported_count() > 0) {
+        out << "namespace cxx_make_module_macro_check {\n";
+        for (std::size_t i = 0; i < c.macros.module_constants.size(); ++i) {
+            const auto &m = c.macros.module_constants[i];
+            out << "constexpr auto mc_" << i << " = ::" << m.candidate.name
+                << ";\n";
+        }
+        for (std::size_t i = 0; i < c.macros.module_strings.size(); ++i) {
+            const auto &m = c.macros.module_strings[i];
+            out << "constexpr const auto &ms_" << i << " = ::"
+                << m.candidate.name << ";\n";
+        }
+        for (std::size_t i = 0; i < c.macros.module_types.size(); ++i) {
+            const auto &m = c.macros.module_types[i];
+            out << "using mt_" << i << " = ::" << m.candidate.name << ";\n";
         }
         out << "}\n";
     }
@@ -664,6 +726,7 @@ void precompiled_dump(Context &c, const fs::path &scratch) {
         append(dump_request.command, pch.use_flags);
         dump_request.source = headers;
         dump_request.scratch = scratch;
+        a.probe_command = dump_request.command;
         c.dump = ast::dump_translation_unit(dump_request);
         a.dump_ms += c.dump.milliseconds;
         ++a.dumps;
@@ -881,6 +944,32 @@ Validation validate(const Context &c, const Toolchain &t, bool required,
         append(args, {"-fsyntax-only", (dir / "same_tu.cpp").string()});
         v.steps.push_back(run_step("headers and import in one unit", args, dir));
     }
+    // Validate optional .inc macro headers with -I (not -isystem) so real
+    // warnings inside generated headers remain visible during validation.
+    if (!c.macro_header_text.empty() || !c.compat_header_text.empty()) {
+        const auto inc_dir = dir / "include";
+        fs::create_directories(inc_dir);
+        if (!c.macro_header_text.empty()) {
+            write_file(inc_dir / (m + ".inc"), c.macro_header_text);
+            write_file(dir / "macro_inc_tu.cpp",
+                       "import " + m + ";\n#include <" + m +
+                           ".inc>\nint main() {}\n");
+            Strings args = base;
+            append(args, module_args);
+            append(args, {"-I" + inc_dir.string(), "-fsyntax-only",
+                          (dir / "macro_inc_tu.cpp").string()});
+            v.steps.push_back(run_step("module with macro header", args, dir));
+        }
+        if (!c.compat_header_text.empty()) {
+            write_file(inc_dir / (m + "-compat.inc"), c.compat_header_text);
+            write_file(dir / "compat_inc_tu.cpp",
+                       "#include <" + m + "-compat.inc>\nint main() {}\n");
+            Strings args = base;
+            append(args, {"-I" + inc_dir.string(), "-fsyntax-only",
+                          (dir / "compat_inc_tu.cpp").string()});
+            v.steps.push_back(run_step("compat macro header", args, dir));
+        }
+    }
     return v;
 }
 
@@ -920,6 +1009,15 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << ", \"exclude\": " << json_list(s.filters.exclude)
         << ", \"private-namespaces\": " << json_list(s.filters.private_suffixes)
         << ", \"export-dependencies\": " << json_list(s.filters.export_dependencies)
+        << ", \"macros\": " << json::quote(s.macros)
+        << ", \"macro-prefixes\": " << json_list(s.macro_options.prefixes)
+        << ", \"exclude-macros\": " << json_list(s.macro_options.exclude)
+        << ", \"emit-macro-header\": "
+        << (s.macro_options.emit_macro_header ? "true" : "false")
+        << ", \"emit-compat-header\": "
+        << (s.macro_options.emit_compat_header ? "true" : "false")
+        << ", \"gcc14-unnamed-enums\": "
+        << (s.gcc14_unnamed_enums ? "true" : "false")
         << ", \"std\": " << json::quote(s.standard)
         << ", \"compile-flags\": " << json_list(c.compile_flags)
         << ", \"link-flags\": " << json_list(c.link_flags) << "}"
@@ -984,6 +1082,10 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         out << "]}";
     }
     out << "},\n  \"report\": " << c.facade.report();
+    if (c.settings.macro_options.enabled()) {
+        out << ",\n  \"macros\": "
+            << macro::report_json(c.macros, c.facade.module_name);
+    }
     if (c.comparison) {
         out << ",\n  \"comparison\": {\"reference\": "
             << json::quote(c.comparison->reference.string())
@@ -1024,6 +1126,9 @@ std::string pc_key(std::string_view module_name) {
 }
 
 std::string package_dir_name(const Context &c) {
+    if (!c.settings.name.empty()) {
+        return c.settings.name;
+    }
     return c.project.pkg_config.empty() ? c.project.name : c.project.pkg_config;
 }
 
@@ -1066,6 +1171,10 @@ std::string complementary_pc(const Context &c) {
             }
         }
     }
+    if (!c.macro_header_text.empty() || !c.compat_header_text.empty()) {
+        cflags.push_back("-isystem");
+        cflags.push_back("${prefix}/include");
+    }
     append(cflags, c.settings.cflags);
     for (const auto &l : c.link_flags) {
         // With Requires, only what the conventional package does not provide.
@@ -1096,7 +1205,18 @@ std::string manifest_json(const Context &c) {
         << json_list(c.project.include_dirs) << "},\n"
         << "      \"_cxx_execute\": {\"pkg-config\": " << json::quote(pkg + "-modules")
         << ", \"package\": " << json::quote(c.project.pkg_config)
-        << ", \"imports\": [], \"generated\": true}\n    }\n  ],\n"
+        << ", \"imports\": [], \"generated\": true";
+    if (!c.macro_header_text.empty() || !c.compat_header_text.empty()) {
+        Strings inc_files;
+        if (!c.macro_header_text.empty()) {
+            inc_files.push_back("include/" + m + ".inc");
+        }
+        if (!c.compat_header_text.empty()) {
+            inc_files.push_back("include/" + m + "-compat.inc");
+        }
+        out << ", \"macro-headers\": " << json_list(inc_files);
+    }
+    out << "}\n    }\n  ],\n"
         << "  \"_cxx_execute\": {\"manifest-version\": 1, \"package-version\": "
         << json::quote(c.project.version) << ", \"generator\": "
         << json::quote("cxx_make_module " + std::string(kVersion))
@@ -1113,6 +1233,16 @@ void write_package(const Context &c, const fs::path &dir) {
     fs::create_directories(dir / "modules");
     fs::create_directories(dir / "pkgconfig");
     write_file(dir / "modules" / (m + ".cppm"), c.interface_text);
+    if (!c.macro_header_text.empty() || !c.compat_header_text.empty()) {
+        fs::create_directories(dir / "include");
+        if (!c.macro_header_text.empty()) {
+            write_file(dir / "include" / (m + ".inc"), c.macro_header_text);
+        }
+        if (!c.compat_header_text.empty()) {
+            write_file(dir / "include" / (m + "-compat.inc"),
+                       c.compat_header_text);
+        }
+    }
     write_file(dir / (pkg + ".modules.json"), manifest_json(c));
     write_file(dir / "pkgconfig" / (pkg + "-modules.pc"), complementary_pc(c));
     write_file(dir / "generation.json", generation_json(c, "modules/" + m + ".cppm"));
@@ -1413,9 +1543,17 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
                         "\nuse them, or pass --force to generate a facade anyway",
                     2);
     }
+    // --name overrides the inferred package name (e.g. a standalone header
+    // whose stem is "allheaders") and defaults the module name unless --module
+    // was given explicitly.
+    if (!s.name.empty()) {
+        check_component(s.name, "name");
+        c.project.name = s.name;
+    }
     // Headers: explicit, the umbrella header, or every public header.
-    c.spec.module_name = s.module_name.empty() ? sanitize_module(c.project.name)
-                                               : s.module_name;
+    c.spec.module_name = s.module_name.empty()
+                             ? sanitize_module(c.project.name)
+                             : s.module_name;
     if (!s.headers.empty()) {
         for (const auto &h : s.headers) {
             bool spelled = h.starts_with('<') || h.starts_with('"');
@@ -1442,6 +1580,7 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     }
     c.spec.prelude = s.prelude;
     c.spec.filters = s.filters;
+    c.spec.gcc14_unnamed_enums = s.gcc14_unnamed_enums;
     // The package's headers: its include directories, or the listed
     // headers' directories when the include directory is shared.
     std::set<std::string> roots;
@@ -1455,6 +1594,34 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     if (roots.empty()) {
         for (const auto &h : c.project.headers) {
             roots.insert(fs::path(h).parent_path().string());
+        }
+    }
+    if (roots.empty()) {
+        // Explicit --header entries when pkg-config pointed at a shared
+        // /usr/include* directory and no package headers were discovered.
+        for (const auto &spelled : c.spec.headers) {
+            std::string_view rel = spelled;
+            if (rel.size() >= 2 &&
+                ((rel.front() == '<' && rel.back() == '>') ||
+                 (rel.front() == '"' && rel.back() == '"'))) {
+                rel = rel.substr(1, rel.size() - 2);
+            }
+            if (rel.empty()) {
+                continue;
+            }
+            std::error_code ec;
+            fs::path rp(rel);
+            if (rp.is_absolute() && fs::is_regular_file(rp, ec)) {
+                roots.insert(rp.parent_path().string());
+                continue;
+            }
+            for (const auto &d : c.project.include_dirs) {
+                auto candidate = fs::path(d) / rp;
+                if (fs::is_regular_file(candidate, ec)) {
+                    roots.insert(candidate.parent_path().string());
+                    break;
+                }
+            }
         }
     }
     c.spec.roots.assign(roots.begin(), roots.end());
@@ -1477,6 +1644,63 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
 
     // The AST of a unit including the headers, read while Clang writes it.
     extract(c, scratch.path, err);
+    if (s.macro_options.enabled()) {
+        macro::Request mreq;
+        mreq.discovery_command = {c.ast_compiler.path,
+                                  "-std=" + c.settings.standard};
+        append(mreq.discovery_command, c.compile_flags);
+        if (c.ast.method == "precompiled-prefix" &&
+            !c.ast.probe_command.empty()) {
+            mreq.probe_command = c.ast.probe_command;
+            mreq.probe_uses_pch = true;
+            std::string headers_only;
+            for (const auto &h : c.spec.headers) {
+                headers_only += "#include " + h + "\n";
+            }
+            mreq.probe_unit_source = std::move(headers_only);
+        } else {
+            mreq.probe_command = mreq.discovery_command;
+            mreq.probe_uses_pch = false;
+        }
+        mreq.unit_source = header_unit(c);
+        mreq.scratch = scratch.path / "macro-probe";
+        mreq.options = s.macro_options;
+        mreq.owned = [&](const std::string &file) {
+            std::error_code ec;
+            auto canon = fs::weakly_canonical(file, ec);
+            auto p = ec ? file : canon.string();
+            for (const auto &root : c.spec.roots) {
+                std::string r = root;
+                while (r.size() > 1 && r.back() == '/') {
+                    r.pop_back();
+                }
+                if (p == r ||
+                    (p.starts_with(r) && p.size() > r.size() &&
+                     p[r.size()] == '/')) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const auto &ns : c.facade.namespaces) {
+            if (ns.path.empty()) {
+                for (const auto &e : ns.entries) {
+                    mreq.existing_global_names.insert(e.name);
+                }
+            }
+        }
+        c.macros = macro::extract(mreq);
+        if (s.macro_options.emit_macro_header) {
+            c.macro_header_text = macro::format_macro_header(
+                c.facade.module_name, c.macros.macro_header_defs, false);
+        }
+        if (s.macro_options.emit_compat_header) {
+            c.compat_header_text = macro::format_macro_header(
+                c.facade.module_name, c.macros.compat_header_defs, true);
+        }
+    }
+    const std::string macro_section =
+        macro::module_sections(c.facade.module_name, c.macros);
     std::ostringstream header;
     header << "Generated by cxx_make_module " << kVersion << " (experimental): "
            << "named module facade for " << c.project.name
@@ -1485,12 +1709,21 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
               "declarations: the module\n"
            << "re-exports their names (" << c.facade.exported()
            << "), see generation.json for what is not\n"
-           << "exported and why. Macros are not exported by named modules.";
-    c.interface_text = c.facade.interface_unit(c.spec, header.str());
+           << "exported and why.";
+    if (c.macros.exported_count() > 0) {
+        header << " Exported " << c.macros.exported_count()
+               << " adapted macro(s) (" << c.macros.module_constants.size()
+               << " constants, " << c.macros.module_strings.size()
+               << " strings, " << c.macros.module_types.size() << " types).";
+    } else {
+        header << " Macros are not exported by named modules.";
+    }
+    c.interface_text =
+        c.facade.interface_unit(c.spec, header.str(), macro_section);
     if (!s.compare.empty()) {
         compare(c, scratch.path, err);
     }
-    if (c.facade.exported() == 0) {
+    if (c.facade.exported() == 0 && c.macros.exported_count() == 0) {
         err << "cxx_make_module: no name to export";
         if (!c.facade.exclusions.empty()) {
             err << " (" << c.facade.exclusions.size()
@@ -1536,7 +1769,18 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     }
     err << "cxx_make_module: " << c.facade.module_name << ": "
         << c.facade.exported() << " names exported, "
-        << c.facade.exclusions.size() << " excluded (AST "
+        << c.facade.exclusions.size() << " excluded";
+    if (s.macro_options.enabled()) {
+        err << ", " << c.macros.exported_count() << " macros exported";
+        if (!c.macro_header_text.empty()) {
+            err << ", " << c.macros.macro_header_defs.size() << " in .inc";
+        }
+        if (!c.compat_header_text.empty()) {
+            err << ", " << c.macros.compat_header_defs.size()
+                << " in -compat.inc";
+        }
+    }
+    err << " (AST "
         << c.dump.dump.bytes / (1024 * 1024) << " MB in "
         << static_cast<long>(c.dump.milliseconds) << " ms";
     if (c.ast.method == "precompiled-prefix" || c.ast.verified) {
@@ -1591,7 +1835,19 @@ Clang's AST. PATH is an installation prefix, a .pc file, an include
 directory or a header.
 
   --package=NAME          pkg-config package (or one of several under PATH)
-  --module=NAME           module name (default: the package name)
+  --name=NAME             override the generated package/artifact name and
+                          default module name (useful for standalone headers)
+  --module=NAME           module name (default: --name or the package name)
+  --macros=MODE           extract and adapt macros via Clang AST: none
+                          (default), constants, types, or constants,types
+  --macro-prefix=PREFIX   select only macros starting with PREFIX (repeatable)
+  --exclude-macro=NAME    exclude macro NAME from conversion/public .inc
+  --emit-macro-header     emit include/<module>.inc with preprocessor-only
+                          macros and transitive dependencies (-isystem in .pc)
+  --emit-compat-header    emit include/<module>-compat.inc with original
+                          package macros (-isystem in .pc)
+  --gcc14-unnamed-enums   emit a GCC < 15 workaround for enumerators of
+                          unnamed unscoped enums (inline namespace constexpr)
   --header=H              header to include (repeatable; default: the
                           umbrella header, else every public header)
   --prelude=LINE          preprocessor line before the includes

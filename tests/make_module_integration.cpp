@@ -762,6 +762,191 @@ int main(int argc, char **argv) {
                       "#if !defined(__GNUC__) || defined(__clang__) || __GNUC__ >= 15\n"
                       "using ::fx::v1::box;\n#endif");
          }},
+
+        {"name_option_standalone_header", [&](Fixture &f) {
+             need_clang();
+             auto inc = f.root / "include/mylib";
+             fs::create_directories(inc);
+             write(inc / "allheaders.h",
+                   "#ifndef MYLIB_ALLHEADERS_H\n#define MYLIB_ALLHEADERS_H\n"
+                   "int mylib_answer();\n"
+                   "#endif\n");
+             auto hdr = inc / "allheaders.h";
+             f.tool({hdr.string(), "--name", "mylib", "--publish"}, 0);
+             auto pkg_dir = f.registry() / "mylib";
+             require(fs::exists(pkg_dir / "modules/mylib.cppm"),
+                     "expected modules/mylib.cppm");
+             require(fs::exists(pkg_dir / "mylib.modules.json"),
+                     "expected mylib.modules.json");
+             require(fs::exists(pkg_dir / "pkgconfig/mylib-modules.pc"),
+                     "expected pkgconfig/mylib-modules.pc");
+             require(!fs::exists(f.registry() / "allheaders"),
+                     "should not publish under header stem allheaders");
+             contains(read(pkg_dir / "modules/mylib.cppm"),
+                      "export module mylib;");
+             contains(read(pkg_dir / "pkgconfig/mylib-modules.pc"),
+                      "Name: mylib-modules");
+         }},
+
+        {"macro_extraction_and_headers", [&](Fixture &f) {
+             need_clang();
+             auto inc = f.root / "include/mfx";
+             fs::create_directories(inc);
+             write(inc / "mfx.h",
+                   "#ifndef MFX_H\n#define MFX_H\n"
+                   "#define MFX_BASE 16\n"
+                   "#define MFX_BLOCK (MFX_BASE * 4)\n"
+                   "#define MFX_LAST (MFX_BLOCK - 8)\n"
+                   "#define MFX_HEX 0x80000000UL\n"
+                   "#define MFX_BIT (1ULL << 32)\n"
+                   "#define MFX_VER \"3.6.0\"\n"
+                   "#define MFX_WIDE L\"ok\"\n"
+                   "#define MFX_LONG unsigned long long\n"
+                   "#define MFX_TEMP 123\n"
+                   "#undef MFX_TEMP\n"
+                   "#define MFX_FEATURE_FLAG\n"
+                   "#define MFX_SELF MFX_SELF\n"
+                   "#define MFX_BAD (does_not_exist_xyz + 1)\n"
+                   "#define MFX_SYNTAX 1;\n"
+                   "#define _MFX_PRIV_CAT(a, b) a##b\n"
+                   "#define MFX_CAT(a, b) _MFX_PRIV_CAT(a, b)\n"
+                   "#define MFX_STR(x) #x\n"
+                   "#define MFX_LINE_NOW __LINE__\n"
+                   "#define MFX_VAR(fmt, ...) (fmt)\n"
+                   "int mfx_collide();\n"
+                   "#define mfx_collide 999\n"
+                   "int mfx_func(int x);\n"
+                   "#endif\n");
+             auto out = f.root / "out";
+             f.tool({(inc / "mfx.h").string(), "--name", "mfx",
+                     "--macros=constants,types", "--emit-macro-header",
+                     "--emit-compat-header", "--output", out.string()},
+                    0);
+             auto cppm = read(out / "modules/mfx.cppm");
+             contains(cppm, "export module mfx;");
+             contains(cppm, "inline constexpr auto MFX_BASE =");
+             contains(cppm, "inline constexpr auto MFX_BLOCK =");
+             contains(cppm, "inline constexpr auto MFX_LAST =");
+             contains(cppm, "inline constexpr const char MFX_VER[] = \"3.6.0\";");
+             contains(cppm, "inline constexpr const wchar_t MFX_WIDE[] = L\"ok\";");
+             contains(cppm, "using MFX_LONG = cxx_make_module_mfx_detail::type_");
+             excludes(cppm, "#undef MFX_TEMP");
+             excludes(cppm, "#undef MFX_SELF");
+             excludes(cppm, "#undef MFX_BAD");
+             excludes(cppm, "inline constexpr auto mfx_collide");
+             contains(cppm, "using ::mfx_collide;");
+
+             auto inc_hdr = read(out / "include/mfx.inc");
+             contains(inc_hdr, "#pragma once");
+             contains(inc_hdr, "#define _MFX_PRIV_CAT(a, b) a##b");
+             contains(inc_hdr, "#define MFX_CAT(a, b) _MFX_PRIV_CAT(a, b)");
+             contains(inc_hdr, "#define MFX_STR(x) #x");
+             contains(inc_hdr, "#define MFX_LINE_NOW __LINE__");
+             contains(inc_hdr, "#define MFX_VAR(fmt, ...) (fmt)");
+             excludes(inc_hdr, "#define MFX_H\n");
+
+             auto compat_hdr = read(out / "include/mfx-compat.inc");
+             contains(compat_hdr, "#define MFX_FEATURE_FLAG");
+             contains(compat_hdr, "#define MFX_BASE 16");
+             excludes(compat_hdr, "#define MFX_H\n");
+
+             auto pc = read(out / "pkgconfig/mfx-modules.pc");
+             contains(pc, "-isystem ${prefix}/include");
+
+             auto gen = read(out / "generation.json");
+             contains(gen, "\"macros\":");
+             contains(gen, "\"name\": \"MFX_BASE\"");
+             contains(gen, "\"strategy\": \"inline_constexpr\"");
+             contains(gen, "\"strategy\": \"constexpr_char_array\"");
+             contains(gen, "\"strategy\": \"using_alias\"");
+             contains(gen, "\"reason\": \"collides_with_exported_declaration\"");
+
+             // Compile a consumer importing mfx and verifying values/types + .inc.
+             auto dir = f.root / "consume-mfx";
+             fs::create_directories(dir);
+             auto pcm = dir / "mfx.pcm";
+             checked({clang, "-std=c++23", "-I" + (f.root / "include").string(),
+                      "-fmodule-output=" + pcm.string(), "-x", "c++-module",
+                      "-c", (out / "modules/mfx.cppm").string(), "-o",
+                      (dir / "mfx.o").string()});
+             auto user = dir / "user.cpp";
+             write(user,
+                   "#include <type_traits>\n"
+                   "import mfx;\n"
+                   "#include <mfx.inc>\n"
+                   "static_assert(MFX_BASE == 16);\n"
+                   "static_assert(MFX_BLOCK == 64);\n"
+                   "static_assert(MFX_LAST == 56);\n"
+                   "static_assert(MFX_HEX == 0x80000000UL);\n"
+                   "static_assert(MFX_BIT == (1ULL << 32));\n"
+                   "static_assert(sizeof(MFX_VER) == 6);\n"
+                   "static_assert(sizeof(MFX_WIDE) == 3 * sizeof(wchar_t));\n"
+                   "static_assert(std::is_same_v<MFX_LONG, unsigned long long>);\n"
+                   "int MFX_CAT(fn_, 1)() { return MFX_LINE_NOW; }\n"
+                   "int main() { return MFX_STR(ok)[0] == 'o' ? 0 : 1; }\n");
+             checked({clang, "-std=c++23", "-fmodule-file=mfx=" + pcm.string(),
+                      "-isystem", (out / "include").string(), "-fsyntax-only",
+                      user.string()});
+         }},
+
+        {"macro_extraction_openssl_sha", [&](Fixture &f) {
+             need_clang();
+             const fs::path sha = "/usr/include/openssl/sha.h";
+             if (!fs::exists(sha)) {
+                 throw Skip("no /usr/include/openssl/sha.h");
+             }
+             auto out = f.root / "out-sha";
+             f.tool({sha.string(), "--name", "openssl_sha",
+                     "--macros=constants,types", "--output", out.string()},
+                    0);
+             auto dir = f.root / "consume-sha";
+             fs::create_directories(dir);
+             auto pcm = dir / "openssl_sha.pcm";
+             checked({clang, "-std=c++23", "-fmodule-output=" + pcm.string(),
+                      "-x", "c++-module", "-c",
+                      (out / "modules/openssl_sha.cppm").string(), "-o",
+                      (dir / "openssl_sha.o").string()});
+             auto user = dir / "user.cpp";
+             write(user,
+                   "#include <type_traits>\n"
+                   "import openssl_sha;\n"
+                   "static_assert(SHA256_DIGEST_LENGTH == 32);\n"
+                   "static_assert(SHA_LBLOCK == 16);\n"
+                   "static_assert(SHA_CBLOCK == 64);\n"
+                   "static_assert(SHA_LAST_BLOCK == 56);\n"
+                   "static_assert(std::is_same_v<SHA_LONG, unsigned int>);\n"
+                   "int main() {}\n");
+             checked({clang, "-std=c++23",
+                      "-fmodule-file=openssl_sha=" + pcm.string(),
+                      "-fsyntax-only", user.string()});
+         }},
+
+        {"package_lept_explicit_header", [&](Fixture &f) {
+             need_clang();
+             auto pc = run({"pkg-config", "--exists", "lept"});
+             if (pc.code != 0) {
+                 throw Skip("no pkg-config package 'lept'");
+             }
+             auto out = f.root / "out-lept";
+             auto r = f.tool({"--package=lept", "--header=allheaders.h",
+                              "--module=leptonica", "--macros=constants,types",
+                              "--emit-macro-header", "--gcc14-unnamed-enums",
+                              "--output", out.string()},
+                             0);
+             contains(r.err, "valid with " + clang);
+             if (!gcc.empty()) {
+                 contains(r.err, "valid with " + gcc);
+             }
+             auto lept_cppm = read(out / "modules/leptonica.cppm");
+             contains(lept_cppm, "export module leptonica;");
+             contains(lept_cppm, "using ::IFF_PNG;");
+             contains(lept_cppm, "inline namespace cxx_make_module_leptonica_enums");
+             auto lept_pc = read(out / "pkgconfig/lept-modules.pc");
+             contains(lept_pc, "Requires: lept = ");
+             contains(lept_pc, "Cflags: -isystem ${prefix}/include");
+             require(fs::exists(out / "include/leptonica.inc"),
+                     "expected include/leptonica.inc");
+         }},
     };
 
     int failures = 0;

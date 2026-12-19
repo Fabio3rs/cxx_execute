@@ -96,8 +96,38 @@ the distinction matters.
 - Export public dependency types explicitly, for example
   `--export-dependency=nlohmann::json`. Consumers that need macros must
   include the corresponding headers.
-- Overrides include `--module`, `--header`, `--prelude`, `--namespace`,
-  `--exclude`, `--cflag`, and `--lib`.
+- Overrides include `--name` (sets both the published package/artifact name
+  and default module name, useful for standalone headers such as
+  `/usr/include/leptonica/allheaders.h`), `--module`, `--header`, `--prelude`,
+  `--namespace`, `--exclude`, `--cflag`, and `--lib`.
+
+## Macro extraction (experimental)
+
+Named modules do not export preprocessor macros. Pass `--macros` to discover
+active package macros (baseline `-E -dM` plus provenance-preserving `-E -dD`),
+probe candidates in batches through Clang's AST JSON dump (reusing the
+precompiled prefix when available), and emit C++ declarations in the interface:
+
+- `--macros=none` (default), `--macros=constants`, `--macros=types`, or
+  `--macros=constants,types`.
+- Constant macros are captured in a non-exported named detail namespace before
+  any `#undef` and re-exported with `inline constexpr auto`. String literal
+  macros are exported as `inline constexpr <char-type> NAME[] = ...;`.
+- Type-alias macros are captured with `using` before `#undef` and re-exported.
+- Collisions with already-exported global declarations, reserved identifiers,
+  keywords, include guards, and failing/recovery AST nodes are excluded and
+  recorded in `generation.json` under `"macros"`.
+- Filter candidates with `--macro-prefix=PREFIX` (repeatable) and
+  `--exclude-macro=NAME` (repeatable).
+- `--emit-macro-header` writes `include/<module>.inc` containing
+  preprocessor-only macros (function-like, variadic, token pasting,
+  stringification, context-dependent) together with their transitive package
+  dependencies.
+- `--emit-compat-header` writes `include/<module>-compat.inc` restoring
+  original package macros (excluding include guards).
+- When either `.inc` file is emitted, the companion `.pc` exposes
+  `-isystem ${prefix}/include` for consumers, while internal validation compiles
+  them with `-I` so real warnings stay visible.
 
 ## Validation and comparison
 
@@ -113,6 +143,12 @@ redeclared in another namespace. The generated facade guards such
 re-exports with
 `#if !defined(__GNUC__) || defined(__clang__) || __GNUC__ >= 15`. The
 original namespace continues to export them.
+
+GCC 14 also fails to expose enumerators of unnamed unscoped enums from the
+global module fragment through `using ::NAME;`. Pass `--gcc14-unnamed-enums`
+to emit a guarded GCC < 15 workaround that captures their promoted values in
+a non-exported detail namespace and re-exports them through an inline
+namespace while keeping plain `using ::NAME;` for Clang and GCC 15+.
 
 `--compare=ref.cppm` reads the reference interface's AST and compares its
 explicit exports by qualified name with the generated set. It reports
@@ -132,6 +168,8 @@ for comparison with the installed hand-written module.
 | File | Contents |
 |---|---|
 | `modules/<module>.cppm` | Generated source interface |
+| `include/<module>.inc` | Optional preprocessor-only macros (`--emit-macro-header`) |
+| `include/<module>-compat.inc` | Optional compatibility macros (`--emit-compat-header`) |
 | `<pkg>.modules.json` | libc++-format manifest with a `_cxx_execute` extension |
 | `pkgconfig/<pkg>-modules.pc` | Companion package metadata |
 | `generation.json` | Provenance, options, input SHA-256 digests, compiler, AST metrics, exports, exclusions, and validation |

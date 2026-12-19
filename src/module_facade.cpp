@@ -275,6 +275,29 @@ class Builder {
                        "re-export it (spell the namespace it names)");
             return;
         }
+        if (d.kind == "EnumDecl" && !d.scoped_enum &&
+            (d.name.empty() || d.name.front() == '<')) {
+            // Enumerators of an unnamed unscoped enum are direct names of the
+            // enclosing namespace (common C constant idiom, e.g. IFF_PNG).
+            bool any = false;
+            for (const auto &e : d.enumerators) {
+                if (e.empty() || reserved_identifier(e)) {
+                    continue;
+                }
+                if (!scope_problem(d.scope, e).empty()) {
+                    continue;
+                }
+                add(d.scope, d.inline_scope,
+                    {e, join_path(d.scope) + "::" + e,
+                     join_path(d.scope) + "::" + e, "EnumConstantDecl", d.file,
+                     d.line, true});
+                any = true;
+            }
+            if (!any) {
+                exclude(d, "unnamed declaration");
+            }
+            return;
+        }
         if (d.name.empty() || d.name.front() == '<') {
             exclude(d, "unnamed declaration");
             return;
@@ -307,7 +330,7 @@ class Builder {
                 add(d.scope, d.inline_scope,
                     {e, join_path(d.scope) + "::" + e,
                      join_path(d.scope) + "::" + e, "EnumConstantDecl", d.file,
-                     d.line});
+                     d.line, false});
             }
         }
     }
@@ -589,7 +612,8 @@ std::size_t Facade::exported() const {
 }
 
 std::string Facade::interface_unit(const Spec &spec,
-                                   std::string_view header) const {
+                                   std::string_view header,
+                                   std::string_view after_module_decl) const {
     std::ostringstream out;
     if (!header.empty()) {
         std::istringstream lines{std::string(header)};
@@ -605,13 +629,60 @@ std::string Facade::interface_unit(const Spec &spec,
         out << "#include " << h << '\n';
     }
     out << "\nexport module " << module_name << ";\n";
+    if (!after_module_decl.empty()) {
+        out << after_module_decl;
+    }
+    std::string sanitized_mod;
+    for (char ch : module_name) {
+        sanitized_mod +=
+            (std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_')
+                ? ch
+                : '_';
+    }
+    if (sanitized_mod.empty() ||
+        std::isdigit(static_cast<unsigned char>(sanitized_mod[0])) != 0) {
+        sanitized_mod = "m_" + sanitized_mod;
+    }
+    const std::string enum_detail_ns =
+        "cxx_make_module_" + sanitized_mod + "_enum_detail";
+    const std::string enum_inline_ns =
+        "cxx_make_module_" + sanitized_mod + "_enums";
+    if (spec.gcc14_unnamed_enums) {
+        std::vector<std::string> targets;
+        for (const auto &ns : namespaces) {
+            for (const auto &entry : ns.entries) {
+                if (entry.unnamed_enum_enumerator) {
+                    targets.push_back(entry.target);
+                }
+            }
+        }
+        if (!targets.empty()) {
+            out << "\n#if defined(__GNUC__) && !defined(__clang__) && "
+                   "__GNUC__ < 15\n"
+                << "namespace " << enum_detail_ns << " {\n";
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                out << "inline constexpr auto e_" << i << " = +" << targets[i]
+                    << ";\n";
+            }
+            out << "} // namespace " << enum_detail_ns << "\n#endif\n";
+        }
+    }
+    std::size_t enum_idx = 0;
     for (const auto &ns : namespaces) {
         out << '\n';
         auto spelled = spell(ns.path, ns.inline_path);
         out << (ns.path.empty() ? std::string("export {")
                                 : "export namespace " + spelled + " {")
             << '\n';
+        std::vector<std::pair<std::string, std::size_t>> gcc14_enums;
         for (const auto &entry : ns.entries) {
+            if (spec.gcc14_unnamed_enums && entry.unnamed_enum_enumerator) {
+                gcc14_enums.emplace_back(entry.name, enum_idx++);
+                out << "#if !defined(__GNUC__) || defined(__clang__) || "
+                       "__GNUC__ >= 15\n"
+                    << "using " << entry.target << ";\n#endif\n";
+                continue;
+            }
             bool gcc14 = gcc14_redeclared(ns.path, entry);
             if (gcc14) {
                 out << "#if !defined(__GNUC__) || defined(__clang__) || "
@@ -621,6 +692,16 @@ std::string Facade::interface_unit(const Spec &spec,
             if (gcc14) {
                 out << "#endif\n";
             }
+        }
+        if (!gcc14_enums.empty()) {
+            out << "#if defined(__GNUC__) && !defined(__clang__) && "
+                   "__GNUC__ < 15\n"
+                << "inline namespace " << enum_inline_ns << " {\n";
+            for (const auto &[ename, idx] : gcc14_enums) {
+                out << "inline constexpr auto " << ename << " = ::"
+                    << enum_detail_ns << "::e_" << idx << ";\n";
+            }
+            out << "} // inline namespace " << enum_inline_ns << "\n#endif\n";
         }
         out << (ns.path.empty() ? std::string("}")
                                 : "} // namespace " + spelled)

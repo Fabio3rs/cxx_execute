@@ -44,6 +44,9 @@ struct Spec {
     // The dump omits the declarations of a precompiled prefix of external
     // headers (see ast_prefix.hpp): references to them do not resolve.
     bool precompiled_prefix = false;
+    // Emit a GCC < 15 workaround for enumerators of unnamed unscoped enums
+    // (capture via unary + and re-export in an inline namespace).
+    bool gcc14_unnamed_enums = false;
 };
 
 struct Entry {
@@ -54,6 +57,7 @@ struct Entry {
     std::string kind; // kind of that declaration
     std::string file;
     long line = 0;
+    bool unnamed_enum_enumerator = false;
 };
 
 struct Namespace {
@@ -84,8 +88,11 @@ struct Facade {
 
     std::size_t exported() const;
     // The interface unit (.cppm). `header` is a comment placed first.
+    // `after_module_decl`, when non-empty, is inserted right after
+    // `export module <name>;` before the namespace export blocks.
     std::string interface_unit(const Spec &spec,
-                               std::string_view header = {}) const;
+                               std::string_view header = {},
+                               std::string_view after_module_decl = {}) const;
     // JSON object: exports, exclusions, covered, notes.
     std::string report() const;
 };
