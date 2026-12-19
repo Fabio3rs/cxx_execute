@@ -196,8 +196,23 @@ chmod +x sheet.cpp
 ```
 
 The generated facade stays in the local registry, where module discovery can
-find it. For source checkouts, generation controls, and supported patterns,
-see the [module generation guide](docs/module-generation.md).
+find it. For a `pkg-config` C library whose headers are not named after the
+package (or to adapt constant/type macros and emit an optional `.inc` macro
+header), combine the explicit controls:
+
+```sh
+cxx_make_module --package=lept --header=allheaders.h --module=leptonica \
+    --macros=constants,types --emit-macro-header --gcc14-unnamed-enums --publish
+```
+
+Use `--name=NAME` to override both the published package/artifact name and the
+default module name (useful for standalone headers), `--emit-compat-header` for
+the full original macro set, and omit `--gcc14-unnamed-enums` if you do not
+need GCC 14 compatibility for unnamed unscoped enums. When either `.inc` file
+is generated, the companion `.pc` exposes it via `-isystem`.
+
+For source checkouts, generation controls, and supported patterns, see the
+[module generation guide](docs/module-generation.md).
 
 ## Inspect a run
 
