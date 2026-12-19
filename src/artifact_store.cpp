@@ -29,7 +29,7 @@ constexpr std::string_view workspace_ignore =
 bool private_directory(const fs::path &path) {
     struct stat s{};
     return ::lstat(path.c_str(), &s) == 0 && S_ISDIR(s.st_mode) &&
-           s.st_uid == ::geteuid() && (s.st_mode & 0077) == 0;
+           s.st_uid == ::geteuid();
 }
 
 bool marked_workspace(const fs::path &root) {

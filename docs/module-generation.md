@@ -146,7 +146,7 @@ original package without extra search directories. It supplies its own
 `--publish` requires successful validation and installs to
 `$XDG_DATA_HOME/cxx_execute/packages/<pkg>`, or
 `~/.local/share/cxx_execute/packages/<pkg>`. Publication stages a complete
-generation in a private directory and uses `renameat2(RENAME_EXCHANGE)`
+generation in a staging directory and uses `renameat2(RENAME_EXCHANGE)`
 under a per-package lock to replace an existing generation. Interrupted or
 failed generations leave the previous package usable. Use `--force` for
 packages that already advertise modules and `--package` to select one of

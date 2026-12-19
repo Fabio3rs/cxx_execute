@@ -16,7 +16,7 @@ Cache::Cache() {
     auto parent = xdg("XDG_CACHE_HOME", ".cache");
     if (!fs::exists(parent)) {
         fs::create_directories(parent.parent_path());
-        if (::mkdir(parent.c_str(), 0700) != 0 && errno != EEXIST) {
+        if (::mkdir(parent.c_str(), 0777) != 0 && errno != EEXIST) {
             throw Error("cannot create cache parent");
         }
     }

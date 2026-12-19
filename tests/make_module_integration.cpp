@@ -360,10 +360,6 @@ int main(int argc, char **argv) {
              require(fs::exists(pkg / "modules/fx.cppm") &&
                          fs::exists(pkg / "pkgconfig/fx-modules.pc"),
                      "registry layout");
-             struct stat st{};
-             require(::stat(f.registry().c_str(), &st) == 0 &&
-                         (st.st_mode & 0077) == 0,
-                     "registry not private");
              auto before = tree_digest(pkg);
              // A failed generation leaves the valid package in place.
              f.tool({prefix.string(), "--publish", "--validate", clang,
@@ -384,6 +380,19 @@ int main(int argc, char **argv) {
                  require(name == "fx" || name.starts_with(".lock-"),
                          "leftover in registry: " + name);
              }
+         }},
+
+        {"publish_preexisting_registry_0750", [&](Fixture &f) {
+             need_clang();
+             auto data_dir = f.registry().parent_path();
+             fs::create_directories(data_dir);
+             require(::chmod(data_dir.c_str(), 0750) == 0, "chmod data_dir");
+             auto prefix = f.install();
+             auto r = f.tool({prefix.string(), "--publish", "--validate", clang}, 0);
+             contains(r.out, "Published fx");
+             require(fs::exists(f.registry() / "fx/modules/fx.cppm") &&
+                         fs::exists(f.registry() / "fx/pkgconfig/fx-modules.pc"),
+                     "registry layout");
          }},
 
         {"concurrent_publication", [&](Fixture &f) {

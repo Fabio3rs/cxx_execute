@@ -29,11 +29,9 @@ required include observations.
 
 The default cache root is `$XDG_CACHE_HOME/cxx_execute` or
 `~/.cache/cxx_execute`. Relative XDG values are ignored. The root contains
-`pch`, `binaries`, `metadata`, `temporary`, and `locks`. The user must
-own it with mode 0700, and it must be a real directory. Keep caches local to
-a user and machine. Ancestors accessible by other users must prevent them
-from writing unless protected by the sticky bit, as in `/tmp`. Unsafe
-permissions cause an error.
+`pch`, `binaries`, `metadata`, `temporary`, and `locks`. The user must own it, and it must be a real directory (not a symlink). Keep
+caches local to a user and machine. Ancestor directories must be owned by
+root or the current user. Unsafe ownership or symlinks cause an error.
 
 SHA-256 identities use length-prefixed binary serialization. The direct
 executable record associates script content and options with a published
@@ -108,7 +106,7 @@ A workspace can keep artifacts in `.cxxexecute/`, with directories such as
 directory. Select another root with `--workspace DIR` or
 `workspace = "dir"` in local or script configuration. The launcher creates
 the store when needed and runs the compiler in the original working
-directory. Private mode 0700, ownership and ancestor checks apply. Store
+directory. Ownership, real-directory, and ancestor checks apply. Store
 paths are excluded from include search observations. With managed modules,
 the launcher keeps BMIs in its store. Caller-supplied `-fmodule*` flags
 disable persistent executable caching and leave the compiler's own

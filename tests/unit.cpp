@@ -674,7 +674,7 @@ int main() {
                                      "metadata", "temporary", "locks"}) {
                 struct stat st{};
                 require(::lstat((store.root() / name).c_str(), &st) == 0 &&
-                            S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+                            S_ISDIR(st.st_mode) && st.st_uid == ::geteuid(),
                         "store directory layout");
             }
             require(read_file(store.root() / ".gitignore").ends_with("*\n"),
@@ -929,16 +929,10 @@ int main() {
             require(failed && fs::is_empty(elsewhere), "symlinked store used");
             fs::remove(workspace / ".cxxexecute");
 
-            // A store directory accessible to others is refused.
-            fs::create_directories(workspace / ".cxxexecute");
-            ::chmod((workspace / ".cxxexecute").c_str(), 0755);
-            failed = false;
-            try {
-                store.ensure();
-            } catch (const Error &) {
-                failed = true;
-            }
-            require(failed, "non-private store used");
+            // A store directory with group/other permissions owned by the user is accepted.
+            store.ensure();
+            ::chmod((workspace / ".cxxexecute").c_str(), 0750);
+            store.ensure();
         }
 
         {

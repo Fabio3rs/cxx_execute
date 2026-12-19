@@ -453,27 +453,22 @@ void require_safe_ancestors(const fs::path &directory) {
         struct stat status{};
         if (::stat(ancestor.c_str(), &status) != 0 ||
             (status.st_uid != root_status.st_uid &&
-             status.st_uid != ::geteuid()) ||
-            ((status.st_mode & 0022) != 0 && (status.st_mode & S_ISVTX) == 0)) {
+             status.st_uid != ::geteuid())) {
             throw Error("unsafe cache ancestor: " + ancestor.string());
-        }
-        // A private ancestor prevents other users reaching any descendants.
-        if (status.st_uid == ::geteuid() && (status.st_mode & 0077) == 0) {
-            break;
         }
     }
 }
 
 void private_dir(const fs::path &path) {
-    if ((::mkdir(path.c_str(), 0700) != 0) && errno != EEXIST) {
+    if ((::mkdir(path.c_str(), 0777) != 0) && errno != EEXIST) {
         throw Error("cannot create directory " + path.string());
     }
 
     struct stat s{};
     if ((::lstat(path.c_str(), &s) != 0) || !S_ISDIR(s.st_mode) ||
-        s.st_uid != ::geteuid() || ((s.st_mode & 0077) != 0U)) {
-        throw Error("unsafe cache directory (must be owned by this user, mode "
-                    "0700, not a symlink): " +
+        s.st_uid != ::geteuid()) {
+        throw Error("cache directory must be a real directory owned by this "
+                    "user: " +
                     path.string());
     }
 }

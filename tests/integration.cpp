@@ -793,11 +793,11 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              f.invoke(compilers[0], p);
 
              auto dir = f.root / "cache/cxx_execute";
-             chmod(dir.c_str(), 0777);
-             contains(f.invoke(compilers[0], p, 2).err,
-                      "unsafe cache directory");
+             chmod(dir.c_str(), 0750);
+             f.invoke(compilers[0], p);
+             chmod(dir.c_str(), 0770);
+             f.invoke(compilers[0], p);
 
-             chmod(dir.c_str(), 0700);
              fs::remove(bin);
              auto victim = f.root / "victim";
              write(victim, "untouched");
