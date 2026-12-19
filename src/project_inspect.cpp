@@ -306,8 +306,12 @@ void from_pkg_config(Project &p, const std::string &name, const Strings &path) {
     };
     std::set<std::string> inherited;
     Strings direct;
-    {
-        std::istringstream lines(pkg_config({"--print-requires", name}, path).output);
+    // Both Requires and Requires.private contribute -I flags to
+    // `pkg-config --cflags-only-I`, so subtract both to isolate this
+    // package's own include directories (e.g. tesseract has
+    // `Cflags: -I/usr/include` and `Requires.private: lept`).
+    for (const auto *req_flag : {"--print-requires", "--print-requires-private"}) {
+        std::istringstream lines(pkg_config({req_flag, name}, path).output);
         for (std::string line; std::getline(lines, line);) {
             auto words = split_words(line);
             if (!words.empty()) {

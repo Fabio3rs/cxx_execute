@@ -947,6 +947,36 @@ int main(int argc, char **argv) {
              require(fs::exists(out / "include/leptonica.inc"),
                      "expected include/leptonica.inc");
          }},
+
+        {"package_requires_private_include_dirs", [&](Fixture &f) {
+             need_clang();
+             auto dep = f.root / "dep";
+             auto main_pkg = f.root / "mainpkg";
+             auto pc_dir = f.root / "pc";
+             fs::create_directories(dep / "include/dep");
+             fs::create_directories(main_pkg / "include/mpriv");
+             fs::create_directories(pc_dir);
+             write(dep / "include/dep/dep.h",
+                   "#pragma once\nint dep_fn();\n");
+             write(main_pkg / "include/mpriv/api.h",
+                   "#pragma once\n#include <dep/dep.h>\nint mpriv_fn();\n");
+             write(pc_dir / "dep.pc",
+                   "prefix=" + dep.string() +
+                       "\nName: dep\nDescription: dep\nVersion: 1.0\n"
+                       "Cflags: -I${prefix}/include/dep -I${prefix}/include\n");
+             write(pc_dir / "mpriv.pc",
+                   "prefix=" + main_pkg.string() +
+                       "\nName: mpriv\nDescription: mpriv\nVersion: 1.0\n"
+                       "Requires.private: dep\n"
+                       "Cflags: -I${prefix}/include\n");
+             auto out = f.root / "out-mpriv";
+             auto r = f.tool({"--package=mpriv",
+                              "--pkg-config-path=" + pc_dir.string(),
+                              "--header=mpriv/api.h", "--output", out.string()},
+                             0);
+             contains(r.err, "valid with " + clang);
+             contains(read(out / "modules/mpriv.cppm"), "using ::mpriv_fn;");
+         }},
     };
 
     int failures = 0;
