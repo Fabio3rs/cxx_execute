@@ -27,6 +27,27 @@ required include observations.
 
 ## Storage and validation
 
+Set `cache_dir` in the script directory's `.cxx.conf` to keep cache writes
+in a writable workspace:
+
+```toml
+cache_dir = ".cxx-cache"
+```
+
+The path is the cache root itself. A relative value is resolved from the
+configuration file that declares it. For a one-off run, `--cache-dir DIR`
+overrides the files and resolves relative to the working directory.
+For a sandbox with a private `/tmp`, an absolute path such as
+`/tmp/cxx-cache` keeps the cache in that mount. Use a dedicated directory:
+the launcher initializes a new or empty root and marks it for future use.
+This root also holds temporary files used when `cache = "off"`.
+
+Run `cxx_execute cache stats` or `cxx_execute cache clean` from the project
+directory to use its configuration. Put `--script FILE` before `cache` to
+include a script-specific configuration, or `--cache-dir DIR` to select a
+root directly. `cache clean-workspace` operates on the workspace artifact
+store.
+
 The default cache root is `$XDG_CACHE_HOME/cxx_execute` or
 `~/.cache/cxx_execute`. Relative XDG values are ignored. The root contains
 `pch`, `binaries`, `metadata`, `temporary`, and `locks`. The user must own it, and it must be a real directory (not a symlink). Keep

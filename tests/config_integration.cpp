@@ -104,6 +104,59 @@ int main(int argc, char **argv) {
     }
 
     std::vector<Test> tests = {
+        {"configured_cache_directory",
+         [](Fixture &f) {
+             auto p = f.script("p.cpp");
+             auto conf = f.project / ".cxx.conf";
+             auto local = f.project / "nested/local-cache";
+             auto script_cache = f.project / "script-cache";
+             auto override_cache = f.root / "cli-cache";
+             write(f.global, "cache_dir = \"global-cache\"\n");
+             write(conf, "cache_dir = \"nested/local-cache\"\n");
+             require(f.value(p, {}, {}, f.root) == 0, "run with local cache");
+             require(fs::exists(local / "binaries"), "local cache root");
+             require(!fs::exists(f.root / "cache"), "default cache accessed");
+             require(!fs::exists(f.global.parent_path() / "global-cache"),
+                     "global cache accessed");
+             write(p.string() + ".cxx.conf", "cache_dir = \"script-cache\"\n");
+             require(f.value(p) == 0, "run with script cache");
+             contains(f.cli({"--script", p.string(), "cache", "stats"}).out,
+                      "binaries: 1 files");
+             f.cli({"--script", p.string(), "cache", "clean"});
+             require(fs::is_empty(script_cache / "binaries"),
+                     "script cache was not cleaned");
+             require(!fs::is_empty(local / "binaries"),
+                     "clean also reached local cache");
+             require(f.value(p, {"--cache-dir=cli-cache"}, {}, f.root) == 0,
+                     "run with CLI override");
+             require(fs::exists(override_cache / "binaries"), "CLI cache root");
+
+             f.cli({"--save-config", "--cache-dir", "saved-cache"});
+             contains(f.cli({"--dump-config"}).out,
+                      "cache_dir = \"saved-cache\"");
+             contains(f.cli({"--dump-config=effective"}).out,
+                      "cache_dir = \"" + (f.project / "saved-cache").string() +
+                          "\"");
+             require(!fs::exists(f.project / "saved-cache"),
+                     "config operations initialized cache");
+             f.cli({"--unset-config=cache_dir"});
+             contains(f.cli({"--dump-config=effective"}).out,
+                      (f.global.parent_path() / "global-cache").string());
+             f.cli({"--cache-dir=", "cache", "stats"}, 2);
+             write(conf, "cache_dir = \"\"\n");
+             contains(f.cli({"--dump-config=effective"}, 2).err,
+                      "cache_dir requires a directory");
+
+             write(conf, "");
+             fs::create_directory_symlink(local, f.project / "link");
+             contains(f.cli({"--cache-dir=link/", "cache", "stats"}, 2).err,
+                      "cache directory must be a real directory");
+             write(f.project / "existing/profiles/keep", "keep");
+             contains(f.cli({"--cache-dir=existing", "cache", "clean"}, 2).err,
+                      "configured cache directory must be empty");
+             require(fs::exists(f.project / "existing/profiles/keep"),
+                     "clean reached an unrelated directory");
+         }},
         {"layer_precedence_at_run_time",
          [](Fixture &f) {
              auto p = f.script("p.cpp", "int main(){return VALUE;}\n");

@@ -348,6 +348,14 @@ void parse(std::string_view text, const fs::path &path, Layer layer,
                     header.empty()
                         ? ""
                         : cxx::absolute(path.parent_path() / header).string();
+            } else if (key == "cache_dir") {
+                auto directory = scalar(value);
+                if (directory.empty() ||
+                    directory.find('\0') != std::string::npos) {
+                    throw Error("cache_dir requires a directory");
+                }
+                out.cache_dir =
+                    cxx::absolute(path.parent_path() / directory).string();
             } else if (key == "workspace") {
                 if (!local) {
                     throw Error("workspace is not allowed in the global "
@@ -502,6 +510,12 @@ CommandLine parse_command_line(int argc, char **argv) {
                 cl.jobs = parse_jobs(value());
             } else if (name == "--cache") {
                 cl.cache = parse_cache_mode(value());
+            } else if (name == "--cache-dir") {
+                auto directory = value();
+                if (directory.empty()) {
+                    throw Error("--cache-dir requires a directory");
+                }
+                cli.cache_dir = cxx::absolute(directory).string();
             } else if (name == "--workspace") {
                 auto directory = value();
                 if (directory.empty()) {
@@ -731,10 +745,14 @@ CommandLine parse_command_line(int argc, char **argv) {
         throw Error(scan_option +
                     " is only valid with scan, packages or modules");
     }
-    if (!cl.for_script.empty() && cli.action != "modules" &&
+    const bool cache_admin = cli.action == "stats" || cli.action == "clean";
+    if (cache_admin) {
+        cli.script = cl.for_script;
+    }
+    if (!cl.for_script.empty() && cli.action != "modules" && !cache_admin &&
         cl.config_action.empty()) {
-        throw Error("--script is only valid with modules, --dump-config, "
-                    "--save-config or --edit-config");
+        throw Error("--script is only valid with modules, cache stats, "
+                    "cache clean, --dump-config, --save-config or --edit-config");
     }
     if (cli.action == "scan") {
         if (cli.inputs.empty()) {
@@ -769,9 +787,9 @@ Layers layers_for(const CommandLine &cl) {
     if (!script.empty()) {
         layers.directory = directory_path(cxx::absolute(script).parent_path());
         layers.script = script_path(script);
-    } else if (!cl.config_action.empty() || cl.cli.action == "modules") {
-        // Without a script, the working directory's .cxx.conf: the one
-        // configuration operations and module diagnostics read there.
+    } else if (!cl.config_action.empty() || cl.cli.action == "modules" ||
+               cl.cli.action == "packages" || cl.cli.action == "stats" ||
+               cl.cli.action == "clean") {
         layers.directory = directory_path(fs::current_path());
     }
     return layers;
@@ -934,6 +952,9 @@ Options resolve(const CommandLine &cl, bool environment,
         out.cache_limit = *cl.cache_size_mb * 1024 * 1024;
     }
     out.validate_external_dependencies = out.cache_mode == CacheMode::Strict;
+    if (!cli.cache_dir.empty()) {
+        out.cache_dir = cli.cache_dir;
+    }
     if (!cli.workspace.empty()) {
         out.workspace = cli.workspace;
     }
@@ -984,7 +1005,8 @@ Options options(int argc, char **argv) {
 std::string help() {
     return R"(cxx_execute 0.1.0 — execute C++ scripts on Linux
 Usage: cxx_execute [options] [--] script.cpp [program arguments...]
-       cxx_execute cache stats|clean|clean-workspace [DIR]
+       cxx_execute [--cache-dir DIR] [--script FILE] cache stats|clean
+       cxx_execute cache clean-workspace [DIR]
        cxx_execute scan [options] source.cpp...
        cxx_execute packages find HEADER... | resolve MODULE... | refresh
        cxx_execute --dump-config[=LAYER] | --save-config[=LAYER] |
@@ -1002,6 +1024,7 @@ Usage: cxx_execute [options] [--] script.cpp [program arguments...]
                         last build of this script without checking it),
                         source (default: same source and options), strict
                         (also revalidate headers, libraries, toolchain)
+  --cache-dir DIR       Cache root (also cache_dir in configuration)
   --rebuild             Force script compilation
   --rebuild-pch         Enable and rebuild PCH, then compile the script
   --jobs N|auto         Concurrency for discovery, hashing and validation
@@ -1088,7 +1111,7 @@ Config layers, each over the previous one: global
 $XDG_CONFIG_HOME/cxx_execute/config.conf (or ~/.config/...), local .cxx.conf
 in the script's directory (shared by its scripts; no parent directory is
 searched), script.cpp.cxx.conf; then the environment, then the command line.
-Cache: $XDG_CACHE_HOME/cxx_execute.
+Default cache root: $XDG_CACHE_HOME/cxx_execute or ~/.cache/cxx_execute.
 Config cache = off|exists|source|strict sets the same policy (the former
 validate_external_dependencies = true is strict). Use --rebuild after external
 changes unless the mode is strict.

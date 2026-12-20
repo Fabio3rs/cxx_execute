@@ -76,7 +76,7 @@ int modules_command(const Options &o) {
         metrics::enable();
     }
     const auto start = Clock::now();
-    Cache cache;
+    Cache cache(o.cache_dir);
     const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     const auto &operation = o.inputs.front();
     const Strings arguments(o.inputs.begin() + 1, o.inputs.end());

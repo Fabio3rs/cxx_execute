@@ -817,7 +817,7 @@ int packages_command(const Options &o) {
     if (o.metrics) {
         metrics::enable();
     }
-    Cache cache;
+    Cache cache(o.cache_dir);
     const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     // Header lookups compare against the default include directories of
     // the selected compiler.

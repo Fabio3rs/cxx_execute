@@ -12,22 +12,52 @@
 #include <unistd.h>
 
 namespace cxx {
-Cache::Cache() {
-    auto parent = xdg("XDG_CACHE_HOME", ".cache");
-    if (!fs::exists(parent)) {
-        fs::create_directories(parent.parent_path());
-        if (::mkdir(parent.c_str(), 0777) != 0 && errno != EEXIST) {
-            throw Error("cannot create cache parent");
+Cache::Cache() : Cache(fs::path{}) {}
+
+Cache::Cache(const fs::path &directory) {
+    if (directory.empty()) {
+        auto parent = xdg("XDG_CACHE_HOME", ".cache");
+        if (!fs::exists(parent)) {
+            fs::create_directories(parent.parent_path());
+            if (::mkdir(parent.c_str(), 0777) != 0 && errno != EEXIST) {
+                throw Error("cannot create cache parent");
+            }
+        }
+        root = cxx::absolute(parent / "cxx_execute");
+    } else {
+        root = cxx::absolute(directory);
+        // A trailing slash would make lstat follow a final symlink.
+        if (root != root.root_path() && !root.has_filename()) {
+            root = root.parent_path();
+        }
+        auto existing = root.parent_path();
+        while (!existing.empty() && !fs::exists(existing)) {
+            existing = existing.parent_path();
+        }
+        if (!existing.empty()) {
+            require_safe_ancestors(fs::canonical(existing));
+            fs::create_directories(root.parent_path());
         }
     }
 
-    root = cxx::absolute(parent / "cxx_execute");
     private_dir(root);
-
     // Resolve trusted ancestor symlinks once, then keep all internal paths
     // beneath this root.
     root = fs::canonical(root);
     require_safe_ancestors(root.parent_path());
+
+    if (!directory.empty()) {
+        auto initialization = Lock::directory(root, true);
+        const auto marker = root / ".cxx-execute-cache-v1";
+        struct stat status{};
+        if (::lstat(marker.c_str(), &status) != 0) {
+            if (errno != ENOENT || !fs::is_empty(root)) {
+                throw Error("configured cache directory must be empty or "
+                            "already initialized: " + root.string());
+            }
+        }
+        private_dir(marker);
+    }
 
     for (const auto *name :
          {"pch", "binaries", "metadata", "temporary", "locks"}) {

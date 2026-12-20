@@ -2075,15 +2075,6 @@ int run(int argc, char **argv) {
     }
     log.timing("Configuration", start);
 
-    Cache cache;
-    if (o.action == "stats") {
-        cache.stats();
-        return 0;
-    }
-    if (o.action == "clean") {
-        cache.clean(0, true, log);
-        return 0;
-    }
     if (o.action == "clean-workspace") {
         // The given directory, otherwise the current one: never searched
         // upwards, and only a store this launcher created is removed.
@@ -2096,6 +2087,16 @@ int run(int argc, char **argv) {
         }
         store.remove();
         std::cout << "removed " << store.root().string() << "\n";
+        return 0;
+    }
+
+    Cache cache(o.cache_dir);
+    if (o.action == "stats") {
+        cache.stats();
+        return 0;
+    }
+    if (o.action == "clean") {
+        cache.clean(0, true, log);
         return 0;
     }
 

@@ -46,9 +46,10 @@ ones. List settings accumulate.
 
 Environment variables and then CLI options follow the file layers. Local
 configuration is loaded from the script's directory only. For administrative
-and `modules` commands without `--script`, the current directory is used.
+operations, `modules`, `packages`, `cache stats`, and `cache clean` without
+a selected script, the current directory is used.
 `sources` is script-only, `workspace` is local or script-only, and
-`cache_size_mb` is global-only. Relative `pch_header`, `workspace`,
+`cache_size_mb` is global-only. Relative `pch_header`, `workspace`, `cache_dir`,
 `module_paths`, and `sources` resolve relative to the file that declares them.
 
 ```text
@@ -185,6 +186,7 @@ configuration file when they are below it. Global paths are absolute.
 |---|---|
 | `--compiler` | `compiler` |
 | `--standard`, `--optimization` | `standard`, `optimization` |
+| `--cache-dir` | `cache_dir` |
 | `--cache-size-mb` | `cache_size_mb` (global only) |
 | `--pch FILE`, `--pch-default`, `--no-pch` | `pch`, `pch_header` |
 | `--cppflag`, `--cxxflag`, `--ldflag`, `--lib` | `cppflags`, `cxxflags`, `ldflags`, `ldlibs` |

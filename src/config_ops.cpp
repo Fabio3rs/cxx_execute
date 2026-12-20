@@ -46,6 +46,7 @@ constexpr Key keys[] = {
     {"pch", Kind::Bool},
     {"pch_header", Kind::Path},
     {"cache", Kind::Choice},
+    {"cache_dir", Kind::Path},
     {"jobs", Kind::Jobs},
     {"cache_size_mb", Kind::Integer},
     {"workspace", Kind::Path},
@@ -287,6 +288,10 @@ std::vector<Change> requested(const CommandLine &cl, Layer layer,
     }
     if (cl.cache) {
         out.push_back({"cache", quote(cache_mode_name(*cl.cache))});
+    }
+    if (!cli.cache_dir.empty()) {
+        out.push_back(
+            {"cache_dir", quote(path_text(cli.cache_dir, directory, layer))});
     }
     if (cl.jobs) {
         out.push_back(
@@ -786,6 +791,9 @@ int dump_effective(const CommandLine &cl, const Layers &layers) {
               << '\n'
               << "# cache_size_mb = " << o.cache_limit / (1024 * 1024)
               << "  (global configuration only)\n";
+    if (!o.cache_dir.empty()) {
+        std::cout << "cache_dir = " << quote(o.cache_dir) << '\n';
+    }
     if (!o.workspace.empty()) {
         std::cout << "workspace = " << quote(o.workspace) << '\n';
     } else {

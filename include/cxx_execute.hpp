@@ -212,6 +212,7 @@ struct Options {
     // cache_mode == Strict (the former configuration key's name).
     bool validate_external_dependencies = false;
     unsigned jobs = 0;     // 0 = automatic
+    std::string cache_dir; // empty: use the XDG cache root
     std::string workspace; // empty: the script's directory
     // scan: translation units; packages: operation and its arguments.
     Strings inputs;
@@ -549,6 +550,7 @@ struct Cache {
     fs::path root;
 
     explicit Cache();
+    explicit Cache(const fs::path &directory);
     fs::path lock_path(std::string_view key) const;
     void stats() const;
     // A full collection: every entry is enumerated and the oldest are

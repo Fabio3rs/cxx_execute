@@ -14,7 +14,7 @@ int scan_command(const Options &o) {
     if (o.metrics) {
         metrics::enable();
     }
-    Cache cache;
+    Cache cache(o.cache_dir);
     const auto policy = ExecutionPolicy::from_jobs(o.jobs);
     for (const auto &input : o.inputs) {
         if (!fs::is_regular_file(input)) {
