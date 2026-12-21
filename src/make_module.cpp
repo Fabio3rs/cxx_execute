@@ -32,7 +32,7 @@ struct Settings {
                                             standard = "c++23";
     std::string macros = "none";
     macro::Options macro_options;
-    Strings headers, prelude, cflags, libs, pkg_config_path;
+    Strings headers, excluded_headers, prelude, cflags, libs, pkg_config_path;
     facade::Filters filters;
     Strings validate; // compilers; empty: automatic
     bool no_validate = false, require_all = false, publish = false,
@@ -53,6 +53,15 @@ struct Settings {
 };
 
 [[noreturn]] void bad(const std::string &message) { throw Error(message, 2); }
+
+std::string_view header_path(std::string_view spelling) {
+    if (spelling.size() >= 2 &&
+        ((spelling.front() == '<' && spelling.back() == '>') ||
+         (spelling.front() == '"' && spelling.back() == '"'))) {
+        return spelling.substr(1, spelling.size() - 2);
+    }
+    return spelling;
+}
 
 Settings parse(const Strings &args) {
     Settings s;
@@ -115,6 +124,23 @@ Settings parse(const Strings &args) {
             s.gcc14_unnamed_enums = true;
         } else if (is("--header")) {
             s.headers.push_back(value("--header"));
+        } else if (is("--exclude-header") || is("--exclude-headers")) {
+            const bool list = is("--exclude-headers");
+            const std::string option = list ? "--exclude-headers" : "--exclude-header";
+            const auto input = value(option);
+            std::string_view rest = input;
+            for (;;) {
+                const auto comma = list ? rest.find(',') : std::string_view::npos;
+                auto item = trim(rest.substr(0, comma));
+                if (header_path(item).empty()) {
+                    bad(option + " requires a nonempty header");
+                }
+                s.excluded_headers.push_back(std::move(item));
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                rest.remove_prefix(comma + 1);
+            }
         } else if (is("--prelude")) {
             s.prelude.push_back(value("--prelude"));
         } else if (is("--namespace")) {
@@ -218,6 +244,22 @@ std::string excerpt(std::string_view text, std::size_t lines = 12) {
     return out;
 }
 
+std::string validation_excerpt(std::string_view text) {
+    for (std::size_t start = 0; start < text.size();) {
+        const auto end = text.find('\n', start);
+        const auto line = text.substr(start, end - start);
+        if (line.starts_with("error:") || line.starts_with("fatal error:") ||
+            line.contains(": error:") || line.contains(": fatal error:")) {
+            return excerpt(text.substr(start));
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return excerpt(text);
+}
+
 std::string sanitize_module(std::string_view name) {
     std::string out;
     for (char c : name) {
@@ -265,8 +307,10 @@ int gcc_major(const Toolchain &t) {
 struct Step {
     std::string name;
     bool ok = false;
+    int exit_code = 0;
     double ms = 0;
     std::string diagnostics;
+    std::string hint;
 };
 
 struct Validation {
@@ -288,12 +332,10 @@ Step run_step(std::string name, const Strings &args, const fs::path &scratch) {
                   std::chrono::steady_clock::now() - start)
                   .count();
     step.ok = r.code == 0;
+    step.exit_code = r.code;
     if (!step.ok) {
-        step.diagnostics = excerpt(r.stderr_output.empty() ? r.output
-                                                           : r.stderr_output);
-        if (step.diagnostics.empty()) {
-            step.diagnostics = "exit status " + std::to_string(r.code) + "\n";
-        }
+        step.diagnostics = r.stderr_output.empty() ? std::move(r.output)
+                                                   : std::move(r.stderr_output);
     }
     return step;
 }
@@ -904,6 +946,17 @@ Validation validate(const Context &c, const Toolchain &t, bool required,
         append(args, module_args);
         append(args, {"-fsyntax-only", (dir / "probe.cpp").string()});
         v.steps.push_back(run_step("names", args, dir));
+        auto &names = v.steps.back();
+        if (!names.ok && !clang && !c.spec.gcc14_unnamed_enums &&
+            gcc_major(t) == 14 &&
+            std::ranges::any_of(c.facade.namespaces, [&](const auto &ns) {
+                return std::ranges::any_of(ns.entries, [&](const auto &entry) {
+                    return entry.unnamed_enum_enumerator &&
+                           names.diagnostics.contains("using " + exported_name(ns, entry) + ";");
+                });
+            })) {
+            names.hint = "try --gcc14-unnamed-enums for missing enumerators of unnamed enums";
+        }
     }
     // Headers and import in different translation units, linked with the
     // library and the interface object, then run.
@@ -1002,8 +1055,11 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << "},\n  \"module\": " << json::quote(c.facade.module_name)
         << ",\n  \"interface\": {\"path\": " << json::quote(interface_name)
         << ", \"sha256\": " << json::quote(hash(c.interface_text)) << "}"
-        << ",\n  \"options\": {\"headers\": " << json_list(c.spec.headers)
-        << ", \"prelude\": " << json_list(c.spec.prelude)
+        << ",\n  \"options\": {\"headers\": " << json_list(c.spec.headers);
+    if (!s.excluded_headers.empty()) {
+        out << ", \"exclude-headers\": " << json_list(s.excluded_headers);
+    }
+    out << ", \"prelude\": " << json_list(c.spec.prelude)
         << ", \"roots\": " << json_list(c.spec.roots)
         << ", \"namespaces\": " << json_list(s.filters.namespaces)
         << ", \"exclude\": " << json_list(s.filters.exclude)
@@ -1108,8 +1164,15 @@ std::string generation_json(const Context &c, const std::string &interface_name)
             out << (j ? ", " : "") << "{\"name\": " << json::quote(st.name)
                 << ", \"ok\": " << (st.ok ? "true" : "false")
                 << ", \"milliseconds\": " << static_cast<long>(st.ms);
-            if (!st.diagnostics.empty()) {
-                out << ", \"diagnostics\": " << json::quote(st.diagnostics);
+            if (!st.ok) {
+                out << ", \"exit-code\": " << st.exit_code;
+                if (!st.diagnostics.empty()) {
+                    out << ", \"diagnostics\": "
+                        << json::quote(validation_excerpt(st.diagnostics));
+                }
+                if (!st.hint.empty()) {
+                    out << ", \"hint\": " << json::quote(st.hint);
+                }
             }
             out << '}';
         }
@@ -1554,28 +1617,49 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     c.spec.module_name = s.module_name.empty()
                              ? sanitize_module(c.project.name)
                              : s.module_name;
-    if (!s.headers.empty()) {
-        for (const auto &h : s.headers) {
-            bool spelled = h.starts_with('<') || h.starts_with('"');
-            c.spec.headers.push_back(spelled ? h
-                                     : inspect::header_spelling(cxx::absolute(h),
-                                                                c.project.include_dirs)
-                                               .empty()
-                                         ? "<" + h + ">"
-                                         : inspect::header_spelling(
-                                               cxx::absolute(h), c.project.include_dirs));
-        }
-    } else if (!c.project.umbrella.empty()) {
-        c.spec.headers.push_back(c.project.umbrella.front());
-    } else {
-        for (const auto &h : c.project.headers) {
-            auto spelled = inspect::header_spelling(h, c.project.include_dirs);
-            if (!spelled.empty()) {
-                c.spec.headers.push_back(spelled);
+    std::set<fs::path> excluded_paths;
+    for (const auto &header : s.excluded_headers) {
+        const auto path = fs::path(header_path(header)).lexically_normal();
+        excluded_paths.insert(path);
+        if (path.is_absolute()) {
+            const auto spelling = inspect::header_spelling(path, c.project.include_dirs);
+            if (!spelling.empty()) {
+                excluded_paths.emplace(header_path(spelling));
             }
         }
     }
+    auto selected = [&](std::string_view spelling) {
+        const auto path = fs::path(header_path(spelling)).lexically_normal();
+        return !excluded_paths.contains(path) &&
+               !excluded_paths.contains(path.filename());
+    };
+    auto add_header = [&](std::string spelling) {
+        if (!spelling.empty() && selected(spelling)) {
+            c.spec.headers.push_back(std::move(spelling));
+        }
+    };
+    if (!s.headers.empty()) {
+        for (const auto &h : s.headers) {
+            if (h.starts_with('<') || h.starts_with('"')) {
+                add_header(h);
+            } else {
+                auto spelling = inspect::header_spelling(cxx::absolute(h),
+                                                         c.project.include_dirs);
+                add_header(spelling.empty() ? "<" + h + ">" : std::move(spelling));
+            }
+        }
+    } else if (auto umbrella = std::ranges::find_if(c.project.umbrella, selected);
+               umbrella != c.project.umbrella.end()) {
+        add_header(*umbrella);
+    } else {
+        for (const auto &h : c.project.headers) {
+            add_header(inspect::header_spelling(h, c.project.include_dirs));
+        }
+    }
     if (c.spec.headers.empty()) {
+        if (!excluded_paths.empty()) {
+            throw Error("no header to build the facade from after applying header exclusions", 2);
+        }
         throw Error("no header to build the facade from (pass --header)", 2);
     }
     c.spec.prelude = s.prelude;
@@ -1600,12 +1684,7 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
         // Explicit --header entries when pkg-config pointed at a shared
         // /usr/include* directory and no package headers were discovered.
         for (const auto &spelled : c.spec.headers) {
-            std::string_view rel = spelled;
-            if (rel.size() >= 2 &&
-                ((rel.front() == '<' && rel.back() == '>') ||
-                 (rel.front() == '"' && rel.back() == '"'))) {
-                rel = rel.substr(1, rel.size() - 2);
-            }
+            auto rel = header_path(spelled);
             if (rel.empty()) {
                 continue;
             }
@@ -1759,7 +1838,12 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
                 << " with " << t.path << (required ? "" : " (informative)") << "\n";
             for (const auto &st : v.steps) {
                 if (!st.ok) {
-                    err << "  " << st.name << " failed:\n" << st.diagnostics;
+                    err << "  " << st.name << " failed (exit status "
+                        << st.exit_code << "):\n"
+                        << validation_excerpt(st.diagnostics);
+                    if (!st.hint.empty()) {
+                        err << "  " << st.hint << "\n";
+                    }
                 }
             }
             if (!v.ok() && required) {
@@ -1801,7 +1885,22 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
         err << "cxx_make_module: validation failed; nothing published\n";
         if (!s.output.empty()) {
             // The rejected attempt, for inspection, next to the output.
-            write_package(c, s.output / ".rejected");
+            const auto rejected = s.output / ".rejected";
+            write_package(c, rejected);
+            std::ostringstream log;
+            for (const auto &v : c.validations) {
+                for (const auto &st : v.steps) {
+                    if (!st.ok) {
+                        log << v.toolchain.path << " | " << st.name
+                            << " | exit status " << st.exit_code << '\n'
+                            << st.diagnostics << '\n';
+                    }
+                }
+            }
+            const auto log_path = rejected / "validation.log";
+            write_file(log_path, log.str());
+            err << "cxx_make_module: full validation diagnostics in "
+                << log_path.string() << '\n';
         }
         return 1;
     }
@@ -1850,6 +1949,8 @@ directory or a header.
                           unnamed unscoped enums (inline namespace constexpr)
   --header=H              header to include (repeatable; default: the
                           umbrella header, else every public header)
+  --exclude-header=H      skip a direct header by path or basename (repeatable)
+  --exclude-headers=H1,H2 skip a comma-separated list of direct headers
   --prelude=LINE          preprocessor line before the includes
   --namespace=NS          export only names inside NS (repeatable)
   --exclude=NAME          never export NAME or names inside it

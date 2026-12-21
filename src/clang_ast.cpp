@@ -423,6 +423,8 @@ class Collector {
                 members(d);
             } else if (key == "inner" && d.kind == "EnumDecl") {
                 enumerators(d);
+            } else if (key == "inner" && d.kind == "FunctionTemplateDecl") {
+                function_template_storage(d);
             } else {
                 reader_.skip();
             }
@@ -513,6 +515,31 @@ class Collector {
         }
         language_ = saved_language;
         exported_ = saved_exported;
+    }
+
+    void function_template_storage(Declaration &d) {
+        if (reader_.open('[', ']')) {
+            return;
+        }
+        do {
+            std::string kind, storage;
+            if (!reader_.open('{', '}')) {
+                do {
+                    auto key = reader_.string();
+                    reader_.expect(':');
+                    if (key == "kind") {
+                        kind = reader_.string();
+                    } else if (key == "storageClass") {
+                        storage = reader_.string();
+                    } else {
+                        reader_.skip();
+                    }
+                } while (!reader_.next_member('}'));
+            }
+            if (kind == "FunctionDecl" && storage == "static") {
+                d.storage = std::move(storage);
+            }
+        } while (!reader_.next_member(']'));
     }
 
     void enumerators(Declaration &d) {

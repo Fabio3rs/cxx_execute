@@ -140,6 +140,7 @@ class Builder {
     };
     std::map<Strings, Slot> exports_;
     std::set<std::string> exported_targets_;
+    std::set<std::string> targets_with_internal_linkage_;
     std::vector<const ast::Declaration *> usings_, directives_;
     std::vector<const ast::Declaration *> unresolved_usings_,
         unresolved_directives_;
@@ -155,8 +156,22 @@ class Builder {
         return it->second;
     }
 
+    void mark_internal_target(const ast::Declaration &d, const std::string &name) {
+        auto path = d.scope;
+        targets_with_internal_linkage_.insert(join_path(path) + "::" + name);
+        // Qualified lookup also sees functions declared in inline namespaces.
+        while (!path.empty() && d.inline_scope[path.size() - 1]) {
+            path.pop_back();
+            targets_with_internal_linkage_.insert(join_path(path) + "::" + name);
+        }
+    }
+
     void index() {
         for (const auto &d : dump_.declarations) {
+            if (d.storage == "static" &&
+                (d.kind == "FunctionDecl" || d.kind == "FunctionTemplateDecl")) {
+                mark_internal_target(d, d.name);
+            }
             if (!d.id.empty()) {
                 by_id_.emplace(d.id, &d);
                 if (d.kind == "NamespaceDecl") {
@@ -180,6 +195,15 @@ class Builder {
             if (defines) {
                 defining_namespaces_.insert(d.scope.empty() ? std::string()
                                                             : d.scope.front());
+            }
+        }
+        for (const auto &d : dump_.declarations) {
+            if (d.kind != "UsingShadowDecl") {
+                continue;
+            }
+            auto target = by_id_.find(d.target);
+            if (target != by_id_.end() && target->second->storage == "static") {
+                mark_internal_target(d, target->second->name);
             }
         }
     }
@@ -529,12 +553,21 @@ class Builder {
         for (auto &[path, slot] : exports_) {
             Namespace ns{path, slot.inline_path, {}};
             for (auto &[name, entry] : slot.entries) {
+                if (targets_with_internal_linkage_.contains(entry.target) ||
+                    targets_with_internal_linkage_.contains(entry.declaration)) {
+                    facade_.exclusions.push_back(
+                        {join_path(path) + "::" + name, entry.kind, entry.file,
+                         entry.line, "exported using would name a function with internal linkage"});
+                    continue;
+                }
                 if (gcc14_redeclared(path, entry)) {
                     ++gcc14;
                 }
                 ns.entries.push_back(std::move(entry));
             }
-            facade_.namespaces.push_back(std::move(ns));
+            if (!ns.entries.empty()) {
+                facade_.namespaces.push_back(std::move(ns));
+            }
         }
         facade_.notes.push_back(
             "macros are not exported by named modules: include the package's "

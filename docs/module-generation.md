@@ -91,6 +91,9 @@ the distinction matters.
   identifiers, declarations in namespaces the package does not define,
   namespace aliases, and dependency or standard-library names. Extend
   omissions with `--private-namespace`.
+- A function name is omitted when its exported `using` would also name
+  an overload with internal linkage. This omits the public overloads of
+  that name from the facade and records the reason in `generation.json`.
 - Specializations, deduction guides, and out-of-line definitions are
   available through the corresponding exported declarations.
 - Export public dependency types explicitly, for example
@@ -100,6 +103,16 @@ the distinction matters.
   and default module name, useful for standalone headers such as
   `/usr/include/leptonica/allheaders.h`), `--module`, `--header`, `--prelude`,
   `--namespace`, `--exclude`, `--cflag`, and `--lib`.
+
+Use `--exclude-header=H` repeatedly or `--exclude-headers=H1,H2` to skip
+direct includes selected by discovery or passed with `--header`. Match a
+header by its include path, absolute path, or basename. If an umbrella is
+excluded, the generator tries the next umbrella and then the remaining
+public headers. Retained headers can still include skipped headers
+transitively.
+
+Use `--prelude='#define ALGUMACOISA CONTEUDO'` to write a preprocessor line
+after `module;` and before the direct includes.
 
 ## Macro extraction (experimental)
 
@@ -137,6 +150,9 @@ with a header consumer in one unit and a module consumer in another.
 Clang also compiles headers and imports in the same unit. The AST compiler
 is required. GCC 14 or later, when installed, contributes an informational
 result unless `--require-all` is set.
+The terminal report starts at the first compiler error when one is available.
+If required validation fails with `--output=DIR`, the rejected facade and
+the full diagnostics for failed steps are saved under `DIR/.rejected`.
 
 GCC 14 cannot deduce class template arguments through a class template
 redeclared in another namespace. The generated facade guards such

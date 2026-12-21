@@ -58,6 +58,15 @@ bool shared_include_dir(const fs::path &dir) {
            s.starts_with("/usr/lib/gcc/");
 }
 
+bool dedicated_include_dir(const fs::path &dir, std::string_view package) {
+    auto path = dir.lexically_normal();
+    if (path.filename().empty()) {
+        path = path.parent_path();
+    }
+    return path.parent_path() == "/usr/include" &&
+           lower(path.filename().string()) == lower(package);
+}
+
 std::string first_line(const std::string &text) {
     auto t = trim(text);
     auto nl = t.find('\n');
@@ -223,14 +232,28 @@ void announced_modules(Project &p, const Strings &path) {
 
 void umbrella_headers(Project &p) {
     auto variants = name_variants(p.name);
-    for (const auto &h : p.headers) {
-        auto stem = lower(fs::path(h).stem().string());
-        if (std::ranges::find(variants, stem) != variants.end()) {
-            auto spelled = header_spelling(h, p.include_dirs);
-            if (!spelled.empty()) {
-                p.umbrella.push_back(spelled);
+    auto collect = [&](const Strings &names) {
+        for (const auto &h : p.headers) {
+            auto stem = lower(fs::path(h).stem().string());
+            if (std::ranges::find(names, stem) != names.end()) {
+                auto spelled = header_spelling(h, p.include_dirs);
+                if (!spelled.empty()) {
+                    p.umbrella.push_back(spelled);
+                }
             }
         }
+    };
+    collect(variants);
+    if (p.umbrella.empty()) {
+        // A versioned package may retain an unversioned umbrella basename.
+        Strings unversioned;
+        for (const auto &name : variants) {
+            const auto last = name.find_last_not_of("0123456789");
+            if (last != std::string::npos && last + 1 < name.size()) {
+                unversioned.push_back(name.substr(0, last + 1));
+            }
+        }
+        collect(unversioned);
     }
     std::ranges::sort(p.umbrella, [](const auto &a, const auto &b) {
         return a.size() != b.size() ? a.size() < b.size() : a < b;
@@ -378,7 +401,7 @@ void from_pkg_config(Project &p, const std::string &name, const Strings &path) {
     }
     find_libraries(p, lib_dirs, own_names.empty() ? lib_names : own_names);
     for (const auto &dir : p.include_dirs) {
-        if (shared_include_dir(dir)) {
+        if (shared_include_dir(dir) && !dedicated_include_dir(dir, name)) {
             list_named_headers(dir, name, p.headers, p.notes);
         } else {
             list_headers(dir, p.headers, p.notes);
@@ -881,7 +904,7 @@ Project inspect_cmake_package(const CMakeRequest &request) {
                      : chosen->type == "INTERFACE_LIBRARY" ? "header-only"
                                                           : "unknown";
     for (const auto &d : p.include_dirs) {
-        if (shared_include_dir(d)) {
+        if (shared_include_dir(d) && !dedicated_include_dir(d, p.name)) {
             list_named_headers(d, p.name, p.headers, p.notes);
         } else {
             list_headers(d, p.headers, p.notes);

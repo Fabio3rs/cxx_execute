@@ -206,6 +206,81 @@ int main(int argc, char **argv) {
     };
 
     std::vector<Test> tests{
+        {"mixed_linkage_overloads", [&](Fixture &f) {
+             need_clang();
+             auto header = f.root / "mixed.hpp";
+             write(header, "namespace mixed {\n"
+                           "inline int pick(int x) { return x; }\n"
+                           "static inline double pick(double x) { return x; }\n"
+                           "inline int choose(int x) { return x; }\n"
+                           "template<class T> static T choose(T x) { return x; }\n"
+                           "inline int public_name() { return 42; }\n}\n");
+             auto out = f.root / "out";
+             f.tool({header.string(), "--validate", clang, "--output", out.string()}, 0);
+             const auto text = read(out / "modules/mixed.cppm");
+             excludes(text, "using ::mixed::pick;");
+             excludes(text, "using ::mixed::choose;");
+             contains(text, "using ::mixed::public_name;");
+             contains(read(out / "generation.json"),
+                      "exported using would name a function with internal linkage");
+         }},
+        {"validation_reports_error_after_warnings", [&](Fixture &f) {
+             need_clang();
+             auto header = f.root / "diagnostic.hpp";
+             write(header, "struct diagnostic_api {};\n");
+             auto driver = f.root / "diagnostic-clang";
+             write(driver, "#!/bin/sh\n"
+                           "if [ \"$1\" = --version ]; then echo 'clang version 99'; exit; fi\n"
+                           "i=0\n"
+                           "while [ \"$i\" -lt 20 ]; do\n"
+                           "  echo 'fixture.cpp:1:1: warning: fixture warning' >&2\n"
+                           "  i=$((i + 1))\n"
+                           "done\n"
+                           "echo 'fixture.cpp:2:1: error: fixture error' >&2\n"
+                           "exit 1\n");
+             fs::permissions(driver, fs::perms::owner_exec, fs::perm_options::add);
+             auto out = f.root / "out";
+             auto r = f.tool({header.string(), "--validate", driver.string(),
+                              "--output", out.string()}, 1);
+             contains(r.err, "error: fixture error");
+             auto log = out / ".rejected/validation.log";
+             contains(r.err, log.string());
+             contains(read(log), "warning: fixture warning");
+             contains(read(log), "error: fixture error");
+         }},
+        {"versioned_package_umbrella", [&](Fixture &f) {
+             need_clang();
+             auto prefix = f.install("prefix", false, "fx4");
+             auto r = f.tool({prefix.string(), "--package=fx4", "--inspect"}, 0);
+             contains(r.out, "\"umbrella\": [\"<fx/fx.hpp>\"]");
+         }},
+        {"exclude_direct_headers", [&](Fixture &f) {
+             need_clang();
+             auto prefix = f.install();
+             auto headers = prefix / "include/fx";
+             write(headers / "legacy.hpp", "#error obsolete header\n");
+             write(headers / "configured.hpp",
+                   "#pragma once\n"
+                   "#ifndef FIXTURE_SETTING\n#error missing prelude\n#endif\n"
+                   "inline int configured() { return FIXTURE_SETTING; }\n");
+             auto r = f.tool({prefix.string(), "--print", "--validate", clang,
+                              "--exclude-headers=<fx/fx.hpp>, legacy.hpp",
+                              "--prelude=#define FIXTURE_SETTING 42"}, 0);
+             contains(r.out, "module;\n#define FIXTURE_SETTING 42\n#include <fx/configured.hpp>");
+             contains(r.out, "using ::configured;");
+             excludes(r.out, "#include <fx/fx.hpp>");
+             excludes(r.out, "legacy.hpp");
+
+             r = f.tool({prefix.string(), "--print", "--validate", clang,
+                         "--header=fx/fx.hpp", "--header=fx/legacy.hpp",
+                         "--exclude-header", (headers / "legacy.hpp").string()}, 0);
+             contains(r.out, "#include <fx/fx.hpp>");
+             excludes(r.out, "legacy.hpp");
+
+             r = f.tool({prefix.string(), "--header=fx/legacy.hpp",
+                         "--exclude-header=legacy.hpp"}, 2);
+             contains(r.err, "after applying header exclusions");
+         }},
         {"generate_and_consume", [&](Fixture &f) {
              need_clang();
              auto prefix = f.install();
