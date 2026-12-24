@@ -26,17 +26,7 @@ publish lept leptonica --header=allheaders.h --gcc14-unnamed-enums
 publish libxml-2.0 xml2
 publish tesseract tesseract
 publish openssl openssl --exclude-header=openssl/asn1_mac.h
-pango_header=
-read -r -a pango_flags <<< "$(pkg-config --cflags-only-I pangocairo)"
-for flag in "${pango_flags[@]}"; do
-    candidate="${flag#-I}/pango/pangocairo.h"
-    if [[ -f "$candidate" ]]; then
-        pango_header=$candidate
-        break
-    fi
-done
-: "${pango_header:?Could not find pango/pangocairo.h on the pkg-config include path}"
-publish pangocairo pangocairo --header="$pango_header"
+publish pangocairo pangocairo --header=pango/pangocairo.h
 publish icu-uc icu_uc --header=unicode/ustring.h
 publish icu-i18n icu_i18n --header=unicode/ucol.h
 

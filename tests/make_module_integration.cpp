@@ -215,15 +215,35 @@ int main(int argc, char **argv) {
                            "static inline double pick(double x) { return x; }\n"
                            "inline int choose(int x) { return x; }\n"
                            "template<class T> static T choose(T x) { return x; }\n"
+                           "template<int N> static const int local_value = N;\n"
+                           "template<int N> inline constexpr int public_value = N;\n"
+                           "const char* const local_pointer = \"value\";\n"
+                           "inline const char* const public_pointer = \"value\";\n"
+                           "namespace reexports { using mixed::local_value; }\n"
+                           "namespace detail { inline int implementation_api() { return 42; } }\n"
+                           "using detail::implementation_api;\n"
                            "inline int public_name() { return 42; }\n}\n");
              auto out = f.root / "out";
              f.tool({header.string(), "--validate", clang, "--output", out.string()}, 0);
              const auto text = read(out / "modules/mixed.cppm");
              excludes(text, "using ::mixed::pick;");
              excludes(text, "using ::mixed::choose;");
+             excludes(text, "using ::mixed::local_value;");
+             excludes(text, "using ::mixed::reexports::local_value;");
+             contains(text, "using ::mixed::public_value;");
+             excludes(text, "using ::mixed::local_pointer;");
+             contains(text, "using ::mixed::public_pointer;");
              contains(text, "using ::mixed::public_name;");
              contains(read(out / "generation.json"),
                       "exported using would name a function with internal linkage");
+             excludes(text, "using ::mixed::implementation_api;");
+             auto public_out = f.root / "public-usings";
+             f.tool({header.string(), "--validate", clang, "--output", public_out.string(),
+                     "--export-public-usings"}, 0);
+             auto exported = read(public_out / "modules/mixed.cppm");
+             contains(exported, "using ::mixed::implementation_api;");
+             excludes(exported, "using ::mixed::detail::implementation_api;");
+             excludes(exported, "using ::mixed::reexports::local_value;");
          }},
         {"validation_reports_error_after_warnings", [&](Fixture &f) {
              need_clang();
@@ -254,6 +274,30 @@ int main(int argc, char **argv) {
              auto prefix = f.install("prefix", false, "fx4");
              auto r = f.tool({prefix.string(), "--package=fx4", "--inspect"}, 0);
              contains(r.out, "\"umbrella\": [\"<fx/fx.hpp>\"]");
+         }},
+        {"explicit_header_on_required_include_path", [&](Fixture &f) {
+             need_clang();
+             auto prefix = f.root / "fixture";
+             auto inc = prefix / "include";
+             auto pc = prefix / "lib/pkgconfig";
+             write(inc / "surface/api.hpp", "#pragma once\n"
+                   "#include <internal/dep.hpp>\n"
+                   "inline int facade_value() { return dependency_value(); }\n");
+             write(inc / "internal/dep.hpp", "#pragma once\n"
+                   "inline int dependency_value() { return 42; }\n");
+             write(pc / "header_dep.pc", "Name: header_dep\n"
+                   "Description: transitive include path\nVersion: 1\n"
+                   "Cflags: -I" + inc.string() + "\n");
+             write(pc / "header_facade.pc", "Name: header_facade\n"
+                   "Description: facade without its own Cflags\nVersion: 1\n"
+                   "Requires: header_dep\n");
+             f.env["PKG_CONFIG_PATH"] = pc.string();
+             auto out = f.root / "out";
+             f.tool({"--package=header_facade", "--header=surface/api.hpp",
+                     "--validate", clang, "--output", out.string()}, 0);
+             auto facade = read(out / "modules/header_facade.cppm");
+             contains(facade, "using ::facade_value;");
+             excludes(facade, "using ::dependency_value;");
          }},
         {"opencv_static_operator_wrappers", [&](Fixture &f) {
              need_clang();
@@ -940,7 +984,7 @@ int main(int argc, char **argv) {
              auto out = f.root / "out";
              f.tool({(inc / "mfx.h").string(), "--name", "mfx",
                      "--macros=constants,types", "--emit-macro-header",
-                     "--emit-compat-header", "--output", out.string()},
+                     "--emit-compat-header", "--output", out.string(), "--publish"},
                     0);
              auto cppm = read(out / "modules/mfx.cppm");
              contains(cppm, "export module mfx;");
@@ -1007,6 +1051,15 @@ int main(int argc, char **argv) {
              checked({clang, "-std=c++23", "-fmodule-file=mfx=" + pcm.string(),
                       "-isystem", (out / "include").string(), "-fsyntax-only",
                       user.string()});
+             auto launcher = fs::path(exe).parent_path() / "cxx_execute";
+             auto probe = dir / "plain.cpp";
+             write(probe, "int main() {}\n");
+             if (run({launcher.string(), "scan", "--compiler", clang,
+                      "--backend=clang", probe.string()}, f.env, dir).code == 0) {
+                 auto launched = checked({launcher.string(), "--compiler", clang,
+                                          "--verbose", user.string()}, f.env, dir);
+                 contains(launched.err, "Auto-link: mfx-modules");
+             }
          }},
 
         {"macro_extraction_openssl_sha", [&](Fixture &f) {

@@ -77,6 +77,7 @@ Result pkg_config(const Strings &args, const Strings &path = {},
 // A header's spelling relative to the include directory containing it,
 // e.g. "<xlnt/xlnt.hpp>"; empty when none contains it.
 std::string header_spelling(const fs::path &header, const Strings &include_dirs);
+bool package_include_dir(const fs::path &dir, std::string_view package);
 
 // Directories the linker searches without -L (from the compiler driver
 // when given, otherwise the usual system directories).

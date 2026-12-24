@@ -47,6 +47,7 @@ struct Spec {
     // Emit a GCC < 15 workaround for enumerators of unnamed unscoped enums
     // (capture via unary + and re-export in an inline namespace).
     bool gcc14_unnamed_enums = false;
+    bool export_public_usings = false;
 };
 
 struct Entry {

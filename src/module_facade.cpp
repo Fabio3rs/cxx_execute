@@ -71,11 +71,16 @@ bool const_object(const ast::Declaration &d) {
         return true;
     }
     std::string_view type = d.type;
-    if (type.ends_with(" const") || type == "const") {
+    if (type.ends_with(" const") || type.ends_with("*const") || type == "const") {
         return true;
     }
     return type.starts_with("const ") &&
            type.find_first_of("*&(") == std::string_view::npos;
+}
+
+bool internal_const_object(const ast::Declaration &d) {
+    return d.kind == "VarDecl" && !d.inline_specified &&
+           d.storage != "extern" && const_object(d);
 }
 
 bool covered_kind(std::string_view kind) {
@@ -216,7 +221,8 @@ class Builder {
     }
 
     // Why names in this scope are not exported; empty when they may be.
-    std::string scope_problem(const Strings &scope, const std::string &name) {
+    std::string scope_problem(const Strings &scope, const std::string &name,
+                              bool through_using = false) {
         for (const auto &part : scope) {
             if (part.empty()) {
                 return "internal linkage (anonymous namespace)";
@@ -225,7 +231,7 @@ class Builder {
         for (const auto &part : scope) {
             auto l = lower(part);
             for (const auto &suffix : private_suffixes_) {
-                if (l.ends_with(suffix)) {
+                if (!through_using && l.ends_with(suffix)) {
                     return "implementation namespace '" + part + "'";
                 }
             }
@@ -239,7 +245,7 @@ class Builder {
                 return "excluded by the filter '" + prefix + "'";
             }
         }
-        if (!namespaces_.empty() &&
+        if (!through_using && !namespaces_.empty() &&
             std::ranges::none_of(namespaces_, [&](const std::string &p) {
                 return prefix_of(p, full);
             })) {
@@ -334,8 +340,7 @@ class Builder {
             exclude(d, "internal linkage (static)");
             return;
         }
-        if (d.kind == "VarDecl" && !d.inline_specified &&
-            d.storage != "extern" && const_object(d)) {
+        if (internal_const_object(d)) {
             exclude(d, "internal linkage (namespace-scope const variable "
                        "that is not inline); an exported using-declaration "
                        "cannot name it");
@@ -385,7 +390,11 @@ class Builder {
                 continue;
             }
             auto target_name = qualified(*target);
-            if (!exported_targets_.contains(target_name)) {
+            const bool public_using = spec_.export_public_usings &&
+                owned(target->file) && target->storage != "static" &&
+                !internal_const_object(*target) && !reserved_identifier(name) &&
+                scope_problem(target->scope, name, true).empty();
+            if (!exported_targets_.contains(target_name) && !public_using) {
                 exclude(*u, "names " + target_name + ", which is not exported", shown);
                 continue;
             }

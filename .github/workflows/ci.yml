@@ -102,3 +102,28 @@ jobs:
           sh tests/run-isolated.sh library-module-smoke \
             bash "$PWD/tests/library_module_smoke.sh" \
             "$PWD/build-ci/cxx_execute" "$PWD/build-ci/cxx_make_module" /usr/bin/clang++-20
+
+      - name: Report real-library compatibility
+        run: |
+          build-ci/cxx_execute --compiler /usr/bin/clang++-20 --no-pch \
+            --cache-dir "$RUNNER_TEMP/library-matrix-runner-cache" \
+            tests/library_matrix/run.cpp build-ci/cxx_execute build-ci/cxx_make_module \
+            --compiler /usr/bin/clang++-20 --jobs 2 \
+            --case xml2 --case cairo --case tiff --case sqlite3 \
+            --output "$RUNNER_TEMP/library-module-matrix"
+      - name: Summarize compatibility
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/library-module-matrix/report.md"
+          if test -f "$report"; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Preserve library matrix results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: library-module-matrix
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/library-module-matrix/report.*
+            ${{ runner.temp }}/library-module-matrix/*/*.log
+            ${{ runner.temp }}/library-module-matrix/*/output-*/

@@ -102,6 +102,11 @@ the distinction matters.
   competing wrappers. Public `MatExpr` overloads are still exported.
 - Specializations, deduction guides, and out-of-line definitions are
   available through the corresponding exported declarations.
+- `--export-public-usings` follows a public using-declaration to an owned
+  declaration in an implementation namespace. The facade exports the public
+  name in its public scope. This covers libraries such as oneTBB, whose public
+  algorithms refer to implementation names. Normal linkage and exclusion
+  checks still apply.
 - Export public dependency types explicitly, for example
   `--export-dependency=nlohmann::json`. Consumers that need macros must
   include the corresponding headers.
@@ -247,3 +252,5 @@ package. Older private installations are retained, and the registry
 does not automatically choose among arbitrary ABI or package-manager
 profiles. Private installation keys track tree metadata and configuration
 arguments, with limited visibility into external build inputs.
+
+See [real-library testing](real-library-testing.md) for the optional compatibility matrix.

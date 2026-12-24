@@ -190,6 +190,12 @@ pkg-config binary, search directories, and each file record, so even an
 in-place edit to a `.pc` file invalidates the index. Its key includes the
 `PKG_CONFIG_*` variables. Module discovery does not use dpkg.
 
+When the scanner encounters a missing `<module>.inc` or
+`<module>-compat.inc`, auto-link can find the corresponding file in a
+published registry package. The launcher retrieves the companion package's
+flags and rescans the consumer. This works with the include before or after
+the import. The include name follows the logical module name.
+
 ## Project and installed interfaces
 
 Project interfaces use the program's flags, including its script-directory

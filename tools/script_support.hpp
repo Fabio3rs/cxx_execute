@@ -156,7 +156,8 @@ struct Process {
     Clock::time_point start;
 
     Process(const Args &args, Env env = environment(), const fs::path &cwd = {},
-            const std::string &input = "", bool measure = false) {
+            const std::string &input = "", bool measure = false,
+            bool separate_session = false) {
         require(!args.empty(), "Empty command");
         write(io.path / "in", input);
         write(io.path / "out", "");
@@ -207,7 +208,8 @@ struct Process {
 
         posix_spawnattr_t attr;
         posix_spawnattr_init(&attr);
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        posix_spawnattr_setflags(
+            &attr, separate_session ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP);
         posix_spawnattr_setpgroup(&attr, 0);
 
         start = Clock::now();

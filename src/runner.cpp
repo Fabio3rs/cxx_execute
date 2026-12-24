@@ -144,7 +144,9 @@ class Invocation {
     // Stage 2.
     void discover_toolchain();
     PackageResolver &resolver();
+    ModuleResolver &module_resolver();
     void apply_packages(const Strings &modules);
+    Strings module_header_packages(const std::vector<DependencyScanResult> &results);
     void scan_dependencies();
     void apply_scan(BuildUnit &unit, DependencyScanResult result);
     void scan_units(const std::vector<std::size_t> &which);
@@ -509,6 +511,49 @@ PackageResolver &Invocation::resolver() {
     return *resolver_;
 }
 
+ModuleResolver &Invocation::module_resolver() {
+    if (!modules_) {
+        modules_ = std::make_unique<ModuleResolver>(
+            o_, base_compiler_, cache_, log_, policy_);
+    }
+    return *modules_;
+}
+
+Strings Invocation::module_header_packages(
+    const std::vector<DependencyScanResult> &results) {
+    Strings packages;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        for (const auto &missing : results[i].missing) {
+            const fs::path header(missing.spelling);
+            if (header.has_parent_path() || header.extension() != ".inc") {
+                continue;
+            }
+            auto name = header.stem().string();
+            if (name.ends_with("-compat")) {
+                name.resize(name.size() - std::string_view("-compat").size());
+            }
+            auto &modules = module_resolver();
+            const auto match = modules.find(name, units_[i].source.parent_path());
+            if (!match.provider || match.provider->manifest.empty()) {
+                continue;
+            }
+            const auto &p = *match.provider;
+            const bool published = std::ranges::any_of(
+                modules.search_path(), [&](const auto &path) {
+                    return path.origin == "registry" && path.directory == p.directory;
+                });
+            if (!published || !safe_file(p.directory / "include" / header)) {
+                continue;
+            }
+            resolver().add_search_directories(p.pkg_config_path);
+            if (resolver().resolve_modules(p.packages).confidence == Confidence::Reliable) {
+                append(packages, p.packages);
+            }
+        }
+    }
+    return packages;
+}
+
 // The flags of every selected module replace earlier package flags; the
 // toolchain is identified again with them, so they are classified and part
 // of every identity (PCH, objects, interfaces, binary).
@@ -665,7 +710,14 @@ void Invocation::scan_dependencies() {
     auto results = scan({});
     log_.timing("Dependency scan", begin);
 
-    if (o_.auto_link) {
+    // A missing generated .inc can hide all imports from P1689. Use the
+    // scanner's missing-header list before compiling: some compilers
+    // diagnose the unresolved module first, masking the missing include.
+    Strings companion_packages;
+    if (o_.modules && o_.auto_link_policy != FeaturePolicy::Disabled) {
+        companion_packages = module_header_packages(results);
+    }
+    if (o_.auto_link || !companion_packages.empty()) {
         // Package flags change the preprocessing environment (include
         // directories, macros): scan again until the selection is stable.
         begin = Clock::now();
@@ -677,6 +729,18 @@ void Invocation::scan_dependencies() {
                 }
             }
             const auto chosen = selected.size();
+            if (o_.modules && round > 0) {
+                for (const auto &pkg : module_header_packages(results)) {
+                    if (std::ranges::find(companion_packages, pkg) == companion_packages.end()) {
+                        companion_packages.push_back(pkg);
+                    }
+                }
+            }
+            for (const auto &pkg : companion_packages) {
+                if (std::ranges::find(selected, pkg) == selected.end()) {
+                    selected.push_back(pkg);
+                }
+            }
             auto outcome = resolver().resolve_missing(results, scan);
             for (const auto &r : outcome.resolutions) {
                 if (r.confidence != Confidence::Reliable) {
@@ -957,17 +1021,14 @@ void Invocation::resolve_modules() {
             if (attempted.contains(name)) {
                 continue;
             }
-            if (!modules_) {
-                modules_ = std::make_unique<ModuleResolver>(
-                    o_, base_compiler_, cache_, log_, policy_);
-            }
+            auto &modules = module_resolver();
             searched = true;
             // A prebuilt interface this compiler cannot read is rejected
             // and the search goes on below it.
             ProviderSearch search;
             bool accepted_prebuilt = false;
             for (std::size_t tries = 0;; ++tries) {
-                search = modules_->find(name, dir, rejected);
+                search = modules.find(name, dir, rejected);
                 if (tries > rejected.size()) {
                     throw Error("module " + name +
                                     ": the provider search "

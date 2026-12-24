@@ -401,7 +401,7 @@ void from_pkg_config(Project &p, const std::string &name, const Strings &path) {
     }
     find_libraries(p, lib_dirs, own_names.empty() ? lib_names : own_names);
     for (const auto &dir : p.include_dirs) {
-        if (shared_include_dir(dir) && !dedicated_include_dir(dir, name)) {
+        if (!package_include_dir(dir, name)) {
             list_named_headers(dir, name, p.headers, p.notes);
         } else {
             list_headers(dir, p.headers, p.notes);
@@ -537,6 +537,10 @@ std::string header_spelling(const fs::path &header, const Strings &include_dirs)
         }
     }
     return best;
+}
+
+bool package_include_dir(const fs::path &dir, std::string_view package) {
+    return !shared_include_dir(dir) || dedicated_include_dir(dir, package);
 }
 
 bool default_library_dir(const fs::path &dir) {

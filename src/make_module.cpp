@@ -37,7 +37,8 @@ struct Settings {
     Strings validate; // compilers; empty: automatic
     bool no_validate = false, require_all = false, publish = false,
          inspect_only = false, print = false, force = false,
-         gcc14_unnamed_enums = false, disable_wrap_static = false;
+         gcc14_unnamed_enums = false, disable_wrap_static = false,
+         export_public_usings = false;
     // Explicit CMake operations.
     std::string cmake_package, cmake_target, build_compiler;
     fs::path compare; // an existing interface to compare the names with
@@ -124,6 +125,8 @@ Settings parse(const Strings &args) {
             s.gcc14_unnamed_enums = true;
         } else if (a == "--disable-wrap-static") {
             s.disable_wrap_static = true;
+        } else if (a == "--export-public-usings") {
+            s.export_public_usings = true;
         } else if (is("--header")) {
             s.headers.push_back(value("--header"));
         } else if (is("--exclude-header") || is("--exclude-headers")) {
@@ -1182,6 +1185,7 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << ", \"gcc14-unnamed-enums\": "
         << (s.gcc14_unnamed_enums ? "true" : "false")
         << ", \"disable-wrap-static\": " << (s.disable_wrap_static ? "true" : "false")
+        << ", \"export-public-usings\": " << (s.export_public_usings ? "true" : "false")
         << ", \"recovered-operators\": " << json_list(c.recovered_operators)
         << ", \"std\": " << json::quote(s.standard)
         << ", \"compile-flags\": " << json_list(c.compile_flags)
@@ -1718,6 +1722,7 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     // --name overrides the inferred package name (e.g. a standalone header
     // whose stem is "allheaders") and defaults the module name unless --module
     // was given explicitly.
+    const auto discovered_name = c.project.name;
     if (!s.name.empty()) {
         check_component(s.name, "name");
         c.project.name = s.name;
@@ -1774,45 +1779,7 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     c.spec.prelude = s.prelude;
     c.spec.filters = s.filters;
     c.spec.gcc14_unnamed_enums = s.gcc14_unnamed_enums;
-    // The package's headers: its include directories, or the listed
-    // headers' directories when the include directory is shared.
-    std::set<std::string> roots;
-    for (const auto &d : c.project.include_dirs) {
-        bool shared = d == "/usr/include" || d == "/usr/local/include" ||
-                      d.starts_with("/usr/include/");
-        if (!shared) {
-            roots.insert(d);
-        }
-    }
-    if (roots.empty()) {
-        for (const auto &h : c.project.headers) {
-            roots.insert(fs::path(h).parent_path().string());
-        }
-    }
-    if (roots.empty()) {
-        // Explicit --header entries when pkg-config pointed at a shared
-        // /usr/include* directory and no package headers were discovered.
-        for (const auto &spelled : c.spec.headers) {
-            auto rel = header_path(spelled);
-            if (rel.empty()) {
-                continue;
-            }
-            std::error_code ec;
-            fs::path rp(rel);
-            if (rp.is_absolute() && fs::is_regular_file(rp, ec)) {
-                roots.insert(rp.parent_path().string());
-                continue;
-            }
-            for (const auto &d : c.project.include_dirs) {
-                auto candidate = fs::path(d) / rp;
-                if (fs::is_regular_file(candidate, ec)) {
-                    roots.insert(candidate.parent_path().string());
-                    break;
-                }
-            }
-        }
-    }
-    c.spec.roots.assign(roots.begin(), roots.end());
+    c.spec.export_public_usings = s.export_public_usings;
     // Consumer flags: the package's metadata, never its private build flags.
     for (const auto &f : c.project.cflags) {
         c.compile_flags.push_back(f);
@@ -1823,6 +1790,74 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
         }
     }
     append(c.compile_flags, s.cflags);
+    // The package's headers: its include directories, or the listed
+    // headers' directories when the include directory is shared.
+    std::set<std::string> roots;
+    for (const auto &d : c.project.include_dirs) {
+        if (inspect::package_include_dir(d, discovered_name)) {
+            roots.insert(d);
+        }
+    }
+    if (roots.empty()) {
+        for (const auto &h : c.project.headers) {
+            roots.insert(fs::path(h).parent_path().string());
+        }
+    }
+    if (roots.empty() || !s.headers.empty()) {
+        // Explicit headers can use an include path from Requires, a sysroot,
+        // or the compiler's multiarch directories. Resolve the selected
+        // files without marking all search directories as package-owned.
+        Strings command{c.ast_compiler.path, "-std=" + s.standard};
+        append(command, c.compile_flags);
+        append(command, {"-E", "-v", "-x", "c++", "/dev/null"});
+        const auto search = process(ProcessSpec{command, {}, false});
+        Strings search_dirs;
+        std::istringstream lines(search.stderr_output);
+        bool in_search = false;
+        for (std::string line; std::getline(lines, line);) {
+            if (line.find("search starts here:") != std::string::npos) {
+                in_search = true;
+            } else if (line.find("End of search list.") != std::string::npos) {
+                break;
+            } else if (in_search) {
+                search_dirs.push_back(trim(line));
+            }
+        }
+        for (const auto &spelled : c.spec.headers) {
+            const fs::path relative(header_path(spelled));
+            if (relative.empty()) {
+                continue;
+            }
+            auto add_root = [&](const fs::path &candidate) {
+                std::error_code ec;
+                if (!fs::is_regular_file(candidate, ec)) {
+                    return false;
+                }
+                const auto resolved = fs::canonical(candidate, ec);
+                const auto &path = ec ? candidate : resolved;
+                if (std::ranges::none_of(roots, [&](const std::string &root) {
+                        return within(path, root);
+                    })) {
+                    // A directly named top-level system header does not own
+                    // its entire shared include directory.
+                    const auto dir = path.parent_path();
+                    roots.insert((dir == "/usr/include" ||
+                                  dir == "/usr/local/include" ? path : dir).string());
+                }
+                return true;
+            };
+            if (relative.is_absolute()) {
+                add_root(relative);
+            } else {
+                for (const auto &dir : search_dirs) {
+                    if (add_root(fs::path(dir) / relative)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    c.spec.roots.assign(roots.begin(), roots.end());
     c.link_flags = c.project.libs;
     append(c.link_flags, s.libs);
     if (!c.project.library_dir.empty() && !c.project.library_dir_is_default &&
@@ -2067,6 +2102,8 @@ directory or a header.
   --exclude=NAME          never export NAME or names inside it
   --private-namespace=S   another implementation-namespace suffix
   --export-dependency=N   re-export a dependency's name N
+  --export-public-usings  expose owned declarations named by public using-declarations,
+                          including targets in implementation namespaces
   --cflag=F, --lib=F      extra compile / link flags
   --pkg-config-path=DIR   extra PKG_CONFIG_PATH entry
   --compiler=C            Clang driver for the AST (default clang++)

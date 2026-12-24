@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(ENABLE_TESTS "Build and run tests" ON)
+option(ENABLE_LIBRARY_MATRIX "Register the optional real-library module matrix" OFF)
+set(CXX_EXECUTE_LIBRARY_MATRIX_ARGS "" CACHE STRING
+  "Semicolon-separated arguments for the real-library matrix")
 option(ENABLE_SANITIZERS "Enable address and undefined behavior sanitizers" OFF)
 set(CXX_EXECUTE_SANITIZERS "" CACHE STRING
   "Explicit -fsanitize= list (e.g. thread); overrides ENABLE_SANITIZERS")
@@ -55,6 +58,8 @@ install(FILES
   docs/configuration.md
   docs/module-discovery.md
   docs/module-generation.md
+  docs/module-compatibility.md
+  docs/real-library-testing.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 install(FILES
   benchmarks/RESULTS.md
@@ -122,4 +127,15 @@ if(ENABLE_TESTS)
   add_script_test(module_real_libraries 1800
     $<TARGET_FILE:cxx_execute> $<TARGET_FILE:cxx_make_module>)
   add_script_test(make_module_integration 900 $<TARGET_FILE:cxx_make_module>)
+  if(ENABLE_LIBRARY_MATRIX)
+    add_isolated_test(library_module_matrix $<TARGET_FILE:cxx_execute>
+      --compiler "${CMAKE_CXX_COMPILER}" --no-pch --workspace .
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/library_matrix/run.cpp"
+      $<TARGET_FILE:cxx_execute> $<TARGET_FILE:cxx_make_module>
+      --compiler "${CMAKE_CXX_COMPILER}"
+      --output "${CMAKE_CURRENT_BINARY_DIR}/library-module-matrix"
+      ${CXX_EXECUTE_LIBRARY_MATRIX_ARGS})
+    set_tests_properties(library_module_matrix PROPERTIES
+      LABELS "real-libraries" RUN_SERIAL TRUE TIMEOUT 7200)
+  endif()
 endif()
