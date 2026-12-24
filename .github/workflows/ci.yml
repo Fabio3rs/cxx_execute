@@ -71,3 +71,34 @@ jobs:
         run: >-
           build-ci/cxx_execute --compiler ${{ matrix.cxx }} --no-pch
           examples/print.cpp CI
+
+  library-module-smoke:
+    name: Ubuntu 24.04 / real library modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install library and toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++-14 clang-20 clang-tools-20 pkg-config \
+            libopencv-dev libleptonica-dev libxml2-dev libtesseract-dev \
+            libicu-dev libssl-dev libpango1.0-dev libcairo2-dev \
+            libglib2.0-dev libtiff-dev libsqlite3-dev
+
+      - name: Build
+        run: |
+          cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-20 -DENABLE_TESTS=OFF
+          cmake --build build-ci --parallel "$(nproc)"
+
+      - name: Generate, publish and consume library modules
+        run: |
+          sh tests/run-isolated.sh library-module-smoke \
+            bash "$PWD/tests/library_module_smoke.sh" \
+            "$PWD/build-ci/cxx_execute" "$PWD/build-ci/cxx_make_module" /usr/bin/clang++-20
