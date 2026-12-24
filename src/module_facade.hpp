@@ -92,7 +92,8 @@ struct Facade {
     // `export module <name>;` before the namespace export blocks.
     std::string interface_unit(const Spec &spec,
                                std::string_view header = {},
-                               std::string_view after_module_decl = {}) const;
+                               std::string_view after_module_decl = {},
+                               std::string_view before_module_decl = {}) const;
     // JSON object: exports, exclusions, covered, notes.
     std::string report() const;
 };

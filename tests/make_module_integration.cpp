@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <map>
 
 #include "../tools/script_support.hpp"
@@ -253,6 +254,50 @@ int main(int argc, char **argv) {
              auto prefix = f.install("prefix", false, "fx4");
              auto r = f.tool({prefix.string(), "--package=fx4", "--inspect"}, 0);
              contains(r.out, "\"umbrella\": [\"<fx/fx.hpp>\"]");
+         }},
+        {"opencv_static_operator_wrappers", [&](Fixture &f) {
+             need_clang();
+             if (run({"pkg-config", "--exists", "opencv4"}).code != 0) {
+                 throw Skip("no pkg-config package 'opencv4'");
+             }
+             auto pkg_flags = [](const char *option) {
+                 std::istringstream stream(checked({"pkg-config", option, "opencv4"}).out);
+                 return Args(std::istream_iterator<std::string>(stream), {});
+             };
+             auto flags = pkg_flags("--cflags");
+             auto libs = pkg_flags("--libs");
+             const std::string consumer =
+                 "import opencv4;\n"
+                 "int main() {\n"
+                 "  cv::Mat1f a(1, 1, 2.f), b(1, 1, 3.f);\n"
+                 "  cv::Mat1f sum = a + b;\n"
+                 "  a += b + b; a -= 2.; a *= 2.; a /= 3.;\n"
+                 "  cv::min(a, 5., a);\n"
+                 "  cv::Vec3b pixel{2, 3, 4}; pixel *= 2.f;\n"
+                 "  auto i = a.begin() + 1;\n"
+                 "  auto box = cv::Rect(0, 0, 4, 4) & cv::Rect(2, 2, 4, 4);\n"
+                 "  return sum(0) == 5 && a(0) == 4 && box.area() == 4 &&\n"
+                 "         i == a.end() && pixel[0] == 4 && cvRound(3.6) == 4 ? 0 : 1;\n"
+                 "}\n";
+             for (const bool disabled : {false, true}) {
+                 const auto out = f.root / (disabled ? "disabled" : "enabled");
+                 Args args{"--package=opencv4", "--validate", clang, "--output", out.string()};
+                 if (disabled) {
+                     args.push_back("--disable-wrap-static");
+                 }
+                 f.tool(args, 0);
+                 auto interface = out / "modules/opencv4.cppm";
+                 const auto generated = read(interface);
+                 contains(generated, "extern \"C++\" MatExpr operator+(");
+                 if (disabled) {
+                     excludes(generated, "cxx_make_module_static_operators");
+                 } else {
+                     contains(generated, "cxx_make_module_static_operators");
+                 }
+                 auto source = f.root / (disabled ? "opencv_mixed.cpp" : "opencv_import.cpp");
+                 write(source, (disabled ? "#include <opencv2/core.hpp>\n" : "") + consumer);
+                 consume(f, interface, source, flags, libs, 0, "opencv4");
+             }
          }},
         {"exclude_direct_headers", [&](Fixture &f) {
              need_clang();

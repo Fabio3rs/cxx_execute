@@ -94,6 +94,12 @@ the distinction matters.
 - A function name is omitted when its exported `using` would also name
   an overload with internal linkage. This omits the public overloads of
   that name from the facade and records the reason in `generation.json`.
+- The OpenCV 4 facade recovers public `MatExpr` operators and `min`/`max`
+  overloads individually. It also supplies forwarding wrappers for selected
+  static matrix, rectangle, vector and iterator operations, and for
+  `cvRound`. Use `--disable-wrap-static` for consumers that also
+  include the OpenCV headers and need the original static overloads without
+  competing wrappers. Public `MatExpr` overloads are still exported.
 - Specializations, deduction guides, and out-of-line definitions are
   available through the corresponding exported declarations.
 - Export public dependency types explicitly, for example

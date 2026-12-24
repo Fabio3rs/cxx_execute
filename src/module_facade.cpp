@@ -646,7 +646,8 @@ std::size_t Facade::exported() const {
 
 std::string Facade::interface_unit(const Spec &spec,
                                    std::string_view header,
-                                   std::string_view after_module_decl) const {
+                                   std::string_view after_module_decl,
+                                   std::string_view before_module_decl) const {
     std::ostringstream out;
     if (!header.empty()) {
         std::istringstream lines{std::string(header)};
@@ -661,6 +662,7 @@ std::string Facade::interface_unit(const Spec &spec,
     for (const auto &h : spec.headers) {
         out << "#include " << h << '\n';
     }
+    out << before_module_decl;
     out << "\nexport module " << module_name << ";\n";
     if (!after_module_decl.empty()) {
         out << after_module_decl;

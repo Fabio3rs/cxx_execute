@@ -37,7 +37,7 @@ struct Settings {
     Strings validate; // compilers; empty: automatic
     bool no_validate = false, require_all = false, publish = false,
          inspect_only = false, print = false, force = false,
-         gcc14_unnamed_enums = false;
+         gcc14_unnamed_enums = false, disable_wrap_static = false;
     // Explicit CMake operations.
     std::string cmake_package, cmake_target, build_compiler;
     fs::path compare; // an existing interface to compare the names with
@@ -122,6 +122,8 @@ Settings parse(const Strings &args) {
             s.macro_options.emit_compat_header = true;
         } else if (a == "--gcc14-unnamed-enums") {
             s.gcc14_unnamed_enums = true;
+        } else if (a == "--disable-wrap-static") {
+            s.disable_wrap_static = true;
         } else if (is("--header")) {
             s.headers.push_back(value("--header"));
         } else if (is("--exclude-header") || is("--exclude-headers")) {
@@ -370,6 +372,7 @@ struct Context {
     ast::DumpResult dump;
     Toolchain ast_compiler;
     std::string interface_text;
+    Strings recovered_operators;
     std::vector<Validation> validations;
     Strings compile_flags; // consumer flags for the interface
     Strings link_flags;
@@ -389,6 +392,106 @@ std::string exported_name(const facade::Namespace &ns, const facade::Entry &e) {
     return out + "::" + e.name;
 }
 
+// OpenCV's namespace-level MatExpr operators share names with unrelated
+// static overloads. Recover the declared MatExpr signatures individually.
+// Forward compound assignments separately with the original overload set
+// captured before the module declares its wrappers.
+std::pair<std::string, std::string> opencv_operators(Context &c) {
+    if (c.project.pkg_config != "opencv4") {
+        return {};
+    }
+    std::set<std::string> mixed, internal;
+    for (const auto &e : c.facade.exclusions) {
+        if (e.name.starts_with("::cv::operator") || e.name == "::cv::min" ||
+            e.name == "::cv::max" || e.name == "::cvRound") {
+            if (e.reason == "exported using would name a function with internal linkage") {
+                mixed.insert(e.name);
+            } else if (e.reason == "internal linkage (static)") {
+                internal.insert(e.name);
+            }
+        }
+    }
+    std::set<std::string> declarations;
+    for (const auto &d : c.dump.dump.declarations) {
+        const auto file = fs::path(d.file).filename();
+        const bool minmax = (d.name == "min" || d.name == "max") &&
+                            file == "core.hpp" && d.type.starts_with("void (");
+        const bool expression = file == "mat.hpp" && d.type.starts_with("MatExpr (");
+        if (d.kind != "FunctionDecl" || d.storage == "static" ||
+            (!minmax && !expression) || d.type.back() != ')' ||
+            !mixed.contains(facade::qualified(d))) {
+            continue;
+        }
+        const auto params = d.type.find('(');
+        declarations.insert("extern \"C++\" " + d.type.substr(0, params) +
+                            d.name + d.type.substr(params) + ";\n");
+        c.recovered_operators.push_back(facade::qualified(d));
+    }
+
+    std::ostringstream bridge, exports;
+    if (!declarations.empty()) {
+        exports << "\nexport namespace cv {\n";
+        for (const auto &declaration : declarations) {
+            exports << declaration;
+        }
+        exports << "}\n";
+    }
+    if (c.settings.disable_wrap_static) {
+        return {bridge.str(), exports.str()};
+    }
+    constexpr auto bridge_name = "cxx_make_module_opencv_static_bridge";
+    auto wrap = [&](std::string_view function, std::string_view name,
+                    std::string_view head, std::string_view params,
+                    std::string_view arguments, bool in_cv = true) {
+        const auto qualified = std::string(in_cv ? "::cv::" : "::") +
+                               std::string(function);
+        if (!internal.contains(qualified)) {
+            return;
+        }
+        const auto target = qualified + std::string(arguments);
+        const auto call = std::string("::") + bridge_name + "::" +
+                          std::string(name) + std::string(arguments);
+        bridge << "\nnamespace " << bridge_name << " {\n"
+               << head << name << params << " -> decltype(" << target
+               << ") { return " << target << "; }\n}\n";
+        exports << (in_cv ? "\nexport namespace cv { inline namespace "
+                         : "\nexport inline namespace ")
+                << "cxx_make_module_static_operators {\n"
+                << head << function << params << " -> decltype(" << call
+                << ") { return " << call << "; }\n"
+                << (in_cv ? "}}\n" : "}\n");
+        c.recovered_operators.push_back(qualified);
+    };
+    for (const auto &[op, name] : {std::pair{"+=", "add"}, {"-=", "sub"},
+                                  {"*=", "mul"}, {"/=", "div"}, {"|=", "unite"}}) {
+        wrap(std::string("operator") + op, name,
+             "template<class L, class R> requires std::is_base_of_v<cv::Mat, L>\nauto ",
+             "(L& a, const R& b)", "(a, b)");
+    }
+    wrap("operator&", "intersect", "template<class T> auto ",
+         "(const cv::Rect_<T>& a, const cv::Rect_<T>& b)", "(a, b)");
+    wrap("operator|=", "unite", "template<class T> auto ",
+         "(cv::Rect_<T>& a, const cv::Rect_<T>& b)", "(a, b)");
+    wrap("operator*=", "mul", "template<class T, int N, class R> auto ",
+         "(cv::Vec<T, N>& a, const R& b)", "(a, b)");
+    for (const auto &[op, name] : {std::pair{"==", "eq"}, {"!=", "ne"}, {"<", "lt"},
+                                  {">", "gt"}, {"<=", "le"}, {">=", "ge"}, {"-", "sub"}}) {
+        wrap(std::string("operator") + op, name, "auto ",
+             "(const cv::MatConstIterator& a, const cv::MatConstIterator& b)", "(a, b)");
+    }
+    for (const auto *iterator : {"cv::MatIterator_<T>", "cv::MatConstIterator_<T>"}) {
+        const auto first = "(const " + std::string(iterator) + "& a, ";
+        wrap("operator+", "add", "template<class T> auto ", first + "std::ptrdiff_t b)", "(a, b)");
+        wrap("operator+", "add", "template<class T> auto ",
+             "(std::ptrdiff_t a, const " + std::string(iterator) + "& b)", "(a, b)");
+        wrap("operator-", "sub", "template<class T> auto ", first + "std::ptrdiff_t b)", "(a, b)");
+    }
+    for (const auto *type : {"int", "float", "double"}) {
+        wrap("cvRound", "round", "inline auto ", "(" + std::string(type) + " a)", "(a)", false);
+    }
+    return {bridge.str(), exports.str()};
+}
+
 bool gcc14_guarded(const facade::Namespace &ns, const facade::Entry &e) {
     return facade::gcc14_redeclared(ns.path, e);
 }
@@ -398,6 +501,10 @@ bool gcc14_guarded(const facade::Namespace &ns, const facade::Entry &e) {
 std::string probe_unit(const Context &c) {
     std::ostringstream out;
     out << "import " << c.facade.module_name << ";\n";
+    for (const auto &name : std::set<std::string>(c.recovered_operators.begin(),
+                                                 c.recovered_operators.end())) {
+        out << "using " << name << ";\n";
+    }
     std::size_t n = 0;
     for (const auto &ns : c.facade.namespaces) {
         out << "namespace cxx_make_module_probe_" << n++ << " {\n";
@@ -1074,6 +1181,8 @@ std::string generation_json(const Context &c, const std::string &interface_name)
         << (s.macro_options.emit_compat_header ? "true" : "false")
         << ", \"gcc14-unnamed-enums\": "
         << (s.gcc14_unnamed_enums ? "true" : "false")
+        << ", \"disable-wrap-static\": " << (s.disable_wrap_static ? "true" : "false")
+        << ", \"recovered-operators\": " << json_list(c.recovered_operators)
         << ", \"std\": " << json::quote(s.standard)
         << ", \"compile-flags\": " << json_list(c.compile_flags)
         << ", \"link-flags\": " << json_list(c.link_flags) << "}"
@@ -1797,8 +1906,9 @@ int generate(Context &c, std::ostream &out, std::ostream &err) {
     } else {
         header << " Macros are not exported by named modules.";
     }
-    c.interface_text =
-        c.facade.interface_unit(c.spec, header.str(), macro_section);
+    const auto [operator_bridge, operator_exports] = opencv_operators(c);
+    c.interface_text = c.facade.interface_unit(c.spec, header.str(), macro_section,
+                                               operator_bridge) + operator_exports;
     if (!s.compare.empty()) {
         compare(c, scratch.path, err);
     }
@@ -1947,6 +2057,7 @@ directory or a header.
                           package macros (-isystem in .pc)
   --gcc14-unnamed-enums   emit a GCC < 15 workaround for enumerators of
                           unnamed unscoped enums (inline namespace constexpr)
+  --disable-wrap-static    omit wrappers for OpenCV's static operators
   --header=H              header to include (repeatable; default: the
                           umbrella header, else every public header)
   --exclude-header=H      skip a direct header by path or basename (repeatable)
