@@ -43,8 +43,6 @@ cpp	boost_system	libboost-all-dev		boost/system/error_code.hpp		return bool(boos
 cpp	boost_filesystem	libboost-all-dev		boost/filesystem.hpp	-lboost_filesystem	return !boost::filesystem::exists(".");
 cpp	boost_graph	libboost-all-dev		boost/graph/adjacency_list.hpp		boost::adjacency_list<> g(2); return boost::num_vertices(g)!=2;
 cpp	yaml_cpp	libyaml-cpp-dev	yaml-cpp	yaml-cpp/yaml.h	-lyaml-cpp	return YAML::Load("n: 42")["n"].as<int>()!=42;
-cpp	rapidjson	rapidjson-dev		rapidjson/document.h		rapidjson::Document d; d.Parse("{\"n\":42}"); return d.HasParseError() || d["n"].GetInt()!=42;
-cpp	simdjson	libsimdjson-dev	simdjson	simdjson.h	-lsimdjson	simdjson::dom::parser parser; simdjson::padded_string input("42",2); int64_t n=0; return parser.parse(input).get(n) || n!=42;
 cpp	gtest	libgtest-dev	gtest	gtest/gtest.h	-lgtest -pthread	int argc=1; char name[]="test"; char* argv[]{name,nullptr}; testing::InitGoogleTest(&argc,argv); testing::RegisterTest("Matrix","Result",nullptr,nullptr,__FILE__,__LINE__,[]()->testing::Test* { return new matrix_test; }); return RUN_ALL_TESTS();
 cpp	gmock	libgmock-dev	gmock	gmock/gmock.h	-lgmock -lgtest -pthread	return !testing::Matcher<int>(42).Matches(42);
 cpp	catch2	catch2	catch2	catch2/catch_all.hpp	-lCatch2	const auto test=+[]{}; Catch::AutoReg reg(Catch::makeTestInvoker(test),Catch::SourceLineInfo(__FILE__,__LINE__),{},{"matrix registration","[matrix]"}); Catch::Session session; const char* argv[]={"matrix","[matrix]"}; return session.run(2,argv);

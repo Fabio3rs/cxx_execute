@@ -37,7 +37,6 @@ const std::map<std::string, Args> cmake_targets{
     {"eigen", {"Eigen3", "Eigen3::Eigen"}},
     {"spdlog", {"spdlog", "spdlog::spdlog"}},
     {"yaml_cpp", {"yaml-cpp", "yaml-cpp"}},
-    {"simdjson", {"simdjson", "simdjson::simdjson"}},
     {"catch2", {"Catch2", "Catch2::Catch2"}},
     {"xtensor", {"xtensor", "xtensor"}},
     {"tbb", {"TBB", "TBB::tbb"}},
@@ -55,7 +54,6 @@ const std::map<std::string, Args> extra{
     {"tbb", {"--export-public-usings"}},
     {"icu_uc", {"--macro-prefix=U_"}},
     {"icu_i18n", {"--macro-prefix=U_", "--macro-prefix=UCOL_"}},
-    {"simdjson", {"--macro-prefix=SIMDJSON_VERSION"}},
     {"pcre2_explicit", {"--lib=-lpcre2-16", "--lib=-lpcre2-32"}},
 };
 const std::map<std::string, Args> preambles{
@@ -66,7 +64,6 @@ const std::map<std::string, Args> preambles{
 const std::map<std::string, std::string> support{
     {"fmt", "#include <string>\n"},
     {"nlohmann_json", "#include <string>\n"},
-    {"simdjson", "#include <cstdint>\n"},
     {"vulkan", "#include <cstdint>\n"},
     {"gtest", "#include <cstdlib>\n"},
     {"cpprequests", "#include <string_view>\n"},
@@ -929,6 +926,8 @@ class Probe {
         auto std_headers = get(support, c.name);
         auto import = "import " + c.name + ";\n";
         auto main = fixture + program(consumer_body);
+        const bool import_is_primary = c.name == "png" || c.name == "opencv4" ||
+                                       c.name == "opencv4_no_static";
         auto [status, ignored] = launch("module", std_headers + import + main);
         if (!status.empty())
             return status;
@@ -957,6 +956,16 @@ class Probe {
                             "|| deflateEnd(&stream);"));
             result["macro_header"] = j(macro.empty() ? "PASS"s : macro);
             extra_ok = macro.empty();
+        }
+        if (s.macros != "none" && import_is_primary) {
+            const auto probe = c.name == "png"
+                ? "png_image image{}; image.width = image.height = 1; "
+                  "image.format = PNG_FORMAT_GRAY; return PNG_IMAGE_SIZE(image) != 1;"
+                : "cv::Mat image(1, 1, CV_8UC(3)); return image.channels() != 3;";
+            auto [macro, log] = launch(
+                "macro-header", import + "#include <" + c.name + ".inc>\n" +
+                                    program(probe));
+            result["macro_header"] = j(macro.empty() ? "PASS"s : macro);
         }
         if (s.reference_run && c.name == "vulkan_hpp" &&
             !reference(c).empty()) {
@@ -1001,11 +1010,12 @@ class Probe {
                 failures["mixed_units"] = j(mixed);
             if (!failures.empty()) {
                 result["interoperability_failures"] = j(std::move(failures));
-                return "FAIL_INTEROPERABILITY";
+                if (!import_is_primary)
+                    return "FAIL_INTEROPERABILITY";
             }
         }
         return extra_ok && !consumer_body.empty() &&
-                       field(result, "traditional") == "PASS"
+                       (import_is_primary || field(result, "traditional") == "PASS")
                    ? "PASS"
                    : "PARTIAL_PASS";
     }

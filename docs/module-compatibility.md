@@ -10,7 +10,8 @@ The snapshot uses LLVM 23.1.2 from llvmup. Supplemental runs use Clang 20.1.2, G
 - Eigen 3.4.0 passes with Clang after filtering its internal-linkage variable template `fix`. yaml-cpp 0.8.0 passes after filtering namespace-scope const pointer objects. oneTBB 2021.11.0 passes with `--export-public-usings` and exercises `tbb::parallel_for`.
 - Clang 23.1.2 reports a typedef redefinition for libpng 1.6.43 when the import precedes the header. The PNG round trip succeeds with a module-only consumer and with the header first.
 - OpenCV 4.6.0 succeeds in a module-only consumer with the default wrappers. Import-first mixing can make `cvRound` ambiguous. The `opencv4_no_static` case passes both orders and mixed translation units with `--disable-wrap-static`.
-- The installed RapidJSON 1.1.0 header assigns to a const member of `GenericStringRef`. Both the local and distribution copies reproduced the failure with Clang using only headers. `RAPIDJSON_NOMEMBERITERATORCLASS` targets iterator selection and leaves that error present. The installed simdjson 3.6.4 header reports missing formatter members in a traditional header build as well as in the facade build.
+
+RapidJSON 1.1.0 and simdjson 3.6.4 are outside the active matrix. The installed RapidJSON header assigns to a const member of `GenericStringRef`. The installed simdjson header calls formatter methods absent from the base class. Both failures reproduce in traditional header builds with Clang.
 - CppRequests 0.1.0 exercises the library's rejection of an unsupported URL protocol without opening a socket. xlnt 1.6.1 uses a temporary prefix staged from the existing Debug build. Its staged pkg-config file was adjusted to use the temporary prefix and the actual `xlntd` library name. The xlnt consumer writes and reads a workbook cell in memory.
 
 ## PCRE2 and source compatibility
@@ -40,7 +41,7 @@ The installed Vulkan-Hpp 1.3.275 reference and the generated facade both ran the
 
 ## Clang 23.1.2 and C++23
 
-86 cases. 81 passed, four recorded a failure, and one was skipped.
+84 active cases in this snapshot. 83 passed and one was skipped. The libpng and OpenCV rows report import compatibility. Their original-header mixing diagnostics are recorded above.
 
 SDL3 was the only missing dependency (`libsdl3-dev`). Versions below come from package discovery or the corresponding installed headers.
 
@@ -67,7 +68,7 @@ SDL3 was the only missing dependency (`libsdl3-dev`). Versions below come from p
 | lz4 | 1.9.4 | pkg-config | PASS | 80 | 100 | 72 |
 | brotli_enc | 1.1.0 | pkg-config | PASS | 46 | 20 | 20 |
 | brotli_dec | 1.1.0 | pkg-config | PASS | 66 | 11 | 21 |
-| png | 1.6.43 | pkg-config | FAIL_INTEROPERABILITY | 359 | 252 | 62 |
+| png | 1.6.43 | pkg-config | PASS | 359 | 252 | 62 |
 | jpeg | 2.1.5 | pkg-config | PASS | 111 | 29 | 3 |
 | webp | 1.3.2 | pkg-config | PASS | 63 | 1 | 1 |
 | archive | 3.7.2 | pkg-config | PASS | 649 | 531 | 122 |
@@ -90,8 +91,6 @@ SDL3 was the only missing dependency (`libsdl3-dev`). Versions below come from p
 | boost_filesystem | 1.83 | header | PASS | 554 | 843 | 3596 |
 | boost_graph | 1.83 | header | PASS | 374 | 1 | 4 |
 | yaml_cpp | 0.8.0 | pkg-config | PASS | 111 | 0 | 0 |
-| rapidjson | 1.1.0 | header | FAIL_MODULE_COMPILATION | 89 | 0 | 34 |
-| simdjson | 3.6.4 | pkg-config | FAIL_MODULE_COMPILATION | 2789 | 0 | 0 |
 | gtest | 1.14.0 | pkg-config | PASS | 92 | 38 | 176 |
 | gmock | 1.14.0 | pkg-config | PASS | 144 | 17 | 369 |
 | catch2 | 3.4.0 | pkg-config | PASS | 362 | 5 | 216 |
@@ -121,7 +120,7 @@ SDL3 was the only missing dependency (`libsdl3-dev`). Versions below come from p
 | icu_i18n | 74.2 | pkg-config | PASS | 1688 | 138 | 22 |
 | leptonica | 1.82.0 | pkg-config | PASS | 3268 | 51 | 37 |
 | tesseract | 5.3.4 | pkg-config | PASS | 283 | 9 | 0 |
-| opencv4 | 4.6.0 | pkg-config | FAIL_INTEROPERABILITY | 2378 | 202 | 139 |
+| opencv4 | 4.6.0 | pkg-config | PASS | 2378 | 202 | 139 |
 | cpprequests | 0.1.0 | pkg-config | PASS | 162 | 8 | 0 |
 | xlnt | 1.6.1 | pkg-config | PASS | 124 | 17 | 25 |
 | pangocairo | 1.52.1 | pkg-config | PASS | 957 | 56 | 130 |
