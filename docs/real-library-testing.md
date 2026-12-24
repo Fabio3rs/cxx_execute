@@ -41,3 +41,23 @@ ctest --test-dir build -L real-libraries --output-on-failure
 The default CTest suite remains independent of this extended run. The library smoke job also runs a small matrix with its installed apt dependencies, attaches the Markdown summary, and preserves the reports, command logs and generated interfaces as an artifact.
 
 The [compatibility snapshot](module-compatibility.md) records results and limitations observed on the local toolchains.
+
+## Generate missing facades in a batch
+
+`tools/migrate_libraries.sh` checks the module providers visible to
+`cxx_execute` and the installed library metadata. It uses the test catalog
+for known headers and compiler settings. Use `--all-pkg-config` to also
+try the generator's automatic header discovery for other installed packages.
+
+```sh
+tools/migrate_libraries.sh --plan
+tools/migrate_libraries.sh --only zlib --only png --output ./facades
+tools/migrate_libraries.sh --only zlib --publish
+```
+
+The script requires Bash, jq, pkg-config, Clang, and the project executables.
+Use `--generator` and `--launcher` to select a build outside PATH.
+Use `--prefix` for additional installations. Each run writes a TSV inventory
+and individual diagnostics to its log directory. Generation stays in the
+output directory by default. `--publish` writes validated facades to the
+current registry. Existing module providers and registry entries are skipped.
