@@ -480,7 +480,7 @@ CommandLine parse_command_line(int argc, char **argv) {
             ended = true;
             continue;
         }
-        if (!ended && arg.starts_with('-')) {
+        if (!ended && arg != "-" && arg.starts_with('-')) {
             auto eq = arg.find('=');
             auto name = arg.substr(0, eq);
             auto value = [&]() -> std::string {
@@ -786,7 +786,9 @@ Layers layers_for(const CommandLine &cl) {
     const auto &script = cl.cli.script;
     if (!script.empty()) {
         layers.directory = directory_path(cxx::absolute(script).parent_path());
-        layers.script = script_path(script);
+        if (script != "-") {
+            layers.script = script_path(script);
+        }
     } else if (!cl.config_action.empty() || cl.cli.action == "modules" ||
                cl.cli.action == "packages" || cl.cli.action == "stats" ||
                cl.cli.action == "clean") {
@@ -1005,6 +1007,7 @@ Options options(int argc, char **argv) {
 std::string help() {
     return R"(cxx_execute 0.1.0 — execute C++ scripts on Linux
 Usage: cxx_execute [options] [--] script.cpp [program arguments...]
+       cxx_execute [options] - [program arguments...]  (read C++ from stdin until EOF)
        cxx_execute [--cache-dir DIR] [--script FILE] cache stats|clean
        cxx_execute cache clean-workspace [DIR]
        cxx_execute scan [options] source.cpp...

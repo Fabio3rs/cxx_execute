@@ -54,6 +54,7 @@ bool read_chunks(int fd,
                  const std::function<void(const char *, std::size_t)> &sink) {
     std::array<char, 65536> buffer{};
     for (;;) {
+        check_interrupted();
         ssize_t n = ::read(fd, buffer.data(), buffer.size());
         if (n > 0) {
             sink(buffer.data(), static_cast<std::size_t>(n));

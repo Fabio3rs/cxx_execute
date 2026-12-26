@@ -758,9 +758,10 @@ bool Scanner::gcc_p1689() {
     return compiler_.capabilities.p1689 == Capability::Available;
 }
 
-fs::path scan_input(const fs::path &source, std::string_view text,
+fs::path scan_input(const ScanRequest &request, std::string_view text,
                     const fs::path &directory) {
-    if (!text.starts_with("#!")) {
+    const auto &source = request.source;
+    if (!request.stdin_text && !text.starts_with("#!")) {
         return source;
     }
     private_dir(directory);
@@ -849,10 +850,12 @@ DependencyScanResult Scanner::scan(const ScanRequest &request) {
 std::optional<DependencyScanResult> Scanner::lookup(const ScanRequest &request,
                                                     Pending &pending) {
     pending.window = InputWindow::open();
-    pending.text = read_file(request.source);
+    pending.text =
+        request.stdin_text ? *request.stdin_text : read_file(request.source);
     const auto directives = module_directives(pending.text);
     pending.backend = select(request, directives);
-    pending.cacheable = request.use_cache && compiler_.cacheable;
+    pending.cacheable =
+        !request.stdin_text && request.use_cache && compiler_.cacheable;
     if (!pending.cacheable) {
         return std::nullopt;
     }
@@ -1000,7 +1003,7 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
     const auto target = (temp.path / "unit.o").string();
     auto flags = flags_for(request);
     // A script's "#!" line is not C++: its copy without it is scanned.
-    const auto unit = scan_input(request.source, text, temp.path / "source");
+    const auto unit = scan_input(request, text, temp.path / "source");
 
     // The PCH stands for a prefix included before the source.
     std::string builtin_prefix;
@@ -1190,7 +1193,9 @@ DependencyScanResult Scanner::run(const ScanRequest &request,
         const bool system = f.role == FileRole::SystemHeader ||
                             f.role == FileRole::ToolchainResource ||
                             request.installed;
-        auto contents = read_file(f.path);
+        auto contents = request.stdin_text && f.path == result.source
+                            ? *request.stdin_text
+                            : read_file(f.path);
         if (!hazards.found()) {
             hazards.add(contents, system, f.path);
             if (hazards.found()) {
@@ -1329,7 +1334,7 @@ Scanner::clang_batch(const std::vector<ScanRequest> &requests,
         const auto stem = temp.path / ("unit-" + std::to_string(n));
         const auto target = stem.string() + ".o";
         const auto unit =
-            scan_input(requests[i].source, pending[i].text,
+            scan_input(requests[i], pending[i].text,
                        temp.path / ("source-" + std::to_string(n)));
         units_by_index.emplace(i, unit.string());
         Strings args = compiler_.command;

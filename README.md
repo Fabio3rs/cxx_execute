@@ -65,6 +65,21 @@ the usual stdin, stdout, stderr, and exit status. You can also run
 `cxx_execute hello.cpp "C++ developers"`, even if the file has no shebang or
 execute permission.
 
+## Run C++ from stdin
+
+Use `-` in place of the script path. Arguments after `-` go to the program.
+
+```sh
+printf '%s\n' '#include <cstdio>' 'int main() { std::puts("Hello!"); }' | cxx_execute -
+```
+
+The launcher reads the source until EOF. The program receives `-` as
+`argv[0]` and inherits stdin after the source has been consumed. Quoted
+includes and local configuration use the working directory. There is no
+per-script configuration. Even with `--cache=exists`, the launcher checks
+the source contents before reusing a binary. Use `./-` to run a file named
+`-`.
+
 ## Import a local C++20 module
 
 Use GCC 14 or later, or Clang with a matching `clang-scan-deps`. In this

@@ -92,6 +92,32 @@ int main(int argc,char** argv){std::string s;std::getline(std::cin,s);std::cout<
              }
          }},
 
+        {"stdin_script",
+         [](Fixture &f) {
+             write(f.root / "value.hpp", "#define VALUE 17\n");
+             write(f.root / "-.cxx.conf", "invalid option\n");
+             const std::string source = R"(#!/usr/bin/env cxx_execute
+#include "value.hpp"
+#include <cstdio>
+int main(int argc, char **argv) {
+    if (argc != 2 || std::getchar() != EOF) return 1;
+    std::printf("%s|%s", argv[0], argv[1]);
+    return VALUE;
+})";
+             for (auto &c : compilers) {
+                 Args flags = {"--no-pch", "--verbose",
+                               "--dependency-tracking"};
+                 auto a = f.invoke(c, "-", 17, flags, {"--help"}, source);
+                 require(a.out == "-|--help", a.out);
+                 auto b = f.invoke(c, "-", 17, flags, {"a b"}, source);
+                 require(b.out == "-|a b", b.out);
+                 contains(b.err, "Binary cache: HIT");
+                 flags.push_back("--cache=exists");
+                 f.invoke(c, "-", 23, flags, {}, "int main(){return 23;}");
+                 f.invoke(c, "-", 42, flags, {}, "int main(){return 42;}");
+             }
+         }},
+
         {"source_headers_and_link_inputs",
          [](Fixture &f) {
              f.external();

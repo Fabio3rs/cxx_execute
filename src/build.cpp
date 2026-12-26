@@ -1155,7 +1155,8 @@ ProgramBuilder::build(const std::vector<BuildUnit> &units, Manifest base,
         try {
             PreprocessingHazards hazards;
             hazards.add(unit.text, unit.external, unit.display);
-            if (!unit.generated_std && state.input != unit.source) {
+            if (!unit.generated_std && !unit.from_stdin() &&
+                state.input != unit.source) {
                 manifest.add_file(unit.source);
             }
             lookups.add_source(unit.source, unit.text);

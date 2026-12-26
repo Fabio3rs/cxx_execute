@@ -12,6 +12,7 @@
 #include "config_file.hpp"
 #include "cxx_execute.hpp"
 #include "default_pch.hpp"
+#include "internal.hpp"
 #include "modules.hpp"
 #include "packages.hpp"
 #include "scan.hpp"
@@ -171,17 +172,26 @@ class Invocation {
 
 void Invocation::read_units() {
     script_ = cxx::absolute(o_.script);
-    if (!fs::is_regular_file(script_)) {
-        throw Error("script is not a regular file: " + o_.script);
-    }
     BuildUnit main;
     main.source = script_;
     main.display = o_.script;
     main.main = true;
-    main.stamp = file_stat(script_);
-    main.text = read_file(script_);
-    if (file_stat(script_) != main.stamp) {
-        throw Error("script changed while being read; retry the invocation", 1);
+    if (main.from_stdin()) {
+        if (!read_chunks(STDIN_FILENO, [&](const char *data, std::size_t n) {
+                main.text.append(data, n);
+            })) {
+            throw Error("cannot read script from stdin", 1);
+        }
+    } else {
+        if (!fs::is_regular_file(script_)) {
+            throw Error("script is not a regular file: " + o_.script);
+        }
+        main.stamp = file_stat(script_);
+        main.text = read_file(script_);
+        if (file_stat(script_) != main.stamp) {
+            throw Error("script changed while being read; retry the invocation",
+                        1);
+        }
     }
     units_.push_back(std::move(main));
     for (const auto &source : o_.sources) {
@@ -239,8 +249,12 @@ bool Invocation::scanner_finds_modules() {
         Scanner scanner(o_, compiler_, cache_, log_, policy_);
         auto backend =
             compiler_.family == "clang" ? ScanBackend::Clang : ScanBackend::Gcc;
-        auto results =
-            scanner.scan_all({{script_, backend, {}, o_.scan_cache}});
+        auto results = scanner.scan_all({{script_,
+                                          backend,
+                                          {},
+                                          o_.scan_cache,
+                                          false,
+                                          units_.front().stdin_text()}});
         const auto &r = results.front();
         return r.status != ScanStatus::Unsupported &&
                r.status != ScanStatus::Invalid &&
@@ -339,7 +353,7 @@ void Invocation::fast_lookup() {
     }
     exists_key_ = hash(pack(exists_fields));
     exists_metadata_ = cache_.root / "metadata" / ("exists-" + exists_key_);
-    if (o_.cache_mode == CacheMode::Exists && !o_.rebuild &&
+    if (o_.script != "-" && o_.cache_mode == CacheMode::Exists && !o_.rebuild &&
         !database_missing_ && safe_file(exists_metadata_)) {
         auto lookup_start = Clock::now();
         try {
@@ -442,6 +456,9 @@ void Invocation::fast_lookup() {
 
 // Points the exists receipt at a binary just built or validated.
 void Invocation::publish_exists(const fs::path &binary) {
+    if (o_.script == "-") {
+        return; // stdin has no persistent path for a content-blind lookup.
+    }
     try {
         if (safe_file(exists_metadata_)) {
             auto current = Manifest::parse(read_file(exists_metadata_));
@@ -621,7 +638,9 @@ Strings Invocation::found_header_packages(
                 continue;
             }
             try {
-                auto names = include_spellings(read_file(f.path));
+                auto names = units_.front().from_stdin() && f.path == script_
+                                 ? include_spellings(units_.front().text)
+                                 : include_spellings(read_file(f.path));
                 spelled.insert(names.begin(), names.end());
             } catch (const Error &) {
             }
@@ -703,7 +722,8 @@ void Invocation::scan_dependencies() {
     auto scan = [&](const Strings &extra) {
         std::vector<ScanRequest> requests;
         for (const auto &u : units_) {
-            requests.push_back({u.source, backend, extra, o_.scan_cache});
+            requests.push_back({u.source, backend, extra, o_.scan_cache, false,
+                                u.stdin_text()});
         }
         return scanner.scan_all(requests);
     };
@@ -923,7 +943,7 @@ void Invocation::scan_units(const std::vector<std::size_t> &which) {
             requests.push_back(
                 {units_[i].source, backend,
                  external_units ? units_[i].extra_flags : Strings{},
-                 o_.scan_cache, external_units});
+                 o_.scan_cache, external_units, units_[i].stdin_text()});
         }
         auto results = scanner.scan_all(requests);
         for (std::size_t k = 0; k < list.size(); ++k) {
@@ -1509,6 +1529,11 @@ void Invocation::confirm_links(const Strings &libraries) const {
 }
 
 int Invocation::run() {
+    if (o_.script == "-" && o_.compile_commands) {
+        log_.message(
+            "Skipping compile_commands.json for stdin (no source file)");
+        o_.compile_commands = false;
+    }
     fast_lookup();
 
     // Created after the direct hit, which needs no concurrency.
@@ -1689,7 +1714,7 @@ int Invocation::build_single() {
     auto pch = prepare_pch(o, compiler, cache, log, temp.path / "scratch");
     bool recovered = false;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        if (file_stat(script) != script_stamp) {
+        if (!units_.front().from_stdin() && file_stat(script) != script_stamp) {
             throw Error(
                 "script changed during compilation; retry the invocation", 1);
         }
@@ -1697,7 +1722,9 @@ int Invocation::build_single() {
         Manifest manifest;
         manifest.extra = {key, o.validate_external_dependencies ? "external"
                                                                 : "direct"};
-        manifest.add_file(script);
+        if (!units_.front().from_stdin()) {
+            manifest.add_file(script);
+        }
 
         // The search directories are observed BEFORE compilation (one
         // created meanwhile is not mistaken for one the compiler saw); the
@@ -2029,7 +2056,7 @@ int Invocation::build_program() {
     Manifest base;
     base.extra = {key, mode};
     for (const auto &u : units_) {
-        if (!u.std_module) {
+        if (!u.std_module && !u.from_stdin()) {
             base.add_file(u.source);
         }
     }
@@ -2058,7 +2085,8 @@ int Invocation::build_program() {
         throw;
     }
     for (const auto &u : units_) {
-        if (!u.std_module && file_stat(u.source) != u.stamp) {
+        if (!u.std_module && !u.from_stdin() &&
+            file_stat(u.source) != u.stamp) {
             compiler_.bypass("source changed during the build: " +
                              u.source.string());
         }

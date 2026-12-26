@@ -99,6 +99,8 @@ struct ScanRequest {
     // An installed module interface (package, toolchain, registry): its
     // headers are trusted like system headers (hazards).
     bool installed = false;
+    const std::string *stdin_text =
+        nullptr; // borrowed for the synchronous scan
 };
 
 // Module and import lines found lexically: after line splicing, outside
@@ -138,9 +140,8 @@ struct ClangBatchEntry {
     std::string unit; // the file given to the scanner (see scan_input)
 };
 
-// The file a scanner reads for a source: the source itself, or for a
-// script starting with "#!" a copy in directory without that line.
-fs::path scan_input(const fs::path &source, std::string_view text,
+// Materialize stdin or a script with a shebang in the scan directory.
+fs::path scan_input(const ScanRequest &request, std::string_view text,
                     const fs::path &directory);
 // Names the source again where a scan reported its copy.
 void restore_source(DependencyScanResult &result, const fs::path &unit,

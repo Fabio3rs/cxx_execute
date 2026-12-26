@@ -50,6 +50,10 @@ struct BuildUnit {
     std::string text;    // contents as read
     FileStat stamp;      // metadata when read
     bool main = false;
+    bool from_stdin() const { return main && display == "-"; }
+    const std::string *stdin_text() const {
+        return from_stdin() ? &text : nullptr;
+    }
     bool std_module = false;
     bool generated_std = false; // Clang libstdc++ header-unit provider
     // Where the unit came from: given (script, sources), or found as the
